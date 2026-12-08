@@ -1,0 +1,217 @@
+// Package voice finds a modem's call-audio path on the host and drives it: the
+// ADB transport that controls audio routing inside the modem, and the USB sound
+// card that carries the call's 8 kHz mono audio.
+package voice
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// SampleRate and frame size of the modem's sound card: 8 kHz, mono, 16-bit.
+	SampleRate = 8000
+	// FrameSamples is one 20 ms frame.
+	FrameSamples = SampleRate / 50
+
+	bridge       = "/tmp/mavo-pcm-bridge.armv7"
+	adbTimeout   = 15 * time.Second
+	soundClass   = "/sys/class/sound"
+	transportKey = "transport_id:"
+)
+
+var cardName = regexp.MustCompile(`^card([0-9]+)$`)
+
+// Path is the call-audio path of one modem.
+type Path struct {
+	// Transport is the ADB transport ID of the modem.
+	Transport int
+	// Card is the ALSA card index of the modem's sound card.
+	Card int
+}
+
+// ADB runs the adb client; tests replace it.
+type ADB func(ctx context.Context, args ...string) ([]byte, error)
+
+// RunADB runs the adb client found in PATH.
+func RunADB(ctx context.Context, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, adbTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "adb", args...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("adb %s: %w", args[0], err)
+	}
+	return out, nil
+}
+
+// Pairer matches a modem's USB device to its ADB transport and sound card.
+type Pairer struct {
+	ADB ADB
+	// SoundClass is /sys/class/sound unless a test overrides it.
+	SoundClass string
+}
+
+// Pair finds the audio path of the modem whose USB device is usbDevice, such as
+// /sys/devices/platform/soc/5101000.usb/usb1/1-1 (ModemManager's Device property).
+func (p Pairer) Pair(ctx context.Context, usbDevice string) (Path, error) {
+	if usbDevice == "" {
+		return Path{}, errors.New("modem has no USB device path")
+	}
+	usbDevice = filepath.Clean(usbDevice)
+	port := filepath.Base(usbDevice)
+	out, err := p.ADB(ctx, "devices", "-l")
+	if err != nil {
+		return Path{}, err
+	}
+	transport, ok := transportFor(out, port)
+	if !ok {
+		return Path{}, fmt.Errorf("no ADB transport on USB port %s; is the modem unlocked?", port)
+	}
+	card, ok, err := p.cardFor(usbDevice)
+	if err != nil {
+		return Path{}, err
+	}
+	if !ok {
+		return Path{}, fmt.Errorf("no sound card under %s; is the voice runtime loaded?", port)
+	}
+	return Path{Transport: transport, Card: card}, nil
+}
+
+// transportFor picks the ready transport on USB port from `adb devices -l` output.
+func transportFor(out []byte, port string) (int, bool) {
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !containsField(fields, "device") || !containsField(fields, "usb:"+port) {
+			continue
+		}
+		for _, field := range fields {
+			if id, found := strings.CutPrefix(field, transportKey); found {
+				if n, err := strconv.Atoi(id); err == nil && n > 0 {
+					return n, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func containsField(fields []string, want string) bool {
+	for _, field := range fields {
+		if field == want {
+			return true
+		}
+	}
+	return false
+}
+
+// cardFor finds the sound card whose device sits under the modem's USB device.
+func (p Pairer) cardFor(usbDevice string) (int, bool, error) {
+	class := p.SoundClass
+	if class == "" {
+		class = soundClass
+	}
+	entries, err := os.ReadDir(class)
+	if err != nil {
+		return 0, false, fmt.Errorf("list sound cards: %w", err)
+	}
+	for _, entry := range entries {
+		match := cardName.FindStringSubmatch(entry.Name())
+		if match == nil {
+			continue
+		}
+		device, err := filepath.EvalSymlinks(filepath.Join(class, entry.Name(), "device"))
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(device, usbDevice+string(filepath.Separator)) {
+			index, _ := strconv.Atoi(match[1])
+			return index, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// StartRoute starts routing call audio inside the modem to its sound card. Call it
+// after the call connects; the card can stay silent if routing starts earlier.
+func (p Path) StartRoute(ctx context.Context, adb ADB) error {
+	_, err := adb(ctx, "-t", strconv.Itoa(p.Transport), "shell", bridge+" --voice-route-session >/dev/null 2>&1 &")
+	return err
+}
+
+// StopRoute turns the routing off again; every call starts a fresh route.
+func (p Path) StopRoute(ctx context.Context, adb ADB) error {
+	_, err := adb(ctx, "-t", strconv.Itoa(p.Transport), "shell", bridge+" --audio-disable")
+	return err
+}
+
+// alsaArgs are the arecord/aplay settings verified with the modem's card.
+func (p Path) alsaArgs() []string {
+	return []string{"-q", "-D", fmt.Sprintf("plughw:%d,0", p.Card), "-f", "S16_LE",
+		"-r", strconv.Itoa(SampleRate), "-c", "1", "-t", "raw", "--buffer-size", "8192", "--period-size", "1024"}
+}
+
+// Stream is a running arecord or aplay process.
+type Stream struct {
+	cmd    *exec.Cmd
+	stderr bytes.Buffer
+	pipe   io.Closer
+}
+
+// Close stops the process and reports its failure, if any, with its stderr.
+func (s *Stream) Close() error {
+	_ = s.pipe.Close()
+	if s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+	err := s.cmd.Wait()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && !exit.Exited() {
+		return nil // Killed by Close.
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w: %s", filepath.Base(s.cmd.Path), err, strings.TrimSpace(s.stderr.String()))
+	}
+	return nil
+}
+
+// Capture records the far end of the call: raw 8 kHz mono S16LE PCM.
+func (p Path) Capture(ctx context.Context) (io.Reader, *Stream, error) {
+	cmd := exec.CommandContext(ctx, "arecord", p.alsaArgs()...)
+	s := &Stream{cmd: cmd}
+	cmd.Stderr = &s.stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.pipe = out
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("start arecord: %w", err)
+	}
+	return out, s, nil
+}
+
+// Playback plays raw 8 kHz mono S16LE PCM to the far end of the call.
+func (p Path) Playback(ctx context.Context) (io.Writer, *Stream, error) {
+	cmd := exec.CommandContext(ctx, "aplay", p.alsaArgs()...)
+	s := &Stream{cmd: cmd}
+	cmd.Stderr = &s.stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.pipe = in
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("start aplay: %w", err)
+	}
+	return in, s, nil
+}

@@ -15,7 +15,8 @@ flowchart LR
 
 | 组件 | 职责 |
 | --- | --- |
-| `internal/modem` | 发现 modem/SIM，接收完整短信、彩信通知（WAP Push 中的 M-Notification.ind，只取发件人、主题、大小和有效期）和被动来电事件，确认原件释放；ModemManager 负责协议与多段短信组装。 |
+| `internal/modem` | 发现 modem/SIM，接收完整短信、彩信通知（WAP Push 中的 M-Notification.ind，只取发件人、主题、大小和有效期）和被动来电事件，确认原件释放；ModemManager 负责协议与多段短信组装。通话控制（拨号、接听、挂断、按键音、读取状态、删除已结束通话）供电话网关使用。 |
+| `internal/voice` | 按 USB 设备路径把模块配对到 ADB transport 与主机声卡；启停模块内声音路由；用 `arecord`/`aplay` 读写 8 kHz 单声道 PCM。 |
 | `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有 API 凭据、会话文件位置和 ICCID 到收件人（账号联系人的用户编号）的显式映射。 |
 | `internal/queue` | 来源身份、首次分配的收件人、有序分段、容量、重试和完成状态，全部保存在内存。 |
 | `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段；以网关的 Telegram 用户账号（MTProto，gotd/td）保持常驻连接发送消息、接收更新（更新管理器负责短格式转换与断线补齐）和承载通话，有界请求和脱敏错误分类；为引导提供登录和联系人列表。 |

@@ -74,9 +74,11 @@ type Device struct {
 	SIMSuffix  string          `json:"sim_suffix,omitempty"`
 	Interfaces []string        `json:"network_interfaces"`
 	Voice      bool            `json:"voice"`
-	SIMID      string          `json:"-"`
-	OwnNumber  string          `json:"-"`
-	owner      string
+	// Sysfs is the modem's USB device in sysfs; its sound card and ADB transport hang off it.
+	Sysfs     string `json:"sysfs,omitempty"`
+	SIMID     string `json:"-"`
+	OwnNumber string `json:"-"`
+	owner     string
 }
 
 // Client owns a private D-Bus connection; Close interrupts blocked bus operations.
@@ -148,6 +150,9 @@ func (c *Client) Devices(ctx context.Context) ([]Device, error) {
 		_, d.Voice = interfaces[voiceIF]
 		if value, ok := props["Model"]; ok {
 			_ = value.Store(&d.Model)
+		}
+		if value, ok := props["Device"]; ok {
+			_ = value.Store(&d.Sysfs)
 		}
 		if value, ok := props["State"]; ok {
 			_ = value.Store(&d.State)

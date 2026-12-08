@@ -69,7 +69,9 @@ class VoiceLoadTests(unittest.TestCase):
         return modem
 
     def run_loader(self):
-        return subprocess.run([str(LOADER)], text=True, capture_output=True, timeout=20, env=self.env)
+        # systemd gives the loader /dev/null; an inherited open pipe would block the fake adb's read.
+        return subprocess.run([str(LOADER)], text=True, capture_output=True, timeout=20, env=self.env,
+                              stdin=subprocess.DEVNULL)
 
     def test_loads_every_matching_modem_and_skips_others(self):
         fresh = self.modem(1)

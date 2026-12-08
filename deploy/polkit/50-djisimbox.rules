@@ -1,8 +1,9 @@
-// ModemManager authorizes SMS storage operations and modem enable through these actions.
+// ModemManager authorizes SMS operations, modem enable and call control through these actions.
 polkit.addRule(function(action, subject) {
     if (subject.user === "djisimbox" &&
         (action.id === "org.freedesktop.ModemManager1.Messaging" ||
-         action.id === "org.freedesktop.ModemManager1.Device.Control")) {
+         action.id === "org.freedesktop.ModemManager1.Device.Control" ||
+         action.id === "org.freedesktop.ModemManager1.Voice")) {
         return polkit.Result.YES;
     }
 });

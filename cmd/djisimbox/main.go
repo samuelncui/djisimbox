@@ -20,6 +20,7 @@ import (
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/setup"
 	"github.com/samuelncui/djisimbox/internal/telegram"
+	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
 var version = "dev"
@@ -102,10 +103,28 @@ func execute(args []string, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+		// Report each modem's call-audio path, or why calls cannot use it yet.
+		type audio struct {
+			Modem     string `json:"modem"`
+			Transport int    `json:"adb_transport,omitempty"`
+			Card      int    `json:"sound_card,omitempty"`
+			Error     string `json:"error,omitempty"`
+		}
+		var audios []audio
+		pairer := voice.Pairer{ADB: voice.RunADB}
+		for _, device := range devices {
+			path, err := pairer.Pair(ctx, device.Sysfs)
+			entry := audio{Modem: string(device.Path), Transport: path.Transport, Card: path.Card}
+			if err != nil {
+				entry.Error = err.Error()
+			}
+			audios = append(audios, entry)
+		}
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			ConfiguredSIMs int            `json:"configured_sims"`
 			Modems         []modem.Device `json:"modems"`
-		}{ConfiguredSIMs: len(cfg.Routes), Modems: devices})
+			CallAudio      []audio        `json:"call_audio"`
+		}{ConfiguredSIMs: len(cfg.Routes), Modems: devices, CallAudio: audios})
 	}
 
 	// Runtime metadata belongs on tmpfs; even accidental disk-based configuration is rejected.

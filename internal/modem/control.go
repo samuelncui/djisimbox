@@ -1,0 +1,112 @@
+package modem
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+// Call states from ModemManager's MMCallState.
+const (
+	CallUnknown    = int32(0)
+	CallDialing    = int32(1)
+	CallRingingOut = int32(2)
+	CallRingingIn  = callRingingIn
+	CallActive     = int32(4)
+	CallHeld       = int32(5)
+	CallWaiting    = callWaiting
+	CallTerminated = callTerminated
+)
+
+const controlTimeout = 20 * time.Second
+
+// Dial places an outgoing voice call on a modem and returns the call's object path.
+func (c *Client) Dial(ctx context.Context, modem dbus.ObjectPath, number string) (dbus.ObjectPath, error) {
+	if number == "" {
+		return "", errors.New("dial: no number")
+	}
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	var call dbus.ObjectPath
+	properties := map[string]dbus.Variant{"number": dbus.MakeVariant(number)}
+	if err := c.conn.Object(service, modem).CallWithContext(ctx, voiceIF+".CreateCall", 0, properties).Store(&call); err != nil {
+		return "", safeError("create call", err)
+	}
+	if err := c.callMethod(ctx, call, "Start"); err != nil {
+		_ = c.DeleteCall(context.WithoutCancel(ctx), modem, call)
+		return "", err
+	}
+	return call, nil
+}
+
+// Accept answers a ringing incoming call.
+func (c *Client) Accept(ctx context.Context, call dbus.ObjectPath) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	return c.callMethod(ctx, call, "Accept")
+}
+
+// Hangup ends a call in any state; a call that already ended is not an error.
+func (c *Client) Hangup(ctx context.Context, call dbus.ObjectPath) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	err := c.callMethod(ctx, call, "Hangup")
+	if err != nil {
+		if state, stateErr := c.CallState(ctx, call); stateErr == nil && state == CallTerminated {
+			return nil
+		}
+	}
+	return err
+}
+
+// SendDTMF sends tones on an active call; ModemManager accepts 0-9, A-D, * and #.
+func (c *Client) SendDTMF(ctx context.Context, call dbus.ObjectPath, digits string) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	if err := c.conn.Object(service, call).CallWithContext(ctx, callIF+".SendDtmf", 0, digits).Err; err != nil {
+		return safeError("send DTMF", err)
+	}
+	return nil
+}
+
+// CallState reads a call's current MMCallState; a call that no longer exists reads as terminated.
+func (c *Client) CallState(ctx context.Context, call dbus.ObjectPath) (int32, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	var value dbus.Variant
+	err := c.conn.Object(service, call).CallWithContext(ctx, propertiesIF+".Get", 0, callIF, "State").Store(&value)
+	if err != nil {
+		// GDBus reports a vanished object as an unknown object, interface or method.
+		var dbusErr dbus.Error
+		if errors.As(err, &dbusErr) && (dbusErr.Name == "org.freedesktop.DBus.Error.UnknownObject" ||
+			dbusErr.Name == "org.freedesktop.DBus.Error.UnknownInterface" ||
+			dbusErr.Name == "org.freedesktop.DBus.Error.UnknownMethod") {
+			return CallTerminated, nil
+		}
+		return CallUnknown, safeError("read call state", err)
+	}
+	state, ok := value.Value().(int32)
+	if !ok {
+		return CallUnknown, errors.New("read call state: unexpected type")
+	}
+	return state, nil
+}
+
+// DeleteCall removes a finished call from the modem's call list.
+func (c *Client) DeleteCall(ctx context.Context, modem, call dbus.ObjectPath) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	if err := c.conn.Object(service, modem).CallWithContext(ctx, voiceIF+".DeleteCall", 0, call).Err; err != nil {
+		return safeError("delete call", err)
+	}
+	return nil
+}
+
+func (c *Client) callMethod(ctx context.Context, call dbus.ObjectPath, method string) error {
+	if err := c.conn.Object(service, call).CallWithContext(ctx, callIF+"."+method, 0).Err; err != nil {
+		return safeError(method+" call", err)
+	}
+	return nil
+}

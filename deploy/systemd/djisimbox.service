@@ -25,7 +25,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-PrivateDevices=true
+# Calls read and write the modem's USB sound card; every other device stays closed.
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+SupplementaryGroups=audio
+# The adb client used to route call audio inside the modem needs a writable home.
+Environment=HOME=/var/lib/djisimbox
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
