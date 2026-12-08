@@ -47,6 +47,18 @@ func ICCIDEndingLabel(language, suffix string) string {
 	return wordingFor(language).iccidEnding + suffix
 }
 
+// SIMLabel names a SIM in messages: its configured name, else its own number, else
+// the last four digits of its ICCID.
+func SIMLabel(language, name, ownNumber, iccid string) string {
+	switch {
+	case name != "":
+		return name
+	case ownNumber != "":
+		return ownNumber
+	}
+	return ICCIDEndingLabel(language, iccid[max(0, len(iccid)-4):])
+}
+
 // Message contains display metadata and an unmodified SMS body.
 type Message struct {
 	Language  string

@@ -1,0 +1,206 @@
+package gateway
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/samuelncui/djisimbox/internal/modem"
+)
+
+// run starts the call loop and stops it when the test ends.
+func (h *harness) run() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.gw.Run(ctx) }()
+	h.t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			h.t.Error(err)
+		}
+	})
+}
+
+// message delivers a command, retrying while the loop is still starting.
+func (h *harness) message(from int64, text string) {
+	h.gw.Message(context.Background(), from, text)
+}
+
+// waitFor polls until cond holds.
+func (h *harness) waitFor(what string, cond func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (m *fakeModem) snapshot() (dialed, tones, sms []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.dialed...), append([]string(nil), m.tones...), append([]string(nil), m.sms...)
+}
+
+func TestOutgoingCallRingsTheUserThenDials(t *testing.T) {
+	h := newHarness(t)
+	peer := newFakePeer(t)
+	h.tg.answer = peer
+	h.modem.dialTo = modem.CallRingingOut
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.message(user, "/call +65 9123-4567")
+
+	// The user is rung first; the number is dialed after they answer.
+	<-h.tg.rang
+	h.waitFor("dial", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 1 })
+	if dialed, _, _ := h.modem.snapshot(); dialed[0] != string(modemPath)+" +6591234567" {
+		t.Fatalf("dialed %q", dialed)
+	}
+	// Ringback plays until the far end answers.
+	h.waitFor("ringback", func() bool { return peer.sent() >= 5 })
+	h.modem.set(modem.CallActive)
+	time.Sleep(100 * time.Millisecond)
+
+	// A digit during the call is a tone, not a new call.
+	h.message(user, "1#")
+	h.waitFor("tones", func() bool { _, tones, _ := h.modem.snapshot(); return len(tones) == 1 })
+	if _, tones, _ := h.modem.snapshot(); tones[0] != string(callPath)+" 1#" {
+		t.Fatalf("tones %q", tones)
+	}
+
+	// /hangup ends the call and the record follows.
+	h.message(user, "/hangup")
+	h.waitFor("record", func() bool { return len(h.tg.records()) == 1 })
+	if record := h.tg.records()[0]; !strings.Contains(record, "outgoing") || !strings.Contains(record, "Answered") ||
+		!strings.Contains(record, "+6581234567") {
+		t.Fatalf("record %q", record)
+	}
+	if _, hangups := h.modem.counts(); hangups != 1 {
+		t.Fatalf("hangups = %d", hangups)
+	}
+}
+
+func TestOutgoingCallFarEndBusy(t *testing.T) {
+	h := newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.message(user, "+6591234567")
+	h.waitFor("record", func() bool { return len(h.tg.records()) == 1 })
+	if record := h.tg.records()[0]; !strings.Contains(record, "outgoing") || !strings.Contains(record, "Missed") {
+		t.Fatalf("record %q", record)
+	}
+}
+
+func TestCallBackTheLastCaller(t *testing.T) {
+	h := newHarness(t)
+	h.tg.decline = true
+	h.ring() // An incoming call from +6591234567, declined.
+	h.modem.set(modem.CallRingingIn)
+	h.modem.dialTo = modem.CallActive
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+
+	peer := newFakePeer(t)
+	close(peer.done) // The user hangs up right after the call back connects.
+	answered := make(chan bool, 1)
+	ok := h.gw.Callback(Callback{User: user,
+		Answer: func(context.Context) (Peer, error) { answered <- true; return peer, nil },
+		Reject: func(context.Context) error { answered <- false; return nil }})
+	if !ok || !<-answered {
+		t.Fatal("call back was not answered")
+	}
+	h.waitFor("dial", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 1 })
+	if dialed, _, _ := h.modem.snapshot(); dialed[0] != string(modemPath)+" +6591234567" {
+		t.Fatalf("dialed %q", dialed)
+	}
+}
+
+func TestCallBackWithoutACaller(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	rejected := make(chan struct{})
+	h.gw.Callback(Callback{User: user,
+		Answer: func(context.Context) (Peer, error) { t.Error("answered"); return nil, nil },
+		Reject: func(context.Context) error { close(rejected); return nil }})
+	<-rejected
+	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
+	if reply := h.tg.records()[0]; !strings.Contains(reply, "no incoming call") {
+		t.Fatalf("reply %q", reply)
+	}
+	// Strangers cannot call the gateway at all.
+	if h.gw.Callback(Callback{User: 7}) {
+		t.Fatal("a stranger's call was taken")
+	}
+}
+
+func TestSMSCommand(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	h.message(user, "/sms @work +6591234567 你好\n第二行")
+	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
+	_, _, sms := h.modem.snapshot()
+	if len(sms) != 1 || sms[0] != string(modemB)+" +6591234567 你好\n第二行" {
+		t.Fatalf("sms %q", sms)
+	}
+	if reply := h.tg.records()[0]; reply != "SMS sent to +6591234567" {
+		t.Fatalf("reply %q", reply)
+	}
+}
+
+func TestStrangersAreIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	h.message(7, "/sms +6591234567 hi")
+	h.message(7, "/call +6591234567")
+	time.Sleep(100 * time.Millisecond)
+	if _, _, sms := h.modem.snapshot(); len(sms) != 0 || len(h.tg.records()) != 0 || len(h.tg.rang) != 0 {
+		t.Fatal("a stranger's command was acted on")
+	}
+}
+
+func TestSIMSelectorAndHelp(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	h.message(user, "/sms @1234 +6591234567 hi")
+	h.message(user, "hello")
+	h.message(user, "/hangup")
+	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
+	joined := strings.Join(h.tg.records(), "\n---\n")
+	for _, want := range []string{"No such SIM: 1234", "Commands:", "No call is in progress."} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("replies lack %q:\n%s", want, joined)
+		}
+	}
+	// The ICCID's last digits select the second SIM.
+	route, err := pickRoute(h.gw.routesFor(user), "9999")
+	if err != nil || route.ICCID != iccidB {
+		t.Fatalf("route %+v, %v", route, err)
+	}
+}
+
+func TestRingbackCadence(t *testing.T) {
+	frame := make([]int16, 160)
+	ringbackFrame(frame, 10)
+	if peak := maxAbs(frame); peak < 4000 {
+		t.Fatalf("tone frame peak %d", peak)
+	}
+	ringbackFrame(frame, 100)
+	if peak := maxAbs(frame); peak != 0 {
+		t.Fatalf("silent frame peak %d", peak)
+	}
+}
+
+func maxAbs(frame []int16) int {
+	peak := 0
+	for _, s := range frame {
+		peak = max(peak, int(s), -int(s))
+	}
+	return peak
+}

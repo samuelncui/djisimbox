@@ -110,3 +110,25 @@ func (c *Client) callMethod(ctx context.Context, call dbus.ObjectPath, method st
 	}
 	return nil
 }
+
+// SendSMS sends a text from a modem's SIM and removes the sent message from the
+// modem's list afterwards; ModemManager splits long text into parts.
+func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string) error {
+	if number == "" || text == "" {
+		return errors.New("send SMS: number and text are required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*controlTimeout)
+	defer cancel()
+	var sms dbus.ObjectPath
+	properties := map[string]dbus.Variant{"number": dbus.MakeVariant(number), "text": dbus.MakeVariant(text)}
+	if err := c.conn.Object(service, modem).CallWithContext(ctx, messagingIF+".Create", 0, properties).Store(&sms); err != nil {
+		return safeError("create SMS", err)
+	}
+	defer func() {
+		_ = c.conn.Object(service, modem).CallWithContext(context.WithoutCancel(ctx), messagingIF+".Delete", 0, sms).Err
+	}()
+	if err := c.conn.Object(service, sms).CallWithContext(ctx, smsIF+".Send", 0).Err; err != nil {
+		return safeError("send SMS", err)
+	}
+	return nil
+}

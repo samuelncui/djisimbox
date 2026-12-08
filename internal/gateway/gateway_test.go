@@ -14,6 +14,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
 
+	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
@@ -23,6 +24,9 @@ const (
 	modemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/0")
 	callPath  = dbus.ObjectPath("/org/freedesktop/ModemManager1/Call/1")
 	user      = int64(700000001)
+	iccidA    = "8900000000000005678"
+	iccidB    = "8900000000000009999"
+	modemB    = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/1")
 )
 
 type fakeModem struct {
@@ -32,10 +36,39 @@ type fakeModem struct {
 	hangups  int
 	deletes  int
 	acceptTo int32 // state after Accept
+	dialTo   int32 // state after Dial
+	dialed   []string
+	tones    []string
+	sms      []string
 }
 
 func (m *fakeModem) Devices(context.Context) ([]modem.Device, error) {
-	return []modem.Device{{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1"}}, nil
+	return []modem.Device{
+		{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1", SIMID: iccidA, OwnNumber: "+6581234567"},
+		{Path: modemB, Sysfs: "/sys/devices/usb4/4-1", SIMID: iccidB},
+	}, nil
+}
+
+func (m *fakeModem) Dial(_ context.Context, device dbus.ObjectPath, number string) (dbus.ObjectPath, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dialed = append(m.dialed, string(device)+" "+number)
+	m.state = m.dialTo
+	return callPath, nil
+}
+
+func (m *fakeModem) SendDTMF(_ context.Context, call dbus.ObjectPath, digits string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tones = append(m.tones, string(call)+" "+digits)
+	return nil
+}
+
+func (m *fakeModem) SendSMS(_ context.Context, device dbus.ObjectPath, number, text string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sms = append(m.sms, string(device)+" "+number+" "+text)
+	return nil
 }
 
 func (m *fakeModem) Accept(context.Context, dbus.ObjectPath) error {
@@ -228,16 +261,20 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, modem: &fakeModem{state: modem.CallRingingIn, acceptTo: modem.CallActive},
 		tg: &fakeTelegram{rang: make(chan time.Time, 4)}, audio: &fakeAudio{line: newFakeLine()}}
 	h.sent = func(int64) bool { return true }
-	h.gw = New("en", h.modem, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
+	cfg := &config.Config{Language: config.LanguageEnglish, Routes: []config.Route{
+		{ICCID: iccidA, Recipients: []string{"700000001"}},
+		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
+	}}
+	h.gw = New(cfg, h.modem, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait =
-		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond
+	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait, h.gw.dialTimeout =
+		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
 	return h
 }
 
 func (h *harness) ring() {
 	h.gw.incoming(context.Background(), Ring{User: user, Label: "SIM 5678", Notice: 1,
-		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567"}})
+		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}})
 }
 
 func (h *harness) record() string {

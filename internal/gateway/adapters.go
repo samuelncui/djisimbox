@@ -34,13 +34,31 @@ func (t TelegramAccount) Ring(ctx context.Context, user int64) (Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	peer := newPeer(conn)
+	return waitConnected(ctx, newPeer(conn))
+}
+
+// IncomingCallback adapts a Telegram call placed to the account.
+func IncomingCallback(in *tgcalls.IncomingCall) Callback {
+	return Callback{
+		User: in.UserID(),
+		Answer: func(ctx context.Context) (Peer, error) {
+			conn, err := in.Accept(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return waitConnected(ctx, newPeer(conn))
+		},
+		Reject: in.Reject,
+	}
+}
+
+func waitConnected(ctx context.Context, p *peer) (Peer, error) {
 	timer := time.NewTimer(connectTimeout)
 	defer timer.Stop()
 	select {
-	case <-peer.connected:
-		return peer, nil
-	case <-peer.done:
+	case <-p.connected:
+		return p, nil
+	case <-p.done:
 		return nil, errors.New("Telegram call ended before its media connected")
 	case <-timer.C:
 		return nil, errors.New("Telegram call media did not connect")

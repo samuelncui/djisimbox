@@ -20,6 +20,7 @@ import (
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/telegram"
+	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
@@ -120,8 +121,20 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		results <- err
 	}()
 	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
-	calls := gateway.New(cfg.Language, inbox, gateway.TelegramAccount{Account: account},
+	calls := gateway.New(cfg, inbox, gateway.TelegramAccount{Account: account},
 		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB}, app.NoticeSent(pending), logger)
+	account.OnMessage(calls.Message)
+	account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
+		if calls.Callback(gateway.IncomingCallback(in)) {
+			return
+		}
+		// Not a recipient, or another call is in progress; the update loop must not wait.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = in.Reject(ctx)
+		}()
+	})
 	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, calls, logger) }()
 	first := <-results
 	cancel()

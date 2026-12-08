@@ -43,6 +43,24 @@ func (o fakeVoiceObject) DeleteCall(path dbus.ObjectPath) *dbus.Error {
 	return nil
 }
 
+type fakeMessaging struct{ v *fakeVoice }
+
+func (o fakeMessaging) Create(properties map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	number, _ := properties["number"].Value().(string)
+	text, _ := properties["text"].Value().(string)
+	o.v.record("Create:" + number + ":" + text)
+	return root + "/SMS/5", nil
+}
+
+func (o fakeMessaging) Delete(path dbus.ObjectPath) *dbus.Error {
+	o.v.record("DeleteSMS:" + string(path))
+	return nil
+}
+
+type fakeSMS struct{ v *fakeVoice }
+
+func (o fakeSMS) Send() *dbus.Error { o.v.record("Send"); return nil }
+
 type fakeCallObject struct{ v *fakeVoice }
 
 func (o fakeCallObject) Start() *dbus.Error  { o.v.record("Start"); return nil }
@@ -114,6 +132,8 @@ func TestCallControlContract(t *testing.T) {
 		{fakeVoiceObject{v}, modemPath, voiceIF},
 		{fakeCallObject{v}, callPath, callIF},
 		{fakeCallProperties{v}, callPath, propertiesIF},
+		{fakeMessaging{v}, modemPath, messagingIF},
+		{fakeSMS{v}, root + "/SMS/5", smsIF},
 	} {
 		if err := server.Export(export.value, export.path, export.iface); err != nil {
 			t.Fatal(err)
@@ -154,6 +174,10 @@ func TestCallControlContract(t *testing.T) {
 	if err := c.DeleteCall(ctx, modemPath, callPath); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.SendSMS(ctx, modemPath, "+6591234567", "你好"); err != nil {
+		t.Fatal(err)
+	}
+
 	// A call ModemManager no longer exports reads as terminated.
 	if state, err := c.CallState(ctx, root+"/Call/99"); err != nil || state != CallTerminated {
 		t.Fatalf("missing call state = %d, %v", state, err)
@@ -161,7 +185,8 @@ func TestCallControlContract(t *testing.T) {
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	want := []string{"Accept", "SendDtmf:12#", "Hangup", "Hangup", "Start"}
+	want := []string{"Accept", "SendDtmf:12#", "Hangup", "Hangup", "Start",
+		"Create:+6591234567:你好", "Send", "DeleteSMS:/org/freedesktop/ModemManager1/SMS/5"}
 	if len(v.calls) != len(want) {
 		t.Fatalf("methods = %v, want %v", v.calls, want)
 	}
