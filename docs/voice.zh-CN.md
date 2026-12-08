@@ -1,12 +1,44 @@
-# 通话音频（实验）
+# 打电话（实验）
 
 [English](voice.md) · **简体中文**
 
-DJI 模块的固件关掉了"通话声音走 USB"的标准指令，直接打开 USB 声卡只能录到静音。`--voice` 选项装的是补上这条声音通道的部分：模块每次接入时，板子自动往模块里加载一组运行时文件，之后板子就能通过一块 USB 声卡收发通话双方的声音（8 kHz 单声道）。
+装上通话音频后，djisimbox 就是一个电话网关：打到这张 SIM 的电话会在你的 Telegram 上响，你也可以给网关账号发消息，用这张卡打电话、发短信。电话由发通知的同一个 Telegram 账号打给你，官方 Telegram App 把它当普通的 Telegram 通话，iPhone 上是系统来电界面。
 
-djisimbox 本身还不会接听、拨打或转接电话，来电仍然只发文字提醒。这一步只是把声音通道准备好。
+DJI 模块的固件关掉了"通话声音走 USB"的标准指令。`--voice` 装的就是补上这一块的部分：djisimbox 往每个模块里加载一组运行时文件，之后板子就能通过一块 USB 声卡和模块收发通话声音（8 kHz 单声道）。
 
-已验证：固件 `QDC507GLEFM21_01.001.01.005` 的模块，接在 Orange Pi Zero 2W（Armbian / Debian 13）上，VoLTE 来电与拨出都能双向通话。其他固件需要自己验证。
+现状：声音通道（固件 `QDC507GLEFM21_01.001.01.005`，Orange Pi Zero 2W，Armbian / Debian 13）和板子发起的 Telegram 通话（iPhone 用 Wi-Fi 和用蜂窝数据）都分别在实机上验证过。其他固件需要自己验证。
+
+## 电话怎么接通
+
+**有人打进来。** 先收到文字提醒，写着来电号码、哪张卡和时间；随后网关账号用 Telegram 打给这张卡的第一个接收人。
+
+- 接听：djisimbox 接起这通电话，接通双方的声音。
+- 拒接：挂断这通电话，对方会听到挂断。
+- 没接：手机来电继续响给对方听；对方挂断后，Telegram 那边也停止呼叫。
+
+每通电话结束后会再发一条通话记录：已接通（含时长）、未接、已拒接或未能接通，带号码和卡。
+
+**命令。** 在 Telegram 里发给网关账号。只有配置里这张卡的接收人能用；其他人的消息和来电一律忽略。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/call 号码`，或直接发号码 | 网关先打给你，你接起后再拨出，对方接通前放回铃音 |
+| 用 Telegram 直接打给网关账号 | 回拨最近一个来电 |
+| 通话中发数字 | 按键音，用于语音菜单 |
+| `/hangup` | 挂断当前通话 |
+| `/sms 号码 内容` | 发短信，并回复发送结果 |
+
+有多张卡时，默认用你作为接收人的第一张卡。要换卡，在命令后面紧跟 `@` 加卡名或 ICCID 尾号，例如 `/call @5678 +6591234567`、`/sms @5678 +6591234567 马上到`。发其他内容会收到命令说明。
+
+## 限制
+
+- 同一时间只能有一通电话，这是一个 Telegram 账号的上限。通话中再有来电，只发文字提醒。
+- Telegram 来电界面显示的是网关账号，不是来电号码；号码在提醒和通话记录里。
+- iPhone 的地区设成中国时，Telegram App 不使用系统来电界面。
+- Telegram 通话不能走代理：板子要能直连 Telegram，包括 UDP。
+- 声音是 8 kHz，和普通电话一样。
+- 模块重启或插入时，服务会重启以重建队列，正在进行的通话（不论在哪个模块上）会断开。
+- Telegram 会重点关注用非官方客户端登录的账号；网关账号请专门给盒子用。
 
 ## 前提：模块要先解锁一次
 
@@ -31,47 +63,26 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 装了什么：
 
 - 运行时文件到 `/usr/local/lib/djisimbox/voice/`；
-- 加载脚本到 `/usr/local/sbin/djisimbox-voice-load`；
-- udev 规则和 `djisimbox-voice-load.service`，模块一接入就触发加载。
+- `djisimbox-adb.service`：以 root 运行、只监听本机回环端口的 ADB 服务端，djisimbox 通过它访问模块。
 
-模块内部的 `/tmp` 每次重启都会清空，所以每次接入都要重新加载一遍，这正是要自动化的原因。加载是幂等的：已经加载过的模块会跳过，没解锁的模块和其他型号会被忽略。
+模块内部的 `/tmp` 每次重启都会清空。djisimbox 启动时和之后每 15 秒检查一遍所有模块，哪个缺运行时就加载；没解锁的模块和内核不符的模块不动。
 
-查看结果：
-
-```sh
-systemctl status djisimbox-voice-load
-journalctl -u djisimbox-voice-load
-```
-
-成功时每个模块会打印 `runtime loaded` 或 `runtime already loaded`，最后一行是本次处理的模块数。
-
-## 验证双向声音
-
-运行时加载之后，板子上会多出一块 USB 声卡（`aplay -l` 里的 `EG25G-QDC507`）。模块内的声音路由要在**每通电话接通后**单独启动一次，挂断后关掉：
+## 检查
 
 ```sh
-# 接通后，在模块里启动声音路由（card 号按 aplay -l 的实际结果替换）
-adb shell '/tmp/mavo-pcm-bridge.armv7 --voice-route-session &'
-
-# 录 6 秒对方的声音
-arecord -D plughw:CARD=QDC507 -f S16_LE -r 8000 -c 1 -d 6 /tmp/rx.wav
-
-# 放一段声音给对方听（同样是 8 kHz 单声道）
-aplay -D plughw:CARD=QDC507 /tmp/tx.wav
-
-# 挂断后关掉路由
-adb shell '/tmp/mavo-pcm-bridge.armv7 --audio-disable'
+sudo -u djisimbox /usr/local/bin/djisimbox check
+sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 50
 ```
 
-这块声卡被读写过一次之后可能变哑，所以每通电话都要重新启动一次路由。录音断断续续时，给 `arecord`/`aplay` 加 `--buffer-size=8192 --period-size=1024`。
+`check` 输出里的 `call_audio` 列出每个模块的 `adb_transport` 和 `sound_card`，缺什么则在 `error` 里说明。日志里，运行时加载进模块时出现 `voice runtime loaded`，每通电话有 `call connected` 和 `call ended`。
 
 ## 停用
 
 ```sh
-sudo systemctl disable --now djisimbox-voice-load
-sudo rm /etc/udev/rules.d/95-djisimbox-voice.rules /etc/systemd/system/djisimbox-voice-load.service
-sudo rm -rf /usr/local/lib/djisimbox/voice /usr/local/sbin/djisimbox-voice-load
-sudo systemctl daemon-reload && sudo udevadm control --reload
+sudo systemctl disable --now djisimbox-adb
+sudo rm /etc/systemd/system/djisimbox-adb.service
+sudo rm -rf /usr/local/lib/djisimbox/voice /var/lib/djisimbox-adb
+sudo systemctl daemon-reload && sudo systemctl restart djisimbox
 ```
 
-模块里加载的驱动在模块下次重启后自动消失。短信、彩信和来电提醒不受影响。
+之后来电只发文字提醒。模块里加载的驱动在各模块下次重启后自动消失。短信、彩信和来电提醒不受影响。

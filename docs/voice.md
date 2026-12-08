@@ -1,12 +1,44 @@
-# Call audio (experimental)
+# Phone calls (experimental)
 
 **English** · [简体中文](voice.zh-CN.md)
 
-The DJI modem's firmware removes the standard commands that route call audio over USB, so opening its USB sound card records silence. The `--voice` option installs the missing piece: every time the modem is connected, the board loads a set of runtime files into it, after which the board can send and receive call audio through a USB sound card (8 kHz mono).
+With call audio installed, djisimbox works as a phone gateway: calls to the SIM ring on your Telegram, and you can call out and send SMS from the SIM by messaging the gateway account. Calls go through the same Telegram account that sends your notifications; the official Telegram app shows them like any Telegram call, with the system call screen on iPhone.
 
-djisimbox itself does not yet answer, place or bridge calls; incoming calls still produce text notifications only. This step only prepares the audio path.
+The modem's firmware removes the standard commands that route call audio over USB. The `--voice` option installs the missing piece: djisimbox loads a set of runtime files into each modem, after which the board exchanges call audio with the modem through a USB sound card (8 kHz mono).
 
-Verified on a modem with firmware `QDC507GLEFM21_01.001.01.005` attached to an Orange Pi Zero 2W (Armbian / Debian 13): VoLTE calls in both directions carry audio both ways. Other firmware needs its own testing.
+Status: the audio path (firmware `QDC507GLEFM21_01.001.01.005`, Orange Pi Zero 2W, Armbian / Debian 13) and Telegram calls from the board (iPhone on Wi-Fi and on mobile data) were each verified on hardware. Other firmware needs its own testing.
+
+## How calls work
+
+**Incoming call.** The text notice comes first, with the caller's number, the SIM and the time. Then the gateway account calls the first recipient of that SIM on Telegram.
+
+- Answer: djisimbox answers the SIM call and connects the audio.
+- Decline: the SIM call is hung up, so the caller hears it end.
+- No answer: the SIM call keeps ringing for the caller; when they hang up, the Telegram call stops.
+
+After every call a call log message follows: answered (with duration), missed, declined or failed, with the number and the SIM.
+
+**Commands.** Send these to the gateway account in Telegram. Only recipients configured for a SIM can use them; messages and calls from anyone else are ignored.
+
+| Command | What happens |
+| --- | --- |
+| `/call NUMBER`, or just the number | The gateway calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up |
+| Call the gateway account on Telegram | It calls back your last caller |
+| Digits during a call | Keypad tones, for menus |
+| `/hangup` | Ends the current call |
+| `/sms NUMBER TEXT` | Sends an SMS and replies with the result |
+
+With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last digits of its ICCID right after the command, for example `/call @5678 +6591234567` or `/sms @5678 +6591234567 On my way`. Any other message gets the list of commands.
+
+## Limits
+
+- One call at a time, the most a Telegram account can hold. Another incoming call during a call gets only its text notice.
+- The Telegram call screen shows the gateway account, not the caller's number; the notice and the call log carry the number.
+- When an iPhone's region is set to China, the Telegram app does not use the system call screen.
+- Telegram calls cannot go through a proxy: the board needs direct access to Telegram, including UDP.
+- Audio is 8 kHz, like an ordinary phone call.
+- When a modem restarts or is plugged in, the service restarts to rebuild its queue, which ends a call in progress on any modem.
+- Telegram watches accounts that use unofficial clients; keep the gateway account dedicated to the box.
 
 ## Prerequisite: unlock each modem once
 
@@ -31,47 +63,26 @@ Once installed, later runs of the plain install command keep it up to date; you 
 What it installs:
 
 - the runtime files in `/usr/local/lib/djisimbox/voice/`;
-- the loader at `/usr/local/sbin/djisimbox-voice-load`;
-- a udev rule and `djisimbox-voice-load.service` that load the runtime when a modem appears.
+- `djisimbox-adb.service`, an ADB server running as root on the loopback port, through which djisimbox reaches the modems.
 
-The modem's `/tmp` is cleared on every modem reboot, so the runtime has to be loaded on every connection — which is what this automates. Loading is idempotent: a modem that already runs the runtime is skipped, and modems that are not unlocked or are a different model are ignored.
+The modem's `/tmp` is cleared on every modem reboot. djisimbox checks every modem on start and every 15 seconds, and loads the runtime where it is missing; modems that are not unlocked, or run another kernel, are left alone.
 
-Check the result:
-
-```sh
-systemctl status djisimbox-voice-load
-journalctl -u djisimbox-voice-load
-```
-
-On success each modem prints `runtime loaded` or `runtime already loaded`, and the last line counts the modems handled.
-
-## Check audio both ways
-
-Once the runtime is loaded, the board gains a USB sound card (`EG25G-QDC507` in `aplay -l`). Audio routing inside the modem has to be started **after each call connects** and stopped after it ends:
+## Check
 
 ```sh
-# After the call connects, start routing inside the modem
-adb shell '/tmp/mavo-pcm-bridge.armv7 --voice-route-session &'
-
-# Record six seconds of the other side
-arecord -D plughw:CARD=QDC507 -f S16_LE -r 8000 -c 1 -d 6 /tmp/rx.wav
-
-# Play something for the other side to hear (also 8 kHz mono)
-aplay -D plughw:CARD=QDC507 /tmp/tx.wav
-
-# After hanging up, turn routing off
-adb shell '/tmp/mavo-pcm-bridge.armv7 --audio-disable'
+sudo -u djisimbox /usr/local/bin/djisimbox check
+sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 50
 ```
 
-The sound card may go silent after one use, so start routing again for every call. If audio stutters, add `--buffer-size=8192 --period-size=1024` to `arecord` and `aplay`.
+In the `check` output, `call_audio` lists each modem with its `adb_transport` and `sound_card`, or an `error` explaining what is missing. The log shows `voice runtime loaded` when the runtime goes into a modem, and `call connected` / `call ended` for each call.
 
 ## Remove
 
 ```sh
-sudo systemctl disable --now djisimbox-voice-load
-sudo rm /etc/udev/rules.d/95-djisimbox-voice.rules /etc/systemd/system/djisimbox-voice-load.service
-sudo rm -rf /usr/local/lib/djisimbox/voice /usr/local/sbin/djisimbox-voice-load
-sudo systemctl daemon-reload && sudo udevadm control --reload
+sudo systemctl disable --now djisimbox-adb
+sudo rm /etc/systemd/system/djisimbox-adb.service
+sudo rm -rf /usr/local/lib/djisimbox/voice /var/lib/djisimbox-adb
+sudo systemctl daemon-reload && sudo systemctl restart djisimbox
 ```
 
-The drivers loaded inside the modem disappear when the modem next reboots. SMS, MMS and incoming-call notifications are unaffected.
+Incoming calls then produce text notices only. The drivers loaded inside the modems disappear when each modem next reboots. SMS, MMS and call notices are unaffected.

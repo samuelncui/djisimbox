@@ -72,6 +72,7 @@ After successful delivery, `queue.Messages` should return to `0`. Check status a
 - **SMS present, but no Telegram notification:** Check status and logs, Wi-Fi access to Telegram, the configured ICCID and user ID, and that the recipient is a contact of the account. `account is not logged in` in the log means the session ended: [sign in again](#the-telegram-account). `rate limited` means Telegram asked the account to wait; delivery resumes on its own. After fixing the issue, check the configuration, restart the service, and send another test SMS.
 - **Cellular interface protection fails:** Confirm systemd-networkd is active and the modem's USB identity is `2c7c:0125`, then run the install command again. Other hardware or network managers need their own interface protection setup.
 - **SMS works, but call alerts do not:** The installer does not configure voice or VoLTE. Call alerts require a real incoming-call test with each SIM, firmware, and carrier combination.
+- **Alerts arrive, but calls do not ring on Telegram:** see the [phone calls check](voice.md#check).
 
 ## Network outages, restarts, and SIM changes
 

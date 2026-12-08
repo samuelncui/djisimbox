@@ -39,7 +39,7 @@ Test SMS
 
 - **Upgrade**: run the same command again; your configuration is kept.
 - **Add a SIM, change recipients or language**: run `sudo djisimbox setup` to go through the guide again, or add `-- --setup` to the install command to upgrade and enter the guide.
-- **Experimental call audio**: see [call audio](voice.md).
+- **Phone calls (experimental)**: answer the SIM's calls on Telegram, call out and send SMS; see [phone calls](voice.md).
 - **Skip the guide (unattended)**: works once the account is signed in, because a login code has to be typed. Store `TG_API_ID=...` and `TG_API_HASH=...` lines in a file only root can read, give the language and recipients as options, and add `--yes` so nothing is asked:
 
   ```sh

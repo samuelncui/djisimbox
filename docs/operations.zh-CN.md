@@ -72,6 +72,7 @@ sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 - **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID 和用户编号，以及收件人是否是账号的联系人。日志里出现 `account is not logged in` 表示登录已失效，需要[重新登录](#telegram-账号)；出现 `rate limited` 表示 Telegram 要求账号等待，之后会自动继续投递。修正后检查配置并重启服务，再发测试短信。
 - **蜂窝网口保护失败**：确认 systemd-networkd 正在运行、模块 USB 身份为 `2c7c:0125`，再运行一次安装命令。其他硬件或网络管理器需另行配置网口保护。
 - **短信正常，来电没有通知**：安装器不会配置语音或 VoLTE。每种 SIM、固件和运营商组合都需实际拨入测试。
+- **有来电提醒，但 Telegram 不响**：见[打电话的检查方法](voice.zh-CN.md#检查)。
 
 ## 断网、重启与换卡
 

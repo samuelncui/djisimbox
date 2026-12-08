@@ -14,8 +14,8 @@
 ## 仓库其他模块相关部署件
 
 - **主机蜂窝网口保护规则**：[../deploy/networkd/05-djisimbox-sms-only.network](../deploy/networkd/05-djisimbox-sms-only.network)（按 `2c7c:0125` 锁定 `always-down`）
-- **通话音频自动加载**：[../deploy/voice/load.sh](../deploy/voice/load.sh)、[../deploy/voice/runtime.manifest](../deploy/voice/runtime.manifest)、[../deploy/udev/95-djisimbox-voice.rules](../deploy/udev/95-djisimbox-voice.rules)、[../deploy/systemd/djisimbox-voice-load.service](../deploy/systemd/djisimbox-voice-load.service)
-- **面向用户的安装与验证说明**：[../docs/voice.zh-CN.md](../docs/voice.zh-CN.md) / [../docs/voice.md](../docs/voice.md)
+- **通话音频**：运行时来源 [../deploy/voice/runtime.manifest](../deploy/voice/runtime.manifest)、ADB 服务 [../deploy/systemd/djisimbox-adb.service](../deploy/systemd/djisimbox-adb.service)；加载与配对在程序里（`internal/voice`），电话网关在 `internal/gateway`
+- **面向用户的打电话说明**：[../docs/voice.zh-CN.md](../docs/voice.zh-CN.md) / [../docs/voice.md](../docs/voice.md)
 - **Go 服务端架构边界**：[../.agents/architecture.md](../.agents/architecture.md)
 
 本机私有设备台账与无再分发许可的第三方内核运行时备份不在开源目录中，仅留存在本地忽略目录 `.local/modem/`。

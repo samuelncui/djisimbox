@@ -23,7 +23,7 @@ This is an early version. SMS, MMS notifications and call alerts have been verif
 ## Before you use it
 
 - The installer keeps the supported modem's cellular network interfaces down so Telegram uses Wi-Fi. SIM plans and roaming may still incur charges; check with your carrier.
-- Call support sends text alerts only. It does not answer calls or carry call audio; make a test call to confirm alerts work. An experimental [call-audio path](docs/voice.md) can be installed separately; the program still does not answer calls.
+- Without the optional call audio, calls produce text alerts only; make a test call to confirm alerts work. With [phone calls (experimental)](docs/voice.md) installed, calls to the SIM ring on Telegram, and you can call out and send SMS from the SIM by messaging the gateway account.
 - MMS support forwards the notification only: sender, size and expiry. Downloading MMS content needs the SIM's cellular data, which stays off.
 - The box signs in as a regular Telegram account through an unofficial client. Telegram may restrict such accounts; use a dedicated account, not your own, and keep its session file private.
 - Read the [delivery and restart behavior](docs/operations.md#network-outages-restarts-and-sim-changes) before relying on notifications.

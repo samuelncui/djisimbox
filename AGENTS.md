@@ -15,7 +15,7 @@
 | **4G 模块工具与资料（开源）** | [modem/README.md](modem/README.md) | QDC507 解锁脚本（`modem/scripts/`）、解锁指南（`modem/unlock.md`）、VoLTE 与通话方案调研 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | 组件职责、短信/来电生命周期、内存/安全约束、Go 测试 |
 | 构建、CI 与发布 | [.agents/releasing.md](.agents/releasing.md) | CI 门禁、运行包 allowlist（`scripts/build-release.py`）、标签发布 |
-| 公开部署件 | `deploy/` & `install.sh` | systemd、udev、networkd、polkit 与 `--voice` 运行时加载器 |
+| 公开部署件 | `deploy/` & `install.sh` | systemd、networkd、polkit 与 `--voice` 的 ADB 服务（运行时由程序自己加载） |
 | 本地私有资产（不入库） | `.local/README.md`（若工作区存在） | 本机模块台账与第三方运行时备份（`.local/modem/`）、主板运维记录（`.local/board/`） |
 
 ## 新增与变更归属规则

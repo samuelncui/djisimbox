@@ -62,17 +62,17 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 
 主机保护无法限制固件内部 IMS 流量，不能作为免漫游费用保证。[ModemManager 的 LTE 连接说明](https://modemmanager.org/docs/modemmanager/ip-connectivity-setup-in-lte-modems/)区分模块注册、初始 bearer 与主机数据路径。
 
-## 通话音频通道（实验）
+## 通话音频与电话网关（实验）
 
-模块固件移除了 `AT+QPCMV`/`AT+QDAI`，通话音频无法用标准方式接到 USB。`install.sh --voice` 安装的部分补上这条通道：模块接入时把三个运行时文件推进模块并加载驱动，之后主机获得一块 8 kHz 单声道 USB 声卡。由于运行时文件没有公开源码和再分发许可，仓库只在 `deploy/voice/runtime.manifest` 记录来源提交与 SHA-256，由安装器下载并校验；安装前提（模块需先完成一次性解锁）见[通话音频](../docs/voice.zh-CN.md)，具体解锁脚本与操作说明见 [modem/unlock.md](../modem/unlock.md)。
+模块固件移除了 `AT+QPCMV`/`AT+QDAI`，通话音频无法用标准方式接到 USB。`install.sh --voice` 安装的部分补上这条通道：程序把三个运行时文件推进模块并加载驱动，之后主机获得一块 8 kHz 单声道 USB 声卡。由于运行时文件没有公开源码和再分发许可，仓库只在 `deploy/voice/runtime.manifest` 记录来源提交与 SHA-256，由安装器下载并校验；安装前提（模块需先完成一次性解锁）见[打电话](../docs/voice.zh-CN.md)，具体解锁脚本与操作说明见 [modem/unlock.md](../modem/unlock.md)。
 
-事实归属：模块内核版本和驱动加载状态由模块自身报告，加载脚本（`deploy/voice/load.sh`）只读取不缓存；模块与 USB 声卡的对应关系由内核在接入时建立。模块 `/tmp` 随模块重启清空，所以加载由 udev 规则触发 `djisimbox-voice-load.service` 在每次接入时幂等执行，跳过未解锁模块与不匹配的内核版本，并按 ADB transport id 区分多模块。
+事实归属：模块内核版本和驱动加载状态由模块自身报告，程序（`internal/voice`）只读取不缓存。模块、ADB transport 与主机声卡按 ModemManager 报告的 USB 设备路径配对，每通电话现查。模块 `/tmp` 随模块重启清空，所以网关启动时和之后每 15 秒检查每个模块，缺运行时就加载（本地与模块内两次 SHA-256 校验，跳过未解锁模块与不匹配的内核）。ADB 服务端需要 root 访问模块的 USB 接口，由 `djisimbox-adb.service` 常驻、只监听回环端口；djisimbox 以服务用户身份连接它。每通电话接通后启动模块内声音路由、挂断后关闭，声卡用 `arecord`/`aplay` 读写。
 
-Go 程序目前不参与这条通道，也不做呼叫控制；来电仍只产生文字通知。手动验证步骤与每通电话的桥接命令见[通话音频](../docs/voice.zh-CN.md)。做常驻呼叫服务时，这部分逻辑应移入程序，与 ModemManager 的 Voice 接口一起处理模块与声卡的配对，届时独立的加载脚本和接入触发服务可以删除。
+已知限制：模块重新枚举时服务按原有设计重启以重建内存队列，正在进行的通话会断开。
 
-### 电话网关（2026-12-09 决定，开发中）
+### 电话网关（2026-12-09 决定）
 
-电话网关是 djisimbox 的一部分：同一个程序、同一个服务、同一份配置，不做独立工具。短信、彩信和来电提醒也改由这个 Telegram **用户账号**发送，不再需要 bot（bot 不能通话；一个账号承担全部收发）。它把 SIM 卡的电话接到用户的 Telegram：来电时呼叫用户，接通后桥接模块声卡与 Telegram 通话；拨出由用户发消息触发。实现全程纯 Go（gotd/td 做信令与一对一通话、pion 做传输、go-opus 做编解码），主程序保持无 cgo 的静态编译。方案对比与实测结论见 [modem/voice-call-research.md](../modem/voice-call-research.md) 第八节；可行性原型暂在 `tgcall/`，并入主程序后删除。
+电话网关是 djisimbox 的一部分：同一个程序、同一个服务、同一份配置，不做独立工具。短信、彩信和来电提醒也改由这个 Telegram **用户账号**发送，不再需要 bot（bot 不能通话；一个账号承担全部收发）。它把 SIM 卡的电话接到用户的 Telegram：来电时呼叫用户，接通后桥接模块声卡与 Telegram 通话；拨出由用户发消息触发。实现全程纯 Go（gotd/td 做信令与一对一通话、pion 做传输、go-opus 做编解码），主程序保持无 cgo 的静态编译。方案对比与实测结论见 [modem/voice-call-research.md](../modem/voice-call-research.md) 第八节；通话代码在 `internal/tgcalls`、`internal/voice` 与 `internal/gateway`。
 
 已定的行为：
 
