@@ -10,7 +10,7 @@ Verified on a modem with firmware `QDC507GLEFM21_01.001.01.005` attached to an O
 
 ## Prerequisite: unlock each modem once
 
-Automatic loading only works on a modem that has been unlocked. As shipped, the modem exposes neither an ADB interface nor a USB audio interface; both have to be enabled once per modem through its AT port, and the change survives reboots. It rewrites the modem's firmware configuration and can leave the modem temporarily unable to enumerate, so the procedure is out of scope for this project.
+Automatic loading only works on a modem that has been unlocked. As shipped, the modem exposes neither an ADB interface nor a USB audio interface; both have to be enabled once per modem through its AT port, and the change survives reboots. It rewrites the modem's firmware configuration and can leave the modem temporarily unable to enumerate; see [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md) in the repository for the unlock script and procedure.
 
 To tell whether a modem is already unlocked: once connected, `adb devices` lists it and `aplay -l` shows a USB sound card for it.
 
