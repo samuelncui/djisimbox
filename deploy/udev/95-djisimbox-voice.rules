@@ -1,0 +1,2 @@
+# Load the call-audio runtime whenever an unlocked DJI modem appears (coldplug included).
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0125", TAG+="systemd", ENV{SYSTEMD_WANTS}+="djisimbox-voice-load.service"

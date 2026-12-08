@@ -1,0 +1,13 @@
+# Call-audio runtime for the DJI/Baiwang QDC507 module (EG25-G, kernel 3.18.44, ARM32).
+# The files are not in this repository: they have no published source or redistribution
+# terms. `install.sh --voice` downloads them from the pinned upstream commit below and
+# checks each SHA-256 before use. Upstream label: qdc507-3.18.44-voice-20260712.5.
+SOURCE_REPO=moluncn/mavo
+SOURCE_COMMIT=0443dfdaf8aec086fd76ba2ee9152fd908114524
+SOURCE_PATH=Resources/ModuleVoice
+KERNEL_RELEASE=3.18.44
+
+# sha256  file  mode inside the module
+3d82d3dec4f1e323201bba87156df9d41438e08314097353f2607f9117211d4a  qdc507_aprv3.ko  0644
+ed3821682d5309969a01c764192c83feff9669c61ef237c69475cd1619cf296c  qdc507_voice.ko  0644
+88d47c15e61d1428a59c821fed804c2e6490e82859a085062f21966b58d167fc  mavo-pcm-bridge.armv7  0755

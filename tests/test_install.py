@@ -386,9 +386,69 @@ printf 'START=%s\\n' "$START"
         self.assertIn("DJISIMBOX_VERSION=vX.Y.Z", result.stdout)
         self.assertIn("sudo djisimbox setup", result.stdout)
         self.assertNotIn("BOT_TOKEN", result.stdout)
-        for option in ["-- --setup", "--no-setup", "--token-file", "--route", "--yes"]:
+        for option in ["-- --setup", "--no-setup", "--token-file", "--route", "--yes", "--voice"]:
             self.assertIn(option, result.stdout)
         self.assertFalse(marker.exists())
+
+
+    # ---- call-audio runtime ----
+
+    def test_voice_option_is_not_forwarded_to_setup(self):
+        result = self.bash('parse_args --voice\nprintf "%s %s %s\\n" "$SETUP_MODE" "$VOICE" "${#SETUP_ARGS[@]}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "auto 1 0\n")
+        self.assertEqual(self.bash('parse_args\nprintf "%s" "$VOICE"\n').stdout, "0")
+
+    FETCH = r"""
+curl() {
+  printf '%s\n' "${@: -1}" >>"$FIXTURE/curl"
+  [[ $1 == -fsSL && $2 == --retry && $3 == 3 && $4 == -o ]] || return 2
+  cp "$FIXTURE/upstream/${6##*/}" "$5"
+}
+fetch_voice_runtime "$FIXTURE/runtime.manifest" "$FIXTURE/voice"
+"""
+
+    def voice_upstream(self, files, manifest_files=None):
+        upstream = self.fixture / "upstream"
+        upstream.mkdir()
+        lines = ["SOURCE_REPO=owner/repo", "SOURCE_COMMIT=abc123", "SOURCE_PATH=Some/Path", "KERNEL_RELEASE=3.18.44", ""]
+        for name, data in files.items():
+            (upstream / name).write_bytes(data)
+        for name, data in (manifest_files or files).items():
+            lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}  0755")
+        (self.fixture / "runtime.manifest").write_text("\n".join(lines) + "\n")
+
+    def test_voice_runtime_is_downloaded_from_pinned_commit_and_verified(self):
+        self.voice_upstream({"a.ko": b"one", "bridge": b"two"})
+        result = self.bash(self.FETCH)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        voice = self.fixture / "voice"
+        self.assertEqual((voice / "a.ko").read_bytes(), b"one")
+        self.assertEqual((voice / "bridge").read_bytes(), b"two")
+        self.assertEqual((voice / "runtime.manifest").read_text(), (self.fixture / "runtime.manifest").read_text())
+        self.assertEqual(sorted(p.name for p in voice.iterdir()), ["a.ko", "bridge", "runtime.manifest"])
+        self.assertEqual(self.curl_log(), [
+            "https://raw.githubusercontent.com/owner/repo/abc123/Some/Path/a.ko",
+            "https://raw.githubusercontent.com/owner/repo/abc123/Some/Path/bridge"])
+
+    def test_voice_runtime_keeps_matching_files(self):
+        self.voice_upstream({"a.ko": b"one", "bridge": b"two"})
+        voice = self.fixture / "voice"
+        voice.mkdir()
+        (voice / "a.ko").write_bytes(b"one")
+        (voice / "bridge").write_bytes(b"stale")
+        result = self.bash(self.FETCH)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((voice / "bridge").read_bytes(), b"two")
+        self.assertEqual(self.curl_log(), ["https://raw.githubusercontent.com/owner/repo/abc123/Some/Path/bridge"])
+
+    def test_voice_runtime_checksum_mismatch_installs_nothing(self):
+        self.voice_upstream({"a.ko": b"tampered"}, manifest_files={"a.ko": b"one"})
+        result = self.bash(self.FETCH + 'touch "$FIXTURE/continued"\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Checksum mismatch: a.ko", result.stderr)
+        self.assertFalse((self.fixture / "continued").exists())
+        self.assertEqual(list((self.fixture / "voice").iterdir()), [])
 
 
 if __name__ == "__main__":

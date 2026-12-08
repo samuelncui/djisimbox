@@ -33,9 +33,9 @@ SHA256SUMS
 每个压缩包的根目录都是 `djisimbox/`，文件清单固定在 `scripts/build-release.py` 的 `SOURCE_FILES`：
 
 - `djisimbox`、`install.sh`、`README.md`、`README.zh-CN.md`、项目 `LICENSE`。
-- `deploy/` 中的五个随项目维护的 systemd、polkit、networkd 文件。
+- `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，以及可选通话音频通道的 udev 规则、systemd 单元、加载脚本和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
 - `examples/config.yaml`、`examples/secrets.yaml`，只包含公开占位值。
-- `docs/install.md`、`operations.md` 及对应的 `*.zh-CN.md`。
+- `docs/install.md`、`operations.md`、`voice.md` 及对应的 `*.zh-CN.md`。
 - `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及 `go.mod` 固定的 godbus/dbus、x/sys 许可证，以及 go.yaml.in/yaml/v3（MIT 与 Apache-2.0）的 LICENSE 和 NOTICE。
 
 脚本逐个复制清单中的普通文件，新增文件需主动加入清单。运行配置、凭证、运行状态、`.git`、开发记录和研究文档不会因位于工作目录而自动入包。依赖许可证从 `go mod download` 后通过 `go mod verify` 的模块目录读取；新增、删除或本地替换依赖时，先审阅并更新许可证清单。压缩包元数据统一为固定时间、UID/GID 和文件权限；`djisimbox` 和 `install.sh` 保留执行权限。
@@ -51,7 +51,7 @@ GitHub 自动生成的 Source code 压缩包是标签对应的公开仓库源码
 ```sh
 command -v dbus-daemon
 bash scripts/check-secrets.sh
-python3 -B -m unittest discover -s tests -p 'test_install.py' -v
+python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 test -z "$(gofmt -l cmd internal)"
 go mod download
 go mod verify

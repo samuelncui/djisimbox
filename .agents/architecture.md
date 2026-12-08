@@ -60,6 +60,14 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 
 主机保护无法限制固件内部 IMS 流量，不能作为免漫游费用保证。[ModemManager 的 LTE 连接说明](https://modemmanager.org/docs/modemmanager/ip-connectivity-setup-in-lte-modems/)区分模块注册、初始 bearer 与主机数据路径。
 
+## 通话音频通道（实验）
+
+模块固件移除了 `AT+QPCMV`/`AT+QDAI`，通话音频无法用标准方式接到 USB。`install.sh --voice` 安装的部分补上这条通道：模块接入时把三个运行时文件推进模块并加载驱动，之后主机获得一块 8 kHz 单声道 USB 声卡。这些文件没有公开源码和再分发许可，因此只在仓库中记录来源与校验和（`deploy/voice/runtime.manifest`），由安装器从固定提交下载并逐个核对 SHA-256。安装前提是模块已解锁 root ADB 并开启 adb、uac 接口，该操作改写模块固件配置，不在本项目范围内。
+
+事实归属：模块内核版本和驱动加载状态由模块自身报告，加载脚本只读取不缓存；模块与 USB 声卡的对应关系由内核在接入时建立。模块 `/tmp` 随模块重启清空，所以加载在每次接入时重复执行，由 udev 规则触发 `djisimbox-voice-load.service`，脚本幂等且对未解锁模块与其他内核版本直接跳过。模块没有 ADB 序列号，脚本按 transport id 区分，支持多个模块同时在线。
+
+Go 程序目前不参与这条通道，也不做呼叫控制；来电仍只产生文字通知。每通电话需要在模块内单独启动一次音频路由，手动验证步骤见[通话音频](../docs/voice.zh-CN.md)。做常驻呼叫服务时，这部分逻辑应移入程序，与 ModemManager 的 Voice 接口一起处理模块与声卡的配对，届时独立的加载脚本和接入触发的服务可以删除。
+
 ## 源码构建与验证
 
 使用 Go 1.26+；运行与硬件接口面向 Linux。测试所用 `dbus-daemon` 应在执行环境可用，D-Bus 合约测试启动隔离 daemon，不连接真实硬件。
