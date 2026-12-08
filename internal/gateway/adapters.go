@@ -129,8 +129,18 @@ func (p *peer) Done() <-chan struct{}  { return p.done }
 
 // SoundCards adapts internal/voice to Audio.
 type SoundCards struct {
-	Pairer voice.Pairer
-	ADB    voice.ADB
+	Pairer  voice.Pairer
+	ADB     voice.ADB
+	Runtime voice.Runtime
+}
+
+// Prepare loads the voice runtime into the modem when it lacks it.
+func (s SoundCards) Prepare(ctx context.Context, sysfs string) (bool, error) {
+	transport, err := s.Pairer.Transport(ctx, sysfs)
+	if err != nil {
+		return false, err
+	}
+	return s.Runtime.Ensure(ctx, transport)
 }
 
 // Pair finds the modem's ADB transport and sound card.

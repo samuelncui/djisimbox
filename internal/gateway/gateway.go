@@ -57,6 +57,8 @@ type Peer interface {
 
 // Audio reaches a modem's sound card.
 type Audio interface {
+	// Prepare loads the voice runtime into the modem when it lacks it and reports whether it did.
+	Prepare(ctx context.Context, sysfs string) (bool, error)
 	Pair(ctx context.Context, sysfs string) (voice.Path, error)
 	// Open starts audio routing for a connected call and returns its PCM line.
 	Open(ctx context.Context, path voice.Path) (Line, error)
@@ -132,19 +134,23 @@ type Gateway struct {
 	// tasks tracks replies and SMS sent outside the call loop; Run waits for them.
 	tasks sync.WaitGroup
 
+	// prepared remembers the last runtime problem reported per modem, to report each once.
+	prepared map[dbus.ObjectPath]string
+
 	// Timing, shortened by tests.
-	noticeWait  time.Duration
-	ringTimeout time.Duration
-	dialTimeout time.Duration
-	poll        time.Duration
-	answerWait  time.Duration
+	prepareEvery time.Duration
+	noticeWait   time.Duration
+	ringTimeout  time.Duration
+	dialTimeout  time.Duration
+	poll         time.Duration
+	answerWait   time.Duration
 }
 
 // New builds a gateway; noticeSent reports whether a queued text notice was delivered.
 func New(cfg *config.Config, m Modem, tg Telegram, audio Audio, noticeSent func(int64) bool, logger *slog.Logger) *Gateway {
 	return &Gateway{cfg: cfg, modem: m, telegram: tg, audio: audio, noticeSent: noticeSent, log: logger,
-		requests: make(chan job), callers: map[int64]caller{},
-		noticeWait: 2 * time.Second, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
+		requests: make(chan job), callers: map[int64]caller{}, prepared: map[dbus.ObjectPath]string{},
+		prepareEvery: 15 * time.Second, noticeWait: 2 * time.Second, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 5 * time.Second}
 }
 
@@ -175,9 +181,10 @@ func (g *Gateway) Callback(c Callback) bool {
 	return g.submit(job{callback: &c})
 }
 
-// Run handles calls until ctx ends.
+// Run handles calls until ctx ends, and keeps the voice runtime loaded in every modem.
 func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()
+	g.tasks.Go(func() { g.keepPrepared(ctx) })
 	for {
 		select {
 		case <-ctx.Done():
@@ -185,6 +192,42 @@ func (g *Gateway) Run(ctx context.Context) error {
 		case j := <-g.requests:
 			g.handle(ctx, j)
 		}
+	}
+}
+
+// keepPrepared loads the runtime into modems that lack it: on start, and periodically,
+// because a modem reboot clears it and modems can be plugged in at any time.
+func (g *Gateway) keepPrepared(ctx context.Context) {
+	for {
+		g.prepare(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(g.prepareEvery):
+		}
+	}
+}
+
+func (g *Gateway) prepare(ctx context.Context) {
+	devices, err := g.modem.Devices(ctx)
+	if err != nil {
+		return
+	}
+	for _, device := range devices {
+		loaded, err := g.audio.Prepare(ctx, device.Sysfs)
+		problem := ""
+		switch {
+		case err == nil && loaded:
+			g.log.Info("voice runtime loaded", "modem", device.Path)
+		case errors.Is(err, voice.ErrNoRuntime), errors.Is(err, voice.ErrNoADB):
+			// Voice not installed, or the modem is not unlocked or not up yet.
+		case err != nil:
+			problem = err.Error()
+		}
+		if problem != "" && g.prepared[device.Path] != problem {
+			g.log.Warn("voice runtime not loaded", "modem", device.Path, "error", problem)
+		}
+		g.prepared[device.Path] = problem
 	}
 }
 

@@ -1,0 +1,20 @@
+[Unit]
+Description=ADB server that djisimbox uses to load and route call audio in the DJI modems
+Documentation=https://github.com/samuelncui/djisimbox/blob/main/docs/voice.md
+
+[Service]
+Type=simple
+# Root reaches the modems' ADB USB interfaces; clients connect on the loopback port only.
+ExecStart=/usr/bin/adb -L tcp:localhost:5037 server nodaemon
+Restart=on-failure
+RestartSec=5s
+Environment=HOME=/var/lib/djisimbox-adb
+StateDirectory=djisimbox-adb
+StateDirectoryMode=0700
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

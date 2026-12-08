@@ -200,9 +200,12 @@ func (p *fakePeer) sent() int {
 }
 
 type fakeAudio struct {
-	pairErr error
-	line    *fakeLine
+	pairErr    error
+	line       *fakeLine
+	prepareErr error
 }
+
+func (a *fakeAudio) Prepare(context.Context, string) (bool, error) { return false, a.prepareErr }
 
 func (a *fakeAudio) Pair(context.Context, string) (voice.Path, error) {
 	return voice.Path{Transport: 2, Card: 3}, a.pairErr
@@ -443,5 +446,25 @@ func TestOneCallAtATime(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRuntimeProblemsAreReportedOnce(t *testing.T) {
+	var logs strings.Builder
+	h := newHarness(t)
+	h.gw.log = slog.New(slog.NewTextHandler(&logs, nil))
+	h.audio.prepareErr = errors.New("modem kernel \"4.14.0\" is not 3.18.44")
+	for range 3 {
+		h.gw.prepare(context.Background())
+	}
+	// Two modems, each reported once.
+	if n := strings.Count(logs.String(), "voice runtime not loaded"); n != 2 {
+		t.Fatalf("reported %d times:\n%s", n, logs.String())
+	}
+	logs.Reset()
+	h.audio.prepareErr = voice.ErrNoADB
+	h.gw.prepare(context.Background())
+	if logs.Len() != 0 {
+		t.Fatalf("a modem without ADB was reported: %s", logs.String())
 	}
 }

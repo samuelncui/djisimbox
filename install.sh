@@ -88,7 +88,10 @@ YES=0
 ASKED=0
 VOICE=0
 VOICE_DIR=/usr/local/lib/djisimbox/voice
-VOICE_UNIT=/etc/systemd/system/djisimbox-voice-load.service
+VOICE_UNIT=/etc/systemd/system/djisimbox-adb.service
+# Earlier releases loaded the runtime with a udev-triggered script.
+LEGACY_VOICE_FILES=(/etc/systemd/system/djisimbox-voice-load.service /etc/udev/rules.d/95-djisimbox-voice.rules
+  /usr/local/sbin/djisimbox-voice-load)
 
 # Validate the command line; fill SETUP_MODE, SETUP_ARGS (forwarded verbatim) and OPT_LANG.
 parse_args() {
@@ -216,14 +219,18 @@ voice_step() {
     DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends adb >/dev/null
   fi
   fetch_voice_runtime "$package/deploy/voice/runtime.manifest" "$VOICE_DIR"
-  install -m 0755 "$package/deploy/voice/load.sh" /usr/local/sbin/djisimbox-voice-load
-  install -m 0644 "$package/deploy/udev/95-djisimbox-voice.rules" /etc/udev/rules.d/
-  install -m 0644 "$package/deploy/systemd/djisimbox-voice-load.service" "$VOICE_UNIT"
-  systemctl daemon-reload
-  systemctl enable --quiet djisimbox-voice-load
+  if [[ -f ${LEGACY_VOICE_FILES[0]} ]]; then
+    systemctl disable --quiet djisimbox-voice-load 2>/dev/null || true
+  fi
+  rm -f "${LEGACY_VOICE_FILES[@]}"
   udevadm control --reload
-  # Load into modems already connected; later connections start the unit through udev.
-  systemctl start --no-block djisimbox-voice-load
+  install -m 0644 "$package/deploy/systemd/djisimbox-adb.service" "$VOICE_UNIT"
+  systemctl daemon-reload
+  # The service owns the ADB server from now on; djisimbox loads the runtime through it.
+  if ! systemctl is-active --quiet djisimbox-adb; then
+    adb kill-server >/dev/null 2>&1 || true
+  fi
+  systemctl enable --quiet --now djisimbox-adb
 }
 
 # Set lang from an existing config.yaml, or ask once on a first install.
@@ -326,7 +333,7 @@ main() {
   install -m 0644 "$package/deploy/systemd/journald-djisimbox-volatile.conf" \
     /etc/systemd/system/systemd-journald@djisimbox.service.d/50-volatile.conf
   systemctl daemon-reload
-  if (( VOICE )) || [[ -f $VOICE_UNIT ]]; then voice_step "$package"; fi
+  if (( VOICE )) || [[ -f $VOICE_UNIT || -f ${LEGACY_VOICE_FILES[0]} ]]; then voice_step "$package"; fi
 
   if [[ -f $CONF_DIR/config.yaml ]]; then
     "$binary" check >/dev/null ||

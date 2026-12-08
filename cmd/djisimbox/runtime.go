@@ -122,7 +122,8 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 	}()
 	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
 	calls := gateway.New(cfg, inbox, gateway.TelegramAccount{Account: account},
-		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB}, app.NoticeSent(pending), logger)
+		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
+			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, app.NoticeSent(pending), logger)
 	account.OnMessage(calls.Message)
 	account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
 		if calls.Callback(gateway.IncomingCallback(in)) {
