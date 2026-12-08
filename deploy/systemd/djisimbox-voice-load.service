@@ -1,0 +1,13 @@
+[Unit]
+Description=Load the call-audio runtime into connected DJI modems
+After=systemd-udevd.service
+
+[Service]
+# Idempotent and exits when no modem is in ADB mode, so udev may start it repeatedly.
+Type=oneshot
+ExecStart=/usr/local/sbin/djisimbox-voice-load
+# adbd needs time after a modem reboot; the script waits up to DJISIMBOX_VOICE_WAIT_ADB seconds.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

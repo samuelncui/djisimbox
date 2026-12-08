@@ -25,12 +25,18 @@ SOURCE_FILES = (
     "deploy/systemd/djisimbox.service",
     "deploy/systemd/journald@djisimbox.conf",
     "deploy/systemd/journald-djisimbox-volatile.conf",
+    "deploy/systemd/djisimbox-voice-load.service",
+    "deploy/udev/95-djisimbox-voice.rules",
+    "deploy/voice/load.sh",
+    "deploy/voice/runtime.manifest",
     "examples/config.yaml",
     "examples/secrets.yaml",
     "docs/install.md",
     "docs/install.zh-CN.md",
     "docs/operations.md",
     "docs/operations.zh-CN.md",
+    "docs/voice.md",
+    "docs/voice.zh-CN.md",
 )
 MODULE_LICENSES = {
     "github.com/godbus/dbus/v5": ("LICENSE",),
@@ -149,7 +155,8 @@ def package(arch, version, output, temporary, third_party):
         for executable in ("djisimbox", "install.sh"):
             if tar.getmember(f"{name}/{executable}").mode != 0o755:
                 raise ValueError(f"archive entry is not executable: {executable}")
-        run("bash", "-n", str(directory / "install.sh"))
+        for script in ("install.sh", "deploy/voice/load.sh"):
+            run("bash", "-n", str(directory / script))
         binary = directory / "checked-djisimbox"
         with binary.open("wb") as target, tar.extractfile(f"{name}/djisimbox") as source:
             shutil.copyfileobj(source, target)

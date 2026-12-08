@@ -59,6 +59,7 @@ usage() {
     '  --token-file PATH  read the Telegram bot token from a file' \
     '  --route SIM=CHATS  SIM is an ICCID, phone number or all; CHATS are comma-separated chat IDs or -; repeatable' \
     '  --yes              non-interactive setup' \
+    '  --voice            also install the call-audio runtime (see docs/voice.md); kept on later upgrades' \
     'Setup options imply --setup. Pin a version: DJISIMBOX_VERSION=vX.Y.Z (default: newest release, prereleases included).' \
     'Non-interactive example:' \
     '  sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)" -- --language en --token-file /root/bot-token --route all=123456789 --yes' \
@@ -69,6 +70,7 @@ usage() {
     '重新进入配置向导：在上面命令末尾加 -- --setup，或运行 sudo djisimbox setup。' \
     '选项：--setup 强制运行向导；--no-setup 不运行向导（首次安装后用 sudo djisimbox setup 配置）；' \
     '--language、--token-file、--route、--yes 原样传给 setup（含 --setup 的效果）。' \
+    '--voice 同时安装通话音频运行时（见 docs/voice.zh-CN.md），之后升级会保留。' \
     '指定版本：DJISIMBOX_VERSION=vX.Y.Z（默认最新发布，含预发布）。'
 }
 
@@ -84,15 +86,19 @@ BIN=/usr/local/bin/djisimbox
 START=1
 YES=0
 ASKED=0
+VOICE=0
+VOICE_DIR=/usr/local/lib/djisimbox/voice
+VOICE_UNIT=/etc/systemd/system/djisimbox-voice-load.service
 
 # Validate the command line; fill SETUP_MODE, SETUP_ARGS (forwarded verbatim) and OPT_LANG.
 parse_args() {
   local want=0 never=0 forwarded=0
-  SETUP_MODE=auto SETUP_ARGS=() OPT_LANG='' YES=0
+  SETUP_MODE=auto SETUP_ARGS=() OPT_LANG='' YES=0 VOICE=0
   while (( $# )); do
     case $1 in
       --setup) want=1 ;;
       --no-setup) never=1 ;;
+      --voice) VOICE=1 ;;
       --yes) forwarded=1 YES=1; SETUP_ARGS+=("$1") ;;
       --language|--token-file|--route)
         (( $# >= 2 )) || die "Option $1 needs a value. / 选项 $1 需要一个值。"
@@ -169,6 +175,55 @@ bootstrap() {
   rm -rf -- "$BOOT_TMP"
   trap - EXIT
   return "$status"
+}
+
+# Download the files a voice runtime manifest lists into a directory, verifying each SHA-256.
+# Files that already match are kept; the manifest is installed last, after every file verified.
+fetch_voice_runtime() {
+  local manifest=$1 dir=$2 repo commit path base sha name actual
+  repo=$(sed -n 's/^SOURCE_REPO=//p' "$manifest")
+  commit=$(sed -n 's/^SOURCE_COMMIT=//p' "$manifest")
+  path=$(sed -n 's/^SOURCE_PATH=//p' "$manifest")
+  [[ -n $repo && -n $commit && -n $path ]] || die 'Invalid voice runtime manifest. / 通话运行时清单无效。'
+  base=https://raw.githubusercontent.com/$repo/$commit/$path
+  install -d -m 0755 "$dir"
+  while read -r sha name _; do
+    [[ $sha =~ ^[0-9a-f]{64}$ ]] || continue
+    actual=''
+    if [[ -f $dir/$name ]]; then actual=$(sha256sum "$dir/$name"); actual=${actual%% *}; fi
+    if [[ $actual == "$sha" ]]; then continue; fi
+    if ! curl -fsSL --retry 3 -o "$dir/.$name.part" "$base/$name"; then
+      rm -f -- "$dir/.$name.part"
+      die "Download failed: $name. / 下载失败：$name。"
+    fi
+    actual=$(sha256sum "$dir/.$name.part")
+    actual=${actual%% *}
+    if [[ $actual != "$sha" ]]; then
+      rm -f -- "$dir/.$name.part"
+      die "Checksum mismatch: $name. / 校验和不匹配：$name。"
+    fi
+    chmod 0644 "$dir/.$name.part"
+    mv -f -- "$dir/.$name.part" "$dir/$name"
+  done <"$manifest"
+  install -m 0644 "$manifest" "$dir/runtime.manifest"
+}
+
+# Install call-audio provisioning: the runtime files, the loader and its udev trigger.
+voice_step() {
+  local package=$1
+  say '正在安装通话音频运行时...' 'Installing the call-audio runtime...'
+  if ! command -v adb >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends adb >/dev/null
+  fi
+  fetch_voice_runtime "$package/deploy/voice/runtime.manifest" "$VOICE_DIR"
+  install -m 0755 "$package/deploy/voice/load.sh" /usr/local/sbin/djisimbox-voice-load
+  install -m 0644 "$package/deploy/udev/95-djisimbox-voice.rules" /etc/udev/rules.d/
+  install -m 0644 "$package/deploy/systemd/djisimbox-voice-load.service" "$VOICE_UNIT"
+  systemctl daemon-reload
+  systemctl enable --quiet djisimbox-voice-load
+  udevadm control --reload
+  # Load into modems already connected; later connections start the unit through udev.
+  systemctl start --no-block djisimbox-voice-load
 }
 
 # Set lang from an existing config.yaml, or ask once on a first install.
@@ -271,6 +326,7 @@ main() {
   install -m 0644 "$package/deploy/systemd/journald-djisimbox-volatile.conf" \
     /etc/systemd/system/systemd-journald@djisimbox.service.d/50-volatile.conf
   systemctl daemon-reload
+  if (( VOICE )) || [[ -f $VOICE_UNIT ]]; then voice_step "$package"; fi
 
   if [[ -f $CONF_DIR/config.yaml ]]; then
     "$binary" check >/dev/null ||

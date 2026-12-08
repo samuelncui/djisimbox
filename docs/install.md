@@ -37,6 +37,7 @@ Test SMS
 
 - **Upgrade**: run the same command again; your configuration is kept.
 - **Add a SIM, change recipients or language**: run `sudo djisimbox setup` to go through the guide again, or add `-- --setup` to the install command to upgrade and enter the guide.
+- **Experimental call audio**: see [call audio](voice.md).
 - **Skip the guide (unattended)**: store the token in a file only root can read, give the language and recipients as options, and add `--yes` so nothing is asked:
 
   ```sh
