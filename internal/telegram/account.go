@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,10 +19,14 @@ import (
 
 	gotd "github.com/gotd/td/telegram"
 
+	"github.com/gotd/log/logslog"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/samuelncui/djisimbox/internal/tgcalls"
 )
 
 const (
@@ -79,32 +84,46 @@ type Prompts struct {
 	Password func() (string, error)
 }
 
-// Account is the gateway account's saved session. Run keeps one connection for Send;
-// Me, Contacts and Login each open a short connection of their own and must not overlap Run.
-// A gotd client serves a single Run, so every connection gets a fresh one.
+// Account is the gateway account's saved session. Run keeps one connection for Send,
+// calls and incoming updates; Me, Contacts and Login each open a short connection of
+// their own and must not overlap Run. A gotd client serves a single Run, so every
+// connection gets a fresh one.
 type Account struct {
 	creds       Credentials
 	sessionFile string
-	updates     gotd.UpdateHandler
+	log         *slog.Logger
+
+	// The update manager converts short updates (how private messages usually arrive)
+	// and recovers gaps after reconnects before handing updates to the dispatcher.
+	dispatcher tg.UpdateDispatcher
+	updates    *updates.Manager
 
 	ready chan struct{}
 	once  sync.Once
 
-	mu    sync.Mutex
-	live  *gotd.Client
-	peers map[int64]*tg.InputPeerUser
+	mu       sync.Mutex
+	live     *gotd.Client
+	calls    *tgcalls.Client
+	incoming func(*tgcalls.IncomingCall)
+	peers    map[int64]*tg.InputPeerUser
 }
 
-// NewAccount prepares the session saved in sessionFile; updates may be nil.
-func NewAccount(creds Credentials, sessionFile string, updates gotd.UpdateHandler) *Account {
-	return &Account{creds: creds, sessionFile: sessionFile, updates: updates,
-		ready: make(chan struct{}), peers: map[int64]*tg.InputPeerUser{}}
+// NewAccount prepares the session saved in sessionFile; logger may be nil.
+func NewAccount(creds Credentials, sessionFile string, logger *slog.Logger) *Account {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	dispatcher := tg.NewUpdateDispatcher()
+	return &Account{creds: creds, sessionFile: sessionFile, log: logger, dispatcher: dispatcher,
+		updates: updates.New(updates.Config{Handler: dispatcher}),
+		ready:   make(chan struct{}), peers: map[int64]*tg.InputPeerUser{}}
 }
 
-func (a *Account) newClient() *gotd.Client {
+// newClient builds a client; handler receives updates and is nil for short connections.
+func (a *Account) newClient(handler gotd.UpdateHandler) *gotd.Client {
 	return gotd.NewClient(a.creds.APIID, a.creds.APIHash, gotd.Options{
 		SessionStorage: &session.FileStorage{Path: a.sessionFile},
-		UpdateHandler:  a.updates,
+		UpdateHandler:  handler,
 		Device: gotd.DeviceConfig{
 			DeviceModel:   "djisimbox",
 			SystemVersion: "Linux",
@@ -113,22 +132,124 @@ func (a *Account) newClient() *gotd.Client {
 	})
 }
 
-// Run connects with the saved session and serves Send until ctx ends.
-// It fails at once when the session is not logged in.
+// Run connects with the saved session and serves Send, calls and incoming updates
+// until ctx ends. It fails at once when the session is not logged in.
 func (a *Account) Run(ctx context.Context) error {
-	client := a.newClient()
+	client := a.newClient(a.updates)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		if err := requireLogin(ctx, client); err != nil {
 			return err
 		}
+		self, err := client.Self(ctx)
+		if err != nil {
+			return classify(err)
+		}
+		calls := tgcalls.NewClient(client.API(), tgcalls.Options{Logger: logslog.New(a.log)})
+		calls.Register(a.dispatcher)
 		a.mu.Lock()
-		a.live = client
+		a.live, a.calls = client, calls
+		if a.incoming != nil {
+			calls.OnIncoming(a.incoming)
+		}
 		a.mu.Unlock()
 		a.once.Do(func() { close(a.ready) })
-		<-ctx.Done()
-		return nil
+
+		// Track the update state: private messages and call signaling arrive as updates.
+		err = a.updates.Run(ctx, client.API(), self.ID, updates.AuthOptions{Forget: true})
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
 	})
 	return wrapRun(err)
+}
+
+// OnMessage registers fn for text that users send to the account in private chats.
+// fn runs on the update loop and must return quickly. Register before Run.
+func (a *Account) OnMessage(fn func(ctx context.Context, from int64, text string)) {
+	a.dispatcher.OnNewMessage(func(ctx context.Context, _ tg.Entities, u *tg.UpdateNewMessage) error {
+		if from, text, ok := incomingText(u.Message); ok {
+			fn(ctx, from, text)
+		}
+		return nil
+	})
+}
+
+// OnIncomingCall registers fn for Telegram calls to the account. fn must accept or
+// reject the call and return quickly. Register before Run.
+func (a *Account) OnIncomingCall(fn func(*tgcalls.IncomingCall)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.incoming = fn
+	if a.calls != nil {
+		a.calls.OnIncoming(fn)
+	}
+}
+
+// Call places a Telegram call to a contact and returns once the call is answered.
+// Canceling ctx while it rings withdraws the call.
+func (a *Account) Call(ctx context.Context, userID int64) (*tgcalls.Conn, error) {
+	if err := a.waitReady(ctx); err != nil {
+		return nil, err
+	}
+	api := a.api()
+	peer, err := a.peer(ctx, api, userID)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	calls := a.calls
+	a.mu.Unlock()
+	conn, err := calls.Request(ctx, &tg.InputUser{UserID: peer.UserID, AccessHash: peer.AccessHash})
+	if err != nil {
+		return nil, classify(err)
+	}
+	return conn, nil
+}
+
+// Hangup ends the current Telegram call, if any.
+func (a *Account) Hangup(ctx context.Context, reason tgcalls.DiscardReason) error {
+	a.mu.Lock()
+	calls := a.calls
+	a.mu.Unlock()
+	if calls == nil {
+		return nil
+	}
+	return classifyOrNil(calls.Discard(ctx, reason))
+}
+
+// waitReady waits for Run to connect; a send that cannot start soon is retried by the caller.
+func (a *Account) waitReady(ctx context.Context) error {
+	timer := time.NewTimer(connectTimeout)
+	defer timer.Stop()
+	select {
+	case <-a.ready:
+		return nil
+	case <-timer.C:
+		return &Error{kind: "not connected"}
+	case <-ctx.Done():
+		return classify(ctx.Err())
+	}
+}
+
+// incomingText extracts the sender and text of a message another user sent in a private chat.
+func incomingText(message tg.MessageClass) (from int64, text string, ok bool) {
+	msg, isMessage := message.(*tg.Message)
+	if !isMessage || msg.Out {
+		return 0, "", false
+	}
+	peer, isUser := msg.PeerID.(*tg.PeerUser)
+	if !isUser {
+		return 0, "", false
+	}
+	return peer.UserID, msg.Message, true
+}
+
+func classifyOrNil(err error) error {
+	if err == nil {
+		return nil
+	}
+	return classify(err)
 }
 
 func (a *Account) api() *tg.Client {
@@ -149,15 +270,8 @@ func (a *Account) Send(ctx context.Context, chatID string, text string) (int64, 
 		return 0, &Error{Permanent: true, kind: "invalid message text"}
 	}
 
-	// A send that cannot start soon is retried by the caller rather than held here.
-	timer := time.NewTimer(connectTimeout)
-	defer timer.Stop()
-	select {
-	case <-a.ready:
-	case <-timer.C:
-		return 0, &Error{kind: "not connected"}
-	case <-ctx.Done():
-		return 0, classify(ctx.Err())
+	if err := a.waitReady(ctx); err != nil {
+		return 0, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
@@ -183,7 +297,7 @@ func (a *Account) Send(ctx context.Context, chatID string, text string) (int64, 
 // Me returns the account's display name, or an error for which NotLoggedIn is true.
 func (a *Account) Me(ctx context.Context) (string, error) {
 	var name string
-	client := a.newClient()
+	client := a.newClient(nil)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		if err := requireLogin(ctx, client); err != nil {
 			return err
@@ -202,7 +316,7 @@ func (a *Account) Me(ctx context.Context) (string, error) {
 // The session file is written only after a successful login.
 func (a *Account) Login(ctx context.Context, prompts Prompts) (string, error) {
 	var name string
-	client := a.newClient()
+	client := a.newClient(nil)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		flow := auth.NewFlow(terminal{prompts}, auth.SendCodeOptions{})
 		if err := client.Auth().IfNecessary(ctx, flow); err != nil {
@@ -221,7 +335,7 @@ func (a *Account) Login(ctx context.Context, prompts Prompts) (string, error) {
 // Contacts lists the account's contacts, the people notifications can go to.
 func (a *Account) Contacts(ctx context.Context) ([]Chat, error) {
 	var chats []Chat
-	client := a.newClient()
+	client := a.newClient(nil)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		if err := requireLogin(ctx, client); err != nil {
 			return err

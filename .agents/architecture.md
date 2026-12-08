@@ -18,7 +18,8 @@ flowchart LR
 | `internal/modem` | 发现 modem/SIM，接收完整短信、彩信通知（WAP Push 中的 M-Notification.ind，只取发件人、主题、大小和有效期）和被动来电事件，确认原件释放；ModemManager 负责协议与多段短信组装。 |
 | `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有 API 凭据、会话文件位置和 ICCID 到收件人（账号联系人的用户编号）的显式映射。 |
 | `internal/queue` | 来源身份、首次分配的收件人、有序分段、容量、重试和完成状态，全部保存在内存。 |
-| `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段；以网关的 Telegram 用户账号（MTProto，gotd/td）保持常驻连接发送，有界请求和脱敏错误分类；为引导提供登录和联系人列表。 |
+| `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段；以网关的 Telegram 用户账号（MTProto，gotd/td）保持常驻连接发送消息、接收更新（更新管理器负责短格式转换与断线补齐）和承载通话，有界请求和脱敏错误分类；为引导提供登录和联系人列表。 |
+| `internal/tgcalls` | Telegram 一对一通话（tgcalls V2 信令 + pion 传输），拷自 gotd/td v0.179.0 并按 tgcalls 行为修正，只协商音频；改动见包内 `README`。 |
 | `internal/setup` | `djisimbox setup` 交互引导：选语言、API 凭据、登录账号（验证码与两步验证密码只在本进程使用），从联系人中为每张已连接 SIM 选收件人，生成带注释的配置并原子写入；会话文件交给服务用户。安装器首次安装时调用。 |
 | `internal/app` | 协调接收、独立投递循环和账号连接三个任务，网络等待不阻塞接收。 |
 | `cmd/djisimbox` | 生命周期、tmpfs 检查、单实例锁及私有状态 socket。 |
@@ -84,7 +85,7 @@ Go 程序目前不参与这条通道，也不做呼叫控制；来电仍只产�
 
 ## 源码构建与验证
 
-使用 Go 1.26+；运行与硬件接口面向 Linux。测试所用 `dbus-daemon` 应在执行环境可用，D-Bus 合约测试启动隔离 daemon，不连接真实硬件。
+使用 Go 1.27+；运行与硬件接口面向 Linux。测试所用 `dbus-daemon` 应在执行环境可用，D-Bus 合约测试启动隔离 daemon，不连接真实硬件。
 
 在源码根目录执行：
 

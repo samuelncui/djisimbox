@@ -116,7 +116,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		}
 		results <- err
 	}()
-	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, nil)
+	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
 	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, logger) }()
 	first := <-results
 	cancel()

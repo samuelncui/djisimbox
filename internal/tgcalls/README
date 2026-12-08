@@ -1,0 +1,9 @@
+Copied from github.com/gotd/td v0.179.0 telegram/calls (MIT, see LICENSE).
+
+Local changes, verified against the official Telegram iOS app:
+- Channel negotiation follows tgcalls ContentNegotiationContext: answers echo
+  the offerer's SSRCs, the call initiator wins offer races, and an exchange
+  is answered only once.
+- Incoming signaling is deduplicated per message and resends are acknowledged.
+- At most 200 signaling messages are sent per call.
+- Only audio is negotiated; group calls are removed.

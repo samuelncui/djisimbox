@@ -106,3 +106,22 @@ func TestDisplayName(t *testing.T) {
 		}
 	}
 }
+
+func TestIncomingText(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		message tg.MessageClass
+		from    int64
+		ok      bool
+	}{
+		{"private message", &tg.Message{PeerID: &tg.PeerUser{UserID: 700000001}, Message: "/call +6591234567"}, 700000001, true},
+		{"our own message", &tg.Message{Out: true, PeerID: &tg.PeerUser{UserID: 700000001}, Message: "hi"}, 0, false},
+		{"group message", &tg.Message{PeerID: &tg.PeerChat{ChatID: 5}, Message: "hi"}, 0, false},
+		{"service message", &tg.MessageService{PeerID: &tg.PeerUser{UserID: 700000001}}, 0, false},
+	} {
+		from, _, ok := incomingText(test.message)
+		if from != test.from || ok != test.ok {
+			t.Errorf("%s: got %d %v", test.name, from, ok)
+		}
+	}
+}

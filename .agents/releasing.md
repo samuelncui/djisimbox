@@ -10,7 +10,7 @@
 2. 验证成功后，以 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 编译 ARM64 和 amd64。检查包内 ELF 架构、动态解释器与动态库依赖，并在 amd64 构建机执行包内 `djisimbox version`。
 3. 上传名为 `djisimbox-dev-<12 位提交 SHA>-linux` 的 Actions artifact，保留 14 天，供测试未发布的提交。手动运行不会创建 Release。
 
-工作流使用 `go.mod` 要求的 Go 1.26 系列最新可用补丁。`verify`、`build` 只有 `contents: read`，checkout 不保留凭证；只有最后的 `release` 作业具有 `contents: write`，它只下载同次构建的 artifact 并调用 GitHub CLI。官方 Actions 均固定完整提交 SHA，旁注标明核验过的版本；更新时一起核对上游发布与 SHA。
+工作流使用 `go.mod` 要求的 Go 1.27 系列最新可用补丁。`verify`、`build` 只有 `contents: read`，checkout 不保留凭证；只有最后的 `release` 作业具有 `contents: write`，它只下载同次构建的 artifact 并调用 GitHub CLI。官方 Actions 均固定完整提交 SHA，旁注标明核验过的版本；更新时一起核对上游发布与 SHA。
 
 ## 标签发布
 
@@ -46,7 +46,7 @@ GitHub 自动生成的 Source code 压缩包是标签对应的公开仓库源码
 
 ## 本地复现
 
-在 Linux amd64（x86_64）上准备 Go 1.26 或更新版本、Python 3、Bash、jq、curl、binutils（提供 `readelf`）、`dbus-daemon` 和 C 编译工具链（Debian/Ubuntu 为 `build-essential`），从仓库根目录运行：
+在 Linux amd64（x86_64）上准备 Go 1.27 或更新版本、Python 3、Bash、jq、curl、binutils（提供 `readelf`）、`dbus-daemon` 和 C 编译工具链（Debian/Ubuntu 为 `build-essential`），从仓库根目录运行：
 
 ```sh
 command -v dbus-daemon

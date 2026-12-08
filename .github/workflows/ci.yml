@@ -35,7 +35,7 @@ jobs:
           python3 -B -m unittest discover -s tests -p 'test_*.py' -v
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
           cache-dependency-path: go.sum
       - name: Verify source and dependencies
         run: |
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
           cache-dependency-path: go.sum
       - name: Build and inspect Linux packages
         id: package
