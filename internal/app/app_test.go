@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/gateway"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/telegram"
@@ -310,4 +311,38 @@ func (s chatSender) Send(_ context.Context, chat, _ string) (int64, error) {
 		return 0, err
 	}
 	return 1, nil
+}
+
+type recordingCalls struct{ rings []gateway.Ring }
+
+func (c *recordingCalls) Incoming(r gateway.Ring)   { c.rings = append(c.rings, r) }
+func (c *recordingCalls) Run(context.Context) error { return nil }
+
+func TestIncomingCallGoesToTheGatewayOnce(t *testing.T) {
+	w, _ := fixture(t, 10)
+	calls := &recordingCalls{}
+	w.calls = calls
+	message := modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
+		Sender: "+1234", Timestamp: "2026-10-22T12:00:00+08:00"}
+	for range 2 {
+		if err := w.accept(context.Background(), message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(calls.rings) != 1 {
+		t.Fatalf("rings = %+v", calls.rings)
+	}
+	ring := calls.rings[0]
+	if ring.User != 123 || ring.Label != "测试 SIM" || ring.Notice == 0 || ring.Call.Sender != "+1234" {
+		t.Fatalf("ring = %+v", ring)
+	}
+
+	// SMS never ring.
+	sms := modem.Message{Kind: modem.SMS, SourceKey: "sms-1", SIMID: testSIM, Sender: "+1", Text: "hi"}
+	if err := w.accept(context.Background(), sms); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls.rings) != 1 {
+		t.Fatal("an SMS rang")
+	}
 }

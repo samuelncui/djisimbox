@@ -347,6 +347,14 @@ func (q *Queue) Complete(id int64) bool {
 	return complete(q.messages[id])
 }
 
+// Active reports whether a notification is still held, before its release.
+func (q *Queue) Active(id int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, found := q.messages[id]
+	return found
+}
+
 // Release forgets a complete SMS after the caller successfully deletes its modem copy.
 func (q *Queue) Release(id int64) error {
 	// Keep capacity charged until all recipients succeeded and the modem deletion is confirmed.

@@ -3,6 +3,7 @@ package telegram
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -221,6 +222,25 @@ func TestFormatBoundsHeader(t *testing.T) {
 	for _, line := range []string{strings.TrimPrefix(lines[1], "SIM: "), strings.TrimPrefix(lines[3], "时间: ")} {
 		if size := len(utf16.Encode([]rune(line))); size > 256 || !strings.HasSuffix(line, "…") {
 			t.Errorf("header field not bounded: %d units", size)
+		}
+	}
+}
+
+func TestFormatCallRecord(t *testing.T) {
+	for _, test := range []struct {
+		record CallRecord
+		want   string
+	}{
+		{CallRecord{Language: "zh-CN", Label: "SIM 5678", Number: "+6591234567", Outcome: Answered, Duration: 155 * time.Second},
+			"通话记录 · 来电\nSIM: SIM 5678\n号码: +6591234567\n结果: 已接通，时长 2:35"},
+		{CallRecord{Language: "zh-CN", Outcome: Missed}, "通话记录 · 来电\n号码: 未知号码\n结果: 未接"},
+		{CallRecord{Language: "en", Number: "+65 9123\n4567", Outgoing: true, Outcome: Declined},
+			"Call log · outgoing\nNumber: +65 9123 4567\nResult: Declined"},
+		{CallRecord{Language: "en", Number: "10086", Outcome: Answered, Duration: time.Hour + 2*time.Second},
+			"Call log · incoming\nNumber: 10086\nResult: Answered, duration 1:00:02"},
+	} {
+		if got := FormatCallRecord(test.record); got != test.want {
+			t.Errorf("got %q, want %q", got, test.want)
 		}
 	}
 }

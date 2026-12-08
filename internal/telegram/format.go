@@ -3,6 +3,7 @@ package telegram
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -15,17 +16,23 @@ const maxHeaderFieldUnits = 256
 // wording holds the fixed notification text for one language.
 type wording struct {
 	sms, call, mms, from, time, unknownNumber, subject, size, expiry, notDownloaded, iccidEnding string
+	// Call records after the phone gateway handled a call.
+	record, incoming, outgoing, number, result, answered, missed, declined, failed string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
 var wordings = map[string]wording{
 	"zh-CN": {sms: "短信通知", call: "来电通知", mms: "彩信通知", from: "号码: ", time: "时间: ",
 		unknownNumber: "未知号码", subject: "主题: ", size: "大小: ", expiry: "有效期至: ",
-		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 "},
+		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
+		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
+		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通"},
 	"en": {sms: "SMS", call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
-		iccidEnding:   "ICCID ending "},
+		iccidEnding:   "ICCID ending ",
+		record:        "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
+		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect"},
 }
 
 func wordingFor(language string) wording {
@@ -101,6 +108,60 @@ func formatSize(size int64) string {
 	default:
 		return fmt.Sprintf("%.1f MB", float64(size)/(1024*1024))
 	}
+}
+
+// Outcome is how a call handled by the phone gateway ended.
+type Outcome uint8
+
+// Call outcomes.
+const (
+	Answered Outcome = iota
+	Missed
+	Declined
+	Failed
+)
+
+// CallRecord describes one call the phone gateway handled.
+type CallRecord struct {
+	Language string
+	Label    string
+	Number   string
+	Outgoing bool
+	Outcome  Outcome
+	// Duration counts from the moment both sides were connected; only answered calls have one.
+	Duration time.Duration
+}
+
+// FormatCallRecord renders the message sent after a call ends; it carries the number
+// because the Telegram call itself shows only the gateway account.
+func FormatCallRecord(r CallRecord) string {
+	w := wordingFor(r.Language)
+	direction := w.incoming
+	if r.Outgoing {
+		direction = w.outgoing
+	}
+	number := headerValue(r.Number)
+	if number == "" {
+		number = w.unknownNumber
+	}
+	result := [...]string{w.answered + clock(r.Duration), w.missed, w.declined, w.failed}[r.Outcome]
+	var b strings.Builder
+	b.WriteString(w.record + " · " + direction)
+	if label := headerValue(r.Label); label != "" {
+		b.WriteString("\nSIM: " + label)
+	}
+	b.WriteString("\n" + w.number + number)
+	b.WriteString("\n" + w.result + result)
+	return b.String()
+}
+
+// clock renders a duration as m:ss, or h:mm:ss from one hour on.
+func clock(d time.Duration) string {
+	seconds := int(d.Round(time.Second) / time.Second)
+	if seconds >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+	}
+	return fmt.Sprintf("%d:%02d", seconds/60, seconds%60)
 }
 
 // FormatCall renders one bounded notification, preserving unknown optional metadata as absent.

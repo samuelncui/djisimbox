@@ -201,6 +201,10 @@ func (a *Account) Call(ctx context.Context, userID int64) (*tgcalls.Conn, error)
 	calls := a.calls
 	a.mu.Unlock()
 	conn, err := calls.Request(ctx, &tg.InputUser{UserID: peer.UserID, AccessHash: peer.AccessHash})
+	var discarded *tgcalls.DiscardedError
+	if errors.As(err, &discarded) {
+		return nil, discarded // The callee's answer, such as declining, is kept for the caller.
+	}
 	if err != nil {
 		return nil, classify(err)
 	}

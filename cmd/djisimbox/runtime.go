@@ -16,8 +16,11 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/app"
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/gateway"
+	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/telegram"
+	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
 const tmpfsMagic = 0x01021994
@@ -98,7 +101,7 @@ func statusListener(dir string, pending *queue.Queue) (*http.Server, net.Listene
 }
 
 func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue,
-	inbox app.Inbox, logger *slog.Logger) error {
+	inbox *modem.Client, logger *slog.Logger) error {
 	// Join both the application and local status server before returning from shutdown.
 	server, listener, err := statusListener(cfg.RuntimeDir, pending)
 	if err != nil {
@@ -117,7 +120,9 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		results <- err
 	}()
 	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
-	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, logger) }()
+	calls := gateway.New(cfg.Language, inbox, gateway.TelegramAccount{Account: account},
+		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB}, app.NoticeSent(pending), logger)
+	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, calls, logger) }()
 	first := <-results
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)

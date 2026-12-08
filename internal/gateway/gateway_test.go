@@ -1,0 +1,410 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/tphakala/go-opus/opus"
+
+	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/tgcalls"
+	"github.com/samuelncui/djisimbox/internal/voice"
+)
+
+const (
+	modemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/0")
+	callPath  = dbus.ObjectPath("/org/freedesktop/ModemManager1/Call/1")
+	user      = int64(700000001)
+)
+
+type fakeModem struct {
+	mu       sync.Mutex
+	state    int32
+	accepts  int
+	hangups  int
+	deletes  int
+	acceptTo int32 // state after Accept
+}
+
+func (m *fakeModem) Devices(context.Context) ([]modem.Device, error) {
+	return []modem.Device{{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1"}}, nil
+}
+
+func (m *fakeModem) Accept(context.Context, dbus.ObjectPath) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.accepts++
+	m.state = m.acceptTo
+	return nil
+}
+
+func (m *fakeModem) Hangup(context.Context, dbus.ObjectPath) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hangups++
+	m.state = modem.CallTerminated
+	return nil
+}
+
+func (m *fakeModem) CallState(context.Context, dbus.ObjectPath) (int32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state, nil
+}
+
+func (m *fakeModem) DeleteCall(context.Context, dbus.ObjectPath, dbus.ObjectPath) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deletes++
+	return nil
+}
+
+func (m *fakeModem) set(state int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = state
+}
+
+func (m *fakeModem) counts() (accepts, hangups int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.accepts, m.hangups
+}
+
+// fakeTelegram answers with a peer, declines, or rings until canceled.
+type fakeTelegram struct {
+	mu      sync.Mutex
+	answer  *fakePeer
+	decline bool
+	rang    chan time.Time
+	ends    int
+	sent    []string
+}
+
+func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {
+	t.rang <- time.Now()
+	switch {
+	case t.answer != nil:
+		return t.answer, nil
+	case t.decline:
+		return nil, &tgcalls.DiscardedError{Reason: tgcalls.DiscardBusy, Known: true}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (t *fakeTelegram) EndCall(context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ends++
+	return nil
+}
+
+func (t *fakeTelegram) Send(_ context.Context, _ string, text string) (int64, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sent = append(t.sent, text)
+	return 1, nil
+}
+
+func (t *fakeTelegram) records() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.sent...)
+}
+
+// fakePeer is a connected Telegram call: it sends a tone and keeps what it receives.
+type fakePeer struct {
+	mu       sync.Mutex
+	got      [][]byte
+	incoming chan []byte
+	done     chan struct{}
+}
+
+func newFakePeer(t *testing.T) *fakePeer {
+	p := &fakePeer{incoming: make(chan []byte, 100), done: make(chan struct{})}
+	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: 48000, Channels: 1, Bitrate: 32000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]int16, 960)
+	packet := make([]byte, 1276)
+	for i := range 50 {
+		for j := range frame {
+			frame[j] = int16(8000 * math.Sin(2*math.Pi*440*float64(i*960+j)/48000))
+		}
+		n, err := enc.Encode(frame, packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.incoming <- append([]byte(nil), packet[:n]...)
+	}
+	return p
+}
+
+func (p *fakePeer) Send(opus []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.got = append(p.got, append([]byte(nil), opus...))
+	return nil
+}
+
+func (p *fakePeer) Receive() <-chan []byte { return p.incoming }
+func (p *fakePeer) Done() <-chan struct{}  { return p.done }
+
+func (p *fakePeer) sent() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.got)
+}
+
+type fakeAudio struct {
+	pairErr error
+	line    *fakeLine
+}
+
+func (a *fakeAudio) Pair(context.Context, string) (voice.Path, error) {
+	return voice.Path{Transport: 2, Card: 3}, a.pairErr
+}
+
+func (a *fakeAudio) Open(context.Context, voice.Path) (Line, error) { return a.line, nil }
+
+// fakeLine plays a tone at real-time pace and measures what it is given.
+type fakeLine struct {
+	mu      sync.Mutex
+	closed  chan struct{}
+	once    sync.Once
+	samples int
+	peak    int
+}
+
+func newFakeLine() *fakeLine { return &fakeLine{closed: make(chan struct{})} }
+
+func (l *fakeLine) Read(frame []int16) error {
+	select {
+	case <-l.closed:
+		return io.EOF
+	case <-time.After(20 * time.Millisecond):
+	}
+	for i := range frame {
+		frame[i] = int16(6000 * math.Sin(2*math.Pi*400*float64(i)/8000))
+	}
+	return nil
+}
+
+func (l *fakeLine) Write(pcm []int16) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.samples += len(pcm)
+	for _, s := range pcm {
+		l.peak = max(l.peak, int(s), -int(s))
+	}
+	return nil
+}
+
+func (l *fakeLine) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+type harness struct {
+	t     *testing.T
+	modem *fakeModem
+	tg    *fakeTelegram
+	audio *fakeAudio
+	gw    *Gateway
+	sent  func(int64) bool
+}
+
+func newHarness(t *testing.T) *harness {
+	h := &harness{t: t, modem: &fakeModem{state: modem.CallRingingIn, acceptTo: modem.CallActive},
+		tg: &fakeTelegram{rang: make(chan time.Time, 4)}, audio: &fakeAudio{line: newFakeLine()}}
+	h.sent = func(int64) bool { return true }
+	h.gw = New("en", h.modem, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait =
+		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond
+	return h
+}
+
+func (h *harness) ring() {
+	h.gw.incoming(context.Background(), Ring{User: user, Label: "SIM 5678", Notice: 1,
+		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567"}})
+}
+
+func (h *harness) record() string {
+	h.t.Helper()
+	records := h.tg.records()
+	if len(records) != 1 {
+		h.t.Fatalf("records = %q, want one", records)
+	}
+	return records[0]
+}
+
+func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
+	h := newHarness(t)
+	peer := newFakePeer(t)
+	h.tg.answer = peer
+	// The recipient hangs up after a while.
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		close(peer.done)
+	}()
+	h.ring()
+
+	if accepts, hangups := h.modem.counts(); accepts != 1 || hangups != 1 {
+		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
+	}
+	if peer.sent() < 10 {
+		t.Fatalf("only %d Opus packets reached Telegram", peer.sent())
+	}
+	h.audio.line.mu.Lock()
+	samples, peak := h.audio.line.samples, h.audio.line.peak
+	h.audio.line.mu.Unlock()
+	// 50 packets of 20 ms decode to 8000 samples at 8 kHz, carrying the tone.
+	if samples < 7000 || peak < 2000 {
+		t.Fatalf("SIM side got %d samples, peak %d", samples, peak)
+	}
+	if record := h.record(); !strings.Contains(record, "Answered, duration 0:00") || !strings.Contains(record, "+6591234567") {
+		t.Fatalf("record: %q", record)
+	}
+	if h.tg.ends != 1 || h.modem.deletes != 1 {
+		t.Fatalf("ends=%d deletes=%d", h.tg.ends, h.modem.deletes)
+	}
+}
+
+func TestSIMSideHangsUpDuringCall(t *testing.T) {
+	h := newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		h.modem.set(modem.CallTerminated)
+	}()
+	h.ring()
+	if h.tg.ends != 1 {
+		t.Fatalf("Telegram call not ended: %d", h.tg.ends)
+	}
+	if record := h.record(); !strings.Contains(record, "Answered") {
+		t.Fatalf("record: %q", record)
+	}
+}
+
+func TestCallerHangsUpWhileRinging(t *testing.T) {
+	h := newHarness(t)
+	go func() {
+		<-h.tg.rang
+		time.Sleep(30 * time.Millisecond)
+		h.modem.set(modem.CallTerminated)
+	}()
+	start := time.Now()
+	h.ring()
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("Telegram ringing was not withdrawn promptly: %v", elapsed)
+	}
+	if accepts, _ := h.modem.counts(); accepts != 0 {
+		t.Fatal("answered a call the caller had left")
+	}
+	if record := h.record(); !strings.Contains(record, "Missed") {
+		t.Fatalf("record: %q", record)
+	}
+}
+
+func TestDeclineEndsTheSIMCall(t *testing.T) {
+	h := newHarness(t)
+	h.tg.decline = true
+	h.ring()
+	if accepts, hangups := h.modem.counts(); accepts != 0 || hangups != 1 {
+		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
+	}
+	if record := h.record(); !strings.Contains(record, "Declined") {
+		t.Fatalf("record: %q", record)
+	}
+}
+
+func TestUnansweredCallKeepsRinging(t *testing.T) {
+	h := newHarness(t)
+	h.ring()
+	// The SIM call is left to the caller; only the Telegram call times out.
+	if accepts, hangups := h.modem.counts(); accepts != 0 || hangups != 0 {
+		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
+	}
+	if record := h.record(); !strings.Contains(record, "Missed") {
+		t.Fatalf("record: %q", record)
+	}
+}
+
+func TestNoticeComesFirst(t *testing.T) {
+	h := newHarness(t)
+	h.tg.decline = true
+	ready := time.Now().Add(80 * time.Millisecond)
+	h.sent = func(int64) bool { return time.Now().After(ready) }
+	h.ring()
+	if rang := <-h.tg.rang; rang.Before(ready) {
+		t.Fatal("rang before the notice was delivered")
+	}
+
+	// A notice that never arrives delays the call by at most noticeWait.
+	h = newHarness(t)
+	h.tg.decline = true
+	h.sent = func(int64) bool { return false }
+	start := time.Now()
+	h.ring()
+	if rang := <-h.tg.rang; rang.Sub(start) > h.gw.noticeWait+100*time.Millisecond {
+		t.Fatalf("waited %v for the notice", rang.Sub(start))
+	}
+}
+
+func TestUnpairedModemLeavesTheTextNotice(t *testing.T) {
+	h := newHarness(t)
+	h.audio.pairErr = errors.New("no sound card")
+	h.ring()
+	select {
+	case <-h.tg.rang:
+		t.Fatal("rang without call audio")
+	default:
+	}
+	if records := h.tg.records(); len(records) != 0 {
+		t.Fatalf("records = %q", records)
+	}
+}
+
+func TestOneCallAtATime(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.gw.Run(ctx) }()
+	ring := Ring{User: user, Call: modem.Message{Modem: modemPath, Path: callPath}}
+
+	// The first call rings (unanswered); a second one meanwhile is not taken.
+	deadline := time.Now().Add(time.Second)
+	for {
+		h.gw.Incoming(ring)
+		select {
+		case <-h.tg.rang:
+		case <-time.After(10 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("first call never rang")
+			}
+			continue
+		}
+		break
+	}
+	h.gw.Incoming(ring)
+	select {
+	case <-h.tg.rang:
+		t.Fatal("a second call rang during the first")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -73,6 +73,8 @@ MODULE_LICENSES = {
     "github.com/pion/webrtc/v4": ("LICENSE",),
     "github.com/refraction-networking/utls": ("LICENSE",),
     "github.com/segmentio/asm": ("LICENSE",),
+    "github.com/tphakala/go-opus": ("LICENSE", "THIRD_PARTY.md"),
+    "github.com/tphakala/simd": ("LICENSE",),
     "github.com/wlynxg/anet": ("LICENSE",),
     "go.opentelemetry.io/otel": ("LICENSE",),
     "go.opentelemetry.io/otel/metric": ("LICENSE",),

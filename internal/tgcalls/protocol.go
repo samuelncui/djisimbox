@@ -1,8 +1,6 @@
 package tgcalls
 
 import (
-	"github.com/go-faster/errors"
-
 	"github.com/gotd/td/tg"
 )
 
@@ -95,20 +93,32 @@ func (r DiscardReason) tl() tg.PhoneCallDiscardReasonClass {
 	}
 }
 
-// discardedError turns a phoneCallDiscarded update into an error.
+// DiscardedError reports that the other side or the server ended the call before
+// it connected, and why.
+type DiscardedError struct {
+	Reason DiscardReason
+	// Known is false for reasons this package does not map, such as a conference migration.
+	Known bool
+}
+
+func (e *DiscardedError) Error() string {
+	if !e.Known {
+		return "call discarded"
+	}
+	return "call discarded: " + [...]string{"hung up", "busy", "missed", "disconnected"}[e.Reason]
+}
+
+// discardedError turns a phoneCallDiscarded update into a *DiscardedError.
 func discardedError(d *tg.PhoneCallDiscarded) error {
-	reason := "ended"
 	switch d.Reason.(type) {
 	case *tg.PhoneCallDiscardReasonBusy:
-		reason = "busy"
+		return &DiscardedError{Reason: DiscardBusy, Known: true}
 	case *tg.PhoneCallDiscardReasonMissed:
-		reason = "missed"
+		return &DiscardedError{Reason: DiscardMissed, Known: true}
 	case *tg.PhoneCallDiscardReasonDisconnect:
-		reason = "disconnected"
+		return &DiscardedError{Reason: DiscardDisconnect, Known: true}
 	case *tg.PhoneCallDiscardReasonHangup:
-		reason = "hung up"
-	case *tg.PhoneCallDiscardReasonMigrateConferenceCall:
-		reason = "migrated to conference call"
+		return &DiscardedError{Reason: DiscardHangup, Known: true}
 	}
-	return errors.Errorf("call discarded: %s", reason)
+	return &DiscardedError{}
 }

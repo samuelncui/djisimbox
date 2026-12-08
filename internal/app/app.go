@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/gateway"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/telegram"
@@ -33,18 +34,28 @@ type sender interface {
 	Send(context.Context, string, string) (int64, error)
 }
 
+// Calls is the phone gateway: it takes ringing SIM calls and runs until ctx ends.
+type Calls interface {
+	Incoming(gateway.Ring)
+	Run(context.Context) error
+}
+
 type worker struct {
 	config *config.Config
 	queue  *queue.Queue
 	inbox  Inbox
 	sender sender
+	calls  Calls
 	log    *slog.Logger
 	wake   chan struct{}
 }
 
 // Run keeps receiving notifications while the single delivery loop waits on Internet requests.
-func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, account Account, logger *slog.Logger) error {
-	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: account, log: logger, wake: make(chan struct{}, 1)}
+// calls may be nil, leaving incoming calls to their text notices.
+func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, account Account,
+	calls Calls, logger *slog.Logger) error {
+	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: account, calls: calls, log: logger,
+		wake: make(chan struct{}, 1)}
 
 	// Every background operation has one cancellation owner, an error result, and a joined lifetime.
 	parent := ctx
@@ -54,6 +65,9 @@ func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox In
 		func(ctx context.Context) error { return inbox.Run(ctx, w.accept) },
 		w.deliver,
 		account.Run,
+	}
+	if calls != nil {
+		jobs = append(jobs, calls.Run)
 	}
 	results := make(chan error, len(jobs))
 	var tasks sync.WaitGroup
@@ -77,6 +91,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 	route, known := w.config.Route(message.SIMID)
 	var recipients []queue.Recipient
 	var parts []string
+	var label string
 	if known {
 		// Copy the route's recipients into queue-owned delivery targets.
 		recipients = make([]queue.Recipient, 0, len(route.Recipients))
@@ -85,7 +100,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		}
 
 		// Label with the configured name, else the SIM's own number, else the routed ICCID's last digits.
-		label := route.Name
+		label = route.Name
 		if label == "" {
 			label = message.OwnNumber
 		}
@@ -126,6 +141,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 	if created {
 		w.log.Info("notification queued in memory", "message_id", id, "sim_suffix", simSuffix(message.SIMID),
 			"kind", message.Kind, "destinations", len(recipients))
+		w.forwardCall(message, route, label, id)
 	}
 	select {
 	case w.wake <- struct{}{}:
@@ -225,6 +241,23 @@ func (w *worker) deliver(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// forwardCall hands a new incoming call to the gateway, which rings the route's first recipient.
+func (w *worker) forwardCall(message modem.Message, route config.Route, label string, notice int64) {
+	if w.calls == nil || message.Kind != modem.IncomingCall {
+		return
+	}
+	user, err := strconv.ParseInt(route.Recipients[0], 10, 64)
+	if err != nil {
+		return
+	}
+	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
+}
+
+// NoticeSent reports whether a queued notice was delivered: complete, or already released.
+func NoticeSent(pending *queue.Queue) func(int64) bool {
+	return func(id int64) bool { return pending.Complete(id) || !pending.Active(id) }
 }
 
 func retryDelay(attempts int) time.Duration {
