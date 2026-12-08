@@ -223,10 +223,10 @@ printf '%s\\n' "$SETUP_MODE" "$OPT_LANG"; printf '[%s]\\n' "${{SETUP_ARGS[@]}}"
 """)
 
     def test_parse_accepts_forms_and_keeps_route_order(self):
-        result = self.parse("--language=en", "--route", "all=1,2", "--token-file", "/t", "--route=+86138=-", "--yes")
+        result = self.parse("--language=en", "--route", "all=1,2", "--api-file", "/t", "--route=+86138=-", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
-            "force", "en", "[--language=en]", "[--route]", "[all=1,2]", "[--token-file]", "[/t]",
+            "force", "en", "[--language=en]", "[--route]", "[all=1,2]", "[--api-file]", "[/t]",
             "[--route=+86138=-]", "[--yes]"])
 
     def test_parse_modes(self):
@@ -261,10 +261,10 @@ printf '%s\\n' "$SETUP_MODE" "$OPT_LANG"; printf '[%s]\\n' "${{SETUP_ARGS[@]}}"
 
     def test_bootstrap_forwards_options_unchanged(self):
         self.package()
-        result = self.run_bootstrap("--setup", "--route=all=-", "--token-file", "/a b", DJISIMBOX_VERSION="v1.0.0")
+        result = self.run_bootstrap("--setup", "--route=all=-", "--api-file", "/a b", DJISIMBOX_VERSION="v1.0.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.fixture / "inner-args").read_text().splitlines(),
-                         ["--setup", "--route=all=-", "--token-file", "/a b"])
+                         ["--setup", "--route=all=-", "--api-file", "/a b"])
 
     def setup_step(self, args, config_exists, lang="zh-CN", setup_status=0, asked=0):
         if config_exists:
@@ -386,7 +386,7 @@ printf 'START=%s\\n' "$START"
         self.assertIn("DJISIMBOX_VERSION=vX.Y.Z", result.stdout)
         self.assertIn("sudo djisimbox setup", result.stdout)
         self.assertNotIn("BOT_TOKEN", result.stdout)
-        for option in ["-- --setup", "--no-setup", "--token-file", "--route", "--yes", "--voice"]:
+        for option in ["-- --setup", "--no-setup", "--api-file", "--route", "--yes", "--voice"]:
             self.assertIn(option, result.stdout)
         self.assertFalse(marker.exists())
 

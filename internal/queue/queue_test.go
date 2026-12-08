@@ -13,28 +13,28 @@ func TestSourceIdentityAndAssignmentAreStable(t *testing.T) {
 	// Identical SMS with distinct modem identities remain separate active messages.
 	q := newQueue(t, 2, 1<<20)
 	msg := Message{SourceKey: "source-1", SIMID: "sim", Sender: "sender", Text: "same", Timestamp: "same time"}
-	recipients := []Recipient{{Bot: "original", ChatID: "chat"}}
+	recipients := []Recipient{{ChatID: "chat"}}
 	parts := []string{"first", "second"}
 	id, created, err := q.Accept(msg, recipients, parts)
 	if err != nil || !created {
 		t.Fatalf("first intake = %d, %t, %v", id, created, err)
 	}
 	msg.SourceKey = "source-2"
-	otherID, created, err := q.Accept(msg, []Recipient{{Bot: "other", ChatID: "other"}}, []string{"same"})
+	otherID, created, err := q.Accept(msg, []Recipient{{ChatID: "other"}}, []string{"same"})
 	if err != nil || !created || otherID == id {
 		t.Fatalf("independent intake = %d, %t, %v", otherID, created, err)
 	}
 
 	// Caller slice edits and repeated intake cannot alter the frozen assignment, even at capacity.
-	recipients[0].Bot = "edited"
+	recipients[0].ChatID = "edited"
 	parts[0] = "edited"
 	msg.SourceKey = "source-1"
-	gotID, created, err := q.Accept(msg, []Recipient{{Bot: "replacement", ChatID: "replacement"}}, []string{"replacement"})
+	gotID, created, err := q.Accept(msg, []Recipient{{ChatID: "replacement"}}, []string{"replacement"})
 	if err != nil || created || gotID != id {
 		t.Fatalf("repeated source = %d, %t, %v", gotID, created, err)
 	}
 	due := q.Due(time.Now(), 10, nil)
-	if len(due) != 2 || due[0].Bot != "original" || due[0].ChatID != "chat" || due[0].Text != "first" {
+	if len(due) != 2 || due[0].ChatID != "chat" || due[0].Text != "first" {
 		t.Fatalf("assignment changed: %+v", due)
 	}
 	if stats := q.Stats(); stats.Messages != 2 || stats.Pending != 3 {
@@ -48,7 +48,7 @@ func TestSourceIdentityAndAssignmentAreStable(t *testing.T) {
 func TestByteBoundAndQuarantineAssignmentAreAtomic(t *testing.T) {
 	// Derive the public logical charge for the same SMS before and after assignment.
 	msg := Message{SourceKey: "unknown", SIMID: "sim", Sender: "sender", Text: strings.Repeat("中", 100), Timestamp: "time"}
-	recipients := []Recipient{{Bot: "bot", ChatID: "chat"}}
+	recipients := []Recipient{{ChatID: "chat"}}
 	parts := []string{strings.Repeat("rendered", 50), "tail"}
 	probe := newQueue(t, 1, 1<<20)
 	if _, _, err := probe.Accept(msg, nil, nil); err != nil {
@@ -114,7 +114,7 @@ func TestReleaseWaitsForAllRecipientsAndFreesQueue(t *testing.T) {
 	// Each recipient has an independent ordered pair of chunks.
 	q := newQueue(t, 1, 1<<20)
 	id, _, err := q.Accept(Message{SourceKey: "source"},
-		[]Recipient{{Bot: "bot", ChatID: "one"}, {Bot: "bot", ChatID: "two"}}, []string{"first", "second"})
+		[]Recipient{{ChatID: "one"}, {ChatID: "two"}}, []string{"first", "second"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestPermanentFailurePreservesOtherRecipientsAndOriginal(t *testing.T) {
 	// A permanent recipient failure marks its entire unsent tail and leaves other chats ready.
 	q := newQueue(t, 1, 1<<20)
 	id, _, err := q.Accept(Message{SourceKey: "source"},
-		[]Recipient{{Bot: "bot", ChatID: "failed"}, {Bot: "bot", ChatID: "success"}}, []string{"one", "two"})
+		[]Recipient{{ChatID: "failed"}, {ChatID: "success"}}, []string{"one", "two"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestDueSharesBatchAcrossChatsAndHonorsRetry(t *testing.T) {
 	var ids []int64
 	for index := range 10 {
 		id, _, err := q.Accept(Message{SourceKey: fmt.Sprintf("busy-%d", index)},
-			[]Recipient{{Bot: "bot", ChatID: "busy"}}, []string{"first", "second"})
+			[]Recipient{{ChatID: "busy"}}, []string{"first", "second"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +275,7 @@ func TestDueFilterPreservesHeadsAndOrdering(t *testing.T) {
 	// Multiple chunks and another SMS for the same chat retain their existing ordering.
 	q := newQueue(t, 2, 1<<20)
 	id, _, err := q.Accept(Message{SourceKey: "original"}, []Recipient{
-		{Bot: "bot", ChatID: "blocked"}, {Bot: "bot", ChatID: "one"}, {Bot: "bot", ChatID: "two"},
+		{ChatID: "blocked"}, {ChatID: "one"}, {ChatID: "two"},
 	}, []string{"first", "second"})
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestNextDueExcludesBlockedAndFailedChunks(t *testing.T) {
 	if !q.NextDue().IsZero() {
 		t.Fatal("empty queue has a scheduled send")
 	}
-	id, _, err := q.Accept(Message{SourceKey: "source"}, []Recipient{{Bot: "bot", ChatID: "chat"}}, []string{"one", "two"})
+	id, _, err := q.Accept(Message{SourceKey: "source"}, []Recipient{{ChatID: "chat"}}, []string{"one", "two"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +394,7 @@ func TestConcurrentIntakeDeliveryAndInspection(t *testing.T) {
 			// Publish accepted source IDs to the sender without sharing caller-owned slices.
 			for index := range perProducer {
 				id, _, err := q.Accept(Message{SourceKey: fmt.Sprintf("source-%d-%d", producer, index)},
-					[]Recipient{{Bot: "bot", ChatID: "chat"}}, []string{"text"})
+					[]Recipient{{ChatID: "chat"}}, []string{"text"})
 				if err != nil {
 					t.Error(err)
 					continue
@@ -442,9 +442,9 @@ func TestValidationLeavesQueueUnchanged(t *testing.T) {
 		parts      []string
 	}{
 		{Message{}, nil, nil},
-		{Message{SourceKey: "source"}, []Recipient{{Bot: "bot"}}, []string{"text"}},
-		{Message{SourceKey: "source"}, []Recipient{{Bot: "bot", ChatID: "chat"}}, nil},
-		{Message{SourceKey: "source"}, []Recipient{{Bot: "bot", ChatID: "chat"}}, []string{""}},
+		{Message{SourceKey: "source"}, []Recipient{{}}, []string{"text"}},
+		{Message{SourceKey: "source"}, []Recipient{{ChatID: "chat"}}, nil},
+		{Message{SourceKey: "source"}, []Recipient{{ChatID: "chat"}}, []string{""}},
 	} {
 		if _, _, err := q.Accept(input.message, input.recipients, input.parts); err == nil {
 			t.Errorf("invalid intake accepted: %+v", input)
@@ -469,7 +469,7 @@ func newQueue(t *testing.T, maxMessages int, maxBytes int64) *Queue {
 
 func acceptOne(t *testing.T, q *Queue, source, chat string) int64 {
 	t.Helper()
-	id, created, err := q.Accept(Message{SourceKey: source}, []Recipient{{Bot: "bot", ChatID: chat}}, []string{"text"})
+	id, created, err := q.Accept(Message{SourceKey: source}, []Recipient{{ChatID: chat}}, []string{"text"})
 	if err != nil || !created {
 		t.Fatalf("intake = %d, %t, %v", id, created, err)
 	}

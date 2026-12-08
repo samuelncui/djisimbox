@@ -237,7 +237,7 @@ func TestDBusCallNoticeSurvivesRingingAndUsesNoCallControl(t *testing.T) {
 			t.Fatal("call parser returned an unrelated event")
 		}
 		id, fresh, err := q.Accept(queue.Message{SourceKey: message.SourceKey},
-			[]queue.Recipient{{Bot: "test", ChatID: "123"}}, []string{"call notice"})
+			[]queue.Recipient{{ChatID: "123"}}, []string{"call notice"})
 		if err != nil {
 			return err
 		}

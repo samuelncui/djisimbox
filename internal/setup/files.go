@@ -1,7 +1,9 @@
 package setup
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -18,15 +20,12 @@ const serviceAccount = "djisimbox"
 // render produces both documents and checks them with the service's own validation.
 func render(cfg *config.Config, numbers map[string]string, t *texts) (document, credentials []byte, err error) {
 	// Settings that differ from the defaults must survive a rerun.
-	defaults, err := config.Parse([]byte("version: 1\n"), []byte("bots: {}\n"))
-	if err != nil {
-		return nil, nil, fmt.Errorf("load default settings: %w", err)
-	}
+	defaults := config.Defaults()
 
 	// Write the routing document with the phone number above each SIM for readability.
 	var b strings.Builder
 	b.WriteString(t.configHeader)
-	fmt.Fprintf(&b, "version: 1\nlanguage: %s\n\n", scalar(cfg.Language))
+	fmt.Fprintf(&b, "version: %d\nlanguage: %s\n\n", config.Version, scalar(cfg.Language))
 	if len(cfg.Routes) == 0 {
 		b.WriteString("routes: []\n")
 	} else {
@@ -42,11 +41,14 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 		}
 		b.WriteString("    recipients:\n")
 		for _, recipient := range route.Recipients {
-			fmt.Fprintf(&b, "      - bot: %s\n        chat_id: %s\n", scalar(recipient.Bot), scalar(recipient.ChatID))
+			fmt.Fprintf(&b, "      - %s\n", scalar(recipient))
 		}
 	}
 	if cfg.SecretsFile != defaults.SecretsFile {
 		fmt.Fprintf(&b, "\nsecrets_file: %s\n", scalar(cfg.SecretsFile))
+	}
+	if cfg.SessionFile != defaults.SessionFile {
+		fmt.Fprintf(&b, "\nsession_file: %s\n", scalar(cfg.SessionFile))
 	}
 	if cfg.MaxPending != defaults.MaxPending {
 		fmt.Fprintf(&b, "\nmax_pending: %d\n", cfg.MaxPending)
@@ -59,14 +61,18 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 	}
 	document = []byte(b.String())
 
-	// Marshal tokens as data so no token character can alter the document structure.
+	// Marshal credentials as data so no character can alter the document structure.
+	type telegramAPI struct {
+		APIID   int    `yaml:"api_id"`
+		APIHash string `yaml:"api_hash"`
+	}
 	body, err := yaml.Marshal(struct {
-		Bots map[string]string `yaml:"bots"`
-	}{cfg.Bots})
+		Telegram telegramAPI `yaml:"telegram"`
+	}{telegramAPI{cfg.Account.APIID, cfg.Account.APIHash}})
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode credentials: %w", err)
 	}
-	credentials = append([]byte("# Telegram bot tokens by name. Keep this file private: mode 0600.\n"), body...)
+	credentials = append([]byte("# Telegram API application of the gateway account. Keep this file private: mode 0600.\n"), body...)
 
 	// Refuse to write anything the service would reject at startup.
 	if _, err := config.Parse(document, credentials); err != nil {
@@ -94,7 +100,7 @@ func cleanNumber(number string) string {
 	}, number)
 }
 
-// writeFiles stores credentials first so the routing file never names a missing bot.
+// writeFiles stores credentials first so the routing file is never loaded without them.
 func writeFiles(configPath, secretsPath string, document, credentials []byte) error {
 	// Create directories the service account can traverse.
 	for _, dir := range []string{filepath.Dir(secretsPath), filepath.Dir(configPath)} {
@@ -163,6 +169,27 @@ func writeAtomic(path string, data []byte) error {
 	// Publish the complete file.
 	if err := os.Rename(staged, path); err != nil {
 		return fmt.Errorf("replace file: %w", err)
+	}
+	return nil
+}
+
+// prepareSessionDir creates the session file's directory, private to the service account.
+func prepareSessionDir(sessionFile string) error {
+	dir := filepath.Dir(sessionFile)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create session directory: %w", err)
+	}
+	return giveToService(dir)
+}
+
+// giveToService hands a file written by root during setup to the service account.
+func giveToService(path string) error {
+	uid, gid, ok := serviceIDs()
+	if !ok {
+		return nil
+	}
+	if err := os.Chown(path, uid, gid); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("set owner of %s: %w", path, err)
 	}
 	return nil
 }

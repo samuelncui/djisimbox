@@ -9,54 +9,53 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const testToken = "123456789:synthetic_test_token_0123456789"
+// testHash stands in for an api_hash; errors must never echo it.
+const testHash = "abababababababababababababababab"
 
-func TestChatIDsAreCanonicalBeforeDelivery(t *testing.T) {
-	// Numeric aliases accepted by parsing must become valid Telegram request identifiers.
+func TestRecipientsAreCanonicalBeforeDelivery(t *testing.T) {
+	// Numeric aliases accepted by parsing must become valid Telegram user IDs.
 	document := baseDocument()
 	document["routes"] = []Route{{ICCID: "89000000000000000001", Name: "SIM",
-		Recipients: []Recipient{{Bot: "default", ChatID: "+00123"}, {Bot: "default", ChatID: "-00456"}}}}
+		Recipients: []string{"+00123", " 456"}}}
 	path := writeFixture(t, document, validSecrets(), 0600)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	route, ok := cfg.Route("89000000000000000001")
-	if !ok || route.Recipients[0].ChatID != "123" || route.Recipients[1].ChatID != "-456" {
+	if !ok || route.Recipients[0] != "123" || route.Recipients[1] != "456" {
 		t.Fatal("numeric aliases reached the delivery client")
 	}
 }
 
 func TestLoadDefaultsAndSIMRoutes(t *testing.T) {
-	// Give two SIMs independent recipients and one shared bot credential.
+	// Give two SIMs independent recipients reached through the one account.
 	document := baseDocument()
 	document["routes"] = []Route{
-		{ICCID: "89000000000000000001", Name: "Personal", Recipients: []Recipient{{Bot: "default", ChatID: "123456789"}}},
-		{ICCID: "89000000000000000002", Name: "工作", Recipients: []Recipient{
-			{Bot: "work", ChatID: "-100000000001"},
-			{Bot: "default", ChatID: "987654321"},
-		}},
+		{ICCID: "89000000000000000001", Name: "Personal", Recipients: []string{"123456789"}},
+		{ICCID: "89000000000000000002", Name: "工作", Recipients: []string{"100000000001", "987654321"}},
 	}
-	path := writeFixture(t, document, `{"bots":{"default":"`+testToken+`","work":"`+testToken+`"}}`, 0600)
+	path := writeFixture(t, document, validSecrets(), 0600)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
 	// Omitted values use service defaults while routes preserve recipient order.
-	if cfg.RuntimeDir != "/run/djisimbox" || cfg.MaxPending != 10000 || cfg.MaxBytes != 16777216 {
-		t.Fatalf("unexpected defaults: runtime_dir=%q max_pending=%d max_bytes=%d",
-			cfg.RuntimeDir, cfg.MaxPending, cfg.MaxBytes)
+	if cfg.RuntimeDir != "/run/djisimbox" || cfg.MaxPending != 10000 || cfg.MaxBytes != 16777216 ||
+		cfg.SessionFile != "/var/lib/djisimbox/telegram-session.json" {
+		t.Fatalf("unexpected defaults: runtime_dir=%q session_file=%q max_pending=%d max_bytes=%d",
+			cfg.RuntimeDir, cfg.SessionFile, cfg.MaxPending, cfg.MaxBytes)
 	}
-	if len(cfg.Bots) != 2 || cfg.Bots["work"] != testToken {
-		t.Fatal("named bot credentials were not loaded")
+	if cfg.Account.APIID != 123456 || cfg.Account.APIHash != testHash {
+		t.Fatal("account credentials were not loaded")
 	}
 	personal, ok := cfg.Route("89000000000000000001")
-	if !ok || personal.Name != "Personal" || len(personal.Recipients) != 1 || personal.Recipients[0].ChatID != "123456789" {
+	if !ok || personal.Name != "Personal" || len(personal.Recipients) != 1 || personal.Recipients[0] != "123456789" {
 		t.Fatal("personal SIM did not map to its recipient")
 	}
 	work, ok := cfg.Route("89000000000000000002")
-	if !ok || work.Name != "工作" || len(work.Recipients) != 2 || work.Recipients[0].Bot != "work" {
+	if !ok || work.Name != "工作" || len(work.Recipients) != 2 || work.Recipients[0] != "100000000001" {
 		t.Fatal("work SIM did not map to its ordered recipients")
 	}
 	if _, ok := cfg.Route("89000000000000000003"); ok {
@@ -65,18 +64,17 @@ func TestLoadDefaultsAndSIMRoutes(t *testing.T) {
 }
 
 func TestLoadHandWrittenYAML(t *testing.T) {
-	// Operators write comments and unquoted numbers; ICCIDs and chat IDs must keep their exact digits.
+	// Operators write comments and unquoted numbers; ICCIDs and user IDs must keep their exact digits.
 	dir := t.TempDir()
 	secretPath := filepath.Join(dir, "secrets.yaml")
-	if err := os.WriteFile(secretPath, []byte("# Bot credentials\nbots:\n  default: "+testToken+"\n"), 0600); err != nil {
+	if err := os.WriteFile(secretPath, []byte("# Telegram account\ntelegram:\n  api_id: 123456\n  api_hash: "+testHash+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.yaml")
-	document := "version: 1 # format version\nsecrets_file: " + secretPath + "\nroutes:\n" +
+	document := "version: 2 # format version\nsecrets_file: " + secretPath + "\nroutes:\n" +
 		"  # name omitted: notifications show the SIM's own number\n" +
-		"  - iccid: 89000000000000000101\n    recipients:\n      - bot: default\n        chat_id: 700000001\n" +
-		"  - iccid: 89000000000000000102\n    name: 工作卡\n    recipients:\n" +
-		"      - {bot: default, chat_id: -1001234567890}\n"
+		"  - iccid: 89000000000000000101\n    recipients:\n      - 700000001\n" +
+		"  - iccid: 89000000000000000102\n    name: 工作卡\n    recipients: [1234567890]\n"
 	if err := os.WriteFile(path, []byte(document), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -87,15 +85,15 @@ func TestLoadHandWrittenYAML(t *testing.T) {
 
 	// The unnamed route stays unnamed so delivery can choose the SIM's own number.
 	first, ok := cfg.Route("89000000000000000101")
-	if !ok || first.Name != "" || first.Recipients[0].ChatID != "700000001" {
-		t.Fatalf("unquoted ICCID or chat ID changed: %+v", first)
+	if !ok || first.Name != "" || first.Recipients[0] != "700000001" {
+		t.Fatalf("unquoted ICCID or user ID changed: %+v", first)
 	}
 	second, ok := cfg.Route("89000000000000000102")
-	if !ok || second.Name != "工作卡" || second.Recipients[0].ChatID != "-1001234567890" {
+	if !ok || second.Name != "工作卡" || second.Recipients[0] != "1234567890" {
 		t.Fatalf("flow-style recipient changed: %+v", second)
 	}
-	if cfg.Bots["default"] != testToken {
-		t.Fatal("unquoted bot token was not loaded")
+	if cfg.Account.APIHash != testHash {
+		t.Fatal("unquoted api_hash was not loaded")
 	}
 }
 
@@ -133,17 +131,21 @@ func TestLanguage(t *testing.T) {
 
 func TestParseValidatesDocumentsInMemory(t *testing.T) {
 	// Setup validates generated files before writing them; the same rules apply as for Load.
-	document := []byte("version: 1\nlanguage: en\nroutes:\n  - iccid: \"89000000000000000001\"\n" +
-		"    recipients:\n      - {bot: default, chat_id: 123456789}\n")
+	document := []byte("version: 2\nlanguage: en\nroutes:\n  - iccid: \"89000000000000000001\"\n" +
+		"    recipients: [\"123456789\"]\n")
 	cfg, err := Parse(document, []byte(validSecrets()))
-	if err != nil || cfg.Language != LanguageEnglish || cfg.Bots["default"] != testToken {
+	if err != nil || cfg.Language != LanguageEnglish || cfg.Account.APIID != 123456 {
 		t.Fatalf("Parse: cfg=%+v err=%v", cfg, err)
 	}
-	if _, err := Parse(document, []byte(`{"bots":{}}`)); err == nil {
-		t.Fatal("route with a missing bot was accepted")
+	if _, err := Parse(document, []byte(`{"telegram":{}}`)); err == nil {
+		t.Fatal("missing account credentials were accepted")
 	}
-	if _, err := Parse([]byte("version: 2\n"), []byte(validSecrets())); err == nil {
+	if _, err := Parse([]byte("version: 3\n"), []byte(validSecrets())); err == nil {
 		t.Fatal("invalid configuration was accepted")
+	}
+	_, err = Parse([]byte("version: 1\n"), []byte(validSecrets()))
+	if err == nil || !strings.Contains(err.Error(), "djisimbox setup") {
+		t.Fatalf("a bot-era configuration must point to setup: %v", err)
 	}
 }
 
@@ -180,23 +182,23 @@ func TestPublishedExamplesLoad(t *testing.T) {
 func TestLoadReportsYAMLLineWithoutValues(t *testing.T) {
 	// A misspelled key points to its line without echoing the key, which could be a pasted credential.
 	path := writeFixture(t, baseDocument(), validSecrets(), 0600)
-	if err := os.WriteFile(path, []byte("version: 1\nroutes: []\n"+testToken+": true\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("version: 2\nroutes: []\n"+testHash+": true\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	_, err := Load(path)
 	if err == nil {
 		t.Fatal("unknown field was accepted")
 	}
-	if !strings.Contains(err.Error(), "line 3") || strings.Contains(err.Error(), testToken) {
+	if !strings.Contains(err.Error(), "line 3") || strings.Contains(err.Error(), testHash) {
 		t.Fatalf("unexpected error text: %v", err)
 	}
 }
 
 func TestLoadEmptyRoutesQuarantinesAllSIMs(t *testing.T) {
-	// An operator can start safely before any SIM mapping or credential exists.
+	// An operator can start safely before any SIM mapping exists.
 	document := baseDocument()
 	document["routes"] = []Route{}
-	path := writeFixture(t, document, `{"bots":{}}`, 0400)
+	path := writeFixture(t, document, validSecrets(), 0400)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -213,7 +215,10 @@ func TestLoadConfigurationValidation(t *testing.T) {
 		change func(map[string]any)
 	}{
 		{"missing version", func(doc map[string]any) { delete(doc, "version") }},
-		{"unsupported version", func(doc map[string]any) { doc["version"] = 2 }},
+		{"bot-era version", func(doc map[string]any) { doc["version"] = 1 }},
+		{"unsupported version", func(doc map[string]any) { doc["version"] = 3 }},
+		{"relative session", func(doc map[string]any) { doc["session_file"] = "session.json" }},
+		{"unclean session", func(doc map[string]any) { doc["session_file"] = "/var/lib/../session.json" }},
 		{"relative runtime", func(doc map[string]any) { doc["runtime_dir"] = "djisimbox" }},
 		{"empty runtime", func(doc map[string]any) { doc["runtime_dir"] = "" }},
 		{"unclean runtime", func(doc map[string]any) { doc["runtime_dir"] = "/run/../tmp/djisimbox" }},
@@ -232,7 +237,8 @@ func TestLoadConfigurationValidation(t *testing.T) {
 		{"removed database", func(doc map[string]any) { doc["database"] = "/var/lib/djisimbox/messages.db" }},
 		{"removed retention", func(doc map[string]any) { doc["retention_days"] = 30 }},
 		{"unknown field", func(doc map[string]any) { doc["typo"] = "private value" }},
-		{"inline credentials", func(doc map[string]any) { doc["bots"] = map[string]string{"default": testToken} }},
+		{"inline credentials", func(doc map[string]any) { doc["telegram"] = map[string]any{"api_id": 1, "api_hash": testHash} }},
+		{"removed bots", func(doc map[string]any) { doc["bots"] = map[string]string{"default": "x"} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -255,9 +261,9 @@ func TestLoadAcceptedBoundaries(t *testing.T) {
 		pending int
 		bytes   int64
 		iccid   string
-		chatID  string
+		userID  string
 	}{
-		{"minimum", 1, 1024, "890000000000000001", "-9223372036854775808"},
+		{"minimum", 1, 1024, "890000000000000001", "1"},
 		{"maximum", 1000000, 1073741824, "8900000000000000000001", "9223372036854775807"},
 	}
 	for _, tc := range cases {
@@ -268,7 +274,7 @@ func TestLoadAcceptedBoundaries(t *testing.T) {
 			document["max_bytes"] = tc.bytes
 			document["routes"] = []Route{{
 				ICCID: tc.iccid, Name: strings.Repeat("中", 80),
-				Recipients: []Recipient{{Bot: "default", ChatID: tc.chatID}},
+				Recipients: []string{tc.userID},
 			}}
 			path := writeFixture(t, document, validSecrets(), 0600)
 			cfg, err := Load(path)
@@ -300,16 +306,13 @@ func TestLoadRouteValidation(t *testing.T) {
 		{"unicode line separator", func(route *Route) { route.Name = "SIM\u2028second line" }},
 		{"control in name", func(route *Route) { route.Name = "SIM\x00name" }},
 		{"no recipients", func(route *Route) { route.Recipients = nil }},
-		{"invalid bot name", func(route *Route) { route.Recipients[0].Bot = "invalid.bot" }},
-		{"missing bot", func(route *Route) { route.Recipients[0].Bot = "missing" }},
-		{"empty chat", func(route *Route) { route.Recipients[0].ChatID = "" }},
-		{"noninteger chat", func(route *Route) { route.Recipients[0].ChatID = "@example" }},
-		{"zero chat", func(route *Route) { route.Recipients[0].ChatID = "0" }},
-		{"overflow chat", func(route *Route) { route.Recipients[0].ChatID = "9223372036854775808" }},
+		{"empty user", func(route *Route) { route.Recipients[0] = "" }},
+		{"username", func(route *Route) { route.Recipients[0] = "@example" }},
+		{"zero user", func(route *Route) { route.Recipients[0] = "0" }},
+		{"group chat", func(route *Route) { route.Recipients[0] = "-1001234567890" }},
+		{"overflow user", func(route *Route) { route.Recipients[0] = "9223372036854775808" }},
 		{"duplicate recipient", func(route *Route) { route.Recipients = append(route.Recipients, route.Recipients[0]) }},
-		{"equivalent chat", func(route *Route) {
-			route.Recipients = append(route.Recipients, Recipient{Bot: "default", ChatID: "+123456789"})
-		}},
+		{"equivalent user", func(route *Route) { route.Recipients = append(route.Recipients, "+123456789") }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,21 +345,21 @@ func TestLoadStrictYAMLAndNoSecretLeakage(t *testing.T) {
 		name    string
 		secrets string
 	}{
-		{"unknown field", `{"bots":{"default":"` + testToken + `"},"` + testToken + `":true}`},
-		{"unknown nested field", `{"bots":{"default":{"` + testToken + `":true}}}`},
-		{"trailing object", validSecrets() + ` {"token":"` + testToken + `"}`},
+		{"unknown field", `{"telegram":{"api_id":123456,"api_hash":"` + testHash + `"},"` + testHash + `":true}`},
+		{"unknown nested field", `{"telegram":{"api_id":123456,"` + testHash + `":true}}`},
+		{"trailing object", validSecrets() + ` {"api_hash":"` + testHash + `"}`},
 		{"trailing null", validSecrets() + ` null`},
-		{"trailing garbage", validSecrets() + testToken},
-		{"not object", `"` + testToken + `"`},
+		{"trailing garbage", validSecrets() + testHash},
+		{"not object", `"` + testHash + `"`},
 		{"null", `null`},
-		{"invalid bot name", `{"bots":{"` + testToken + `":"` + testToken + `"}}`},
-		{"invalid token prefix", `{"bots":{"default":"secret:synthetic_test_token_0123456789"}}`},
-		{"short token", `{"bots":{"default":"123456789:short"}}`},
-		{"long token", `{"bots":{"default":"123456789:` + strings.Repeat("x", 129) + `"}}`},
-		{"invalid token characters", `{"bots":{"default":"123456789:synthetic_test_token/0123456789"}}`},
-		{"second document", validSecrets() + "\n---\nbots:\n  default: \"" + testToken + "\"\n"},
-		{"duplicate key", "bots:\n  default: \"" + testToken + "\"\n  default: \"" + testToken + "\"\n"},
-		{"list", "- " + testToken + "\n"},
+		{"removed bots", `{"bots":{"default":"123456789:synthetic_test_token_0123456789"}}`},
+		{"missing api_id", `{"telegram":{"api_hash":"` + testHash + `"}}`},
+		{"zero api_id", `{"telegram":{"api_id":0,"api_hash":"` + testHash + `"}}`},
+		{"short api_hash", `{"telegram":{"api_id":123456,"api_hash":"abababababababab"}}`},
+		{"uppercase api_hash", `{"telegram":{"api_id":123456,"api_hash":"` + strings.ToUpper(testHash) + `"}}`},
+		{"second document", validSecrets() + "\n---\ntelegram:\n  api_hash: \"" + testHash + "\"\n"},
+		{"duplicate key", "telegram:\n  api_hash: \"" + testHash + "\"\n  api_hash: \"" + testHash + "\"\n"},
+		{"list", "- " + testHash + "\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -366,7 +369,7 @@ func TestLoadStrictYAMLAndNoSecretLeakage(t *testing.T) {
 			if err == nil {
 				t.Fatal("invalid secrets were accepted")
 			}
-			for _, sensitive := range []string{testToken, "89000000000000000001", "123456789", "synthetic_test_token"} {
+			for _, sensitive := range []string{testHash, "89000000000000000001", "123456789", "synthetic_test_token"} {
 				if strings.Contains(err.Error(), sensitive) {
 					t.Fatal("error exposed credential or routing data")
 				}
@@ -378,16 +381,16 @@ func TestLoadStrictYAMLAndNoSecretLeakage(t *testing.T) {
 func TestLoadStrictConfigYAML(t *testing.T) {
 	// Config decoding also sanitizes untrusted keys and rejects extra documents.
 	cases := []string{
-		`{"version":1,"` + testToken + `":true}`,
-		`{"version":1,"routes":{"` + testToken + `":true}}`,
-		`{"version":1} {}`,
-		`{"version":1} null`,
+		`{"version":2,"` + testHash + `":true}`,
+		`{"version":2,"routes":{"` + testHash + `":true}}`,
+		`{"version":2} {}`,
+		`{"version":2} null`,
 		`null`,
 		`[]`,
 		"~\n",
 		"# only a comment\n",
-		"version: 1\n---\nversion: 1\n",
-		"version: 1\nversion: 1\n",
+		"version: 2\n---\nversion: 2\n",
+		"version: 2\nversion: 2\n",
 	}
 	for _, data := range cases {
 		// Keep each malformed document isolated from previous decoder state.
@@ -399,7 +402,7 @@ func TestLoadStrictConfigYAML(t *testing.T) {
 		if err == nil {
 			t.Fatalf("invalid configuration YAML was accepted: %q", data)
 		}
-		if strings.Contains(err.Error(), testToken) {
+		if strings.Contains(err.Error(), testHash) {
 			t.Fatal("config decoder exposed an untrusted key")
 		}
 	}
@@ -448,18 +451,18 @@ func TestLoadFileBounds(t *testing.T) {
 }
 
 func baseDocument() map[string]any {
-	return map[string]any{"version": 1, "routes": []Route{baseRoute()}}
+	return map[string]any{"version": 2, "routes": []Route{baseRoute()}}
 }
 
 func baseRoute() Route {
 	return Route{
 		ICCID: "89000000000000000001", Name: "Test SIM",
-		Recipients: []Recipient{{Bot: "default", ChatID: "123456789"}},
+		Recipients: []string{"123456789"},
 	}
 }
 
 func validSecrets() string {
-	return `{"bots":{"default":"` + testToken + `"}}`
+	return `{"telegram":{"api_id":123456,"api_hash":"` + testHash + `"}}`
 }
 
 func writeFixture(t *testing.T, document map[string]any, credentials string, mode os.FileMode) string {

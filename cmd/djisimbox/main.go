@@ -139,14 +139,14 @@ func (r *routeFlags) Set(value string) error {
 }
 
 func runSetup(args []string, logger *slog.Logger) error {
-	// Parse options; the bot token is never accepted as an argument.
+	// Parse options; API settings and login answers are never accepted as arguments.
 	flags := flag.NewFlagSet("djisimbox setup", flag.ContinueOnError)
 	var opts setup.Options
 	var routes routeFlags
 	flags.StringVar(&opts.ConfigPath, "config", "/etc/djisimbox/config.yaml", "configuration file")
 	flags.StringVar(&opts.Language, "language", "", "language, zh-CN or en (skips the language prompt)")
-	flags.StringVar(&opts.TokenFile, "token-file", "", "read the bot token from the first line of `PATH`")
-	flags.Var(&routes, "route", "`SIM=CHATS`, repeatable; SIM is an ICCID, a phone number or all; CHATS is comma-separated chat IDs or - to remove the route")
+	flags.StringVar(&opts.APIFile, "api-file", "", "read TG_API_ID and TG_API_HASH lines from `PATH`")
+	flags.Var(&routes, "route", "`SIM=USERS`, repeatable; SIM is an ICCID, a phone number or all; USERS is comma-separated Telegram user IDs or - to remove the route")
 	flags.BoolVar(&opts.Yes, "yes", false, "never prompt; use the existing configuration for anything not given and save directly")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -177,12 +177,8 @@ func runSetup(args []string, logger *slog.Logger) error {
 			defer inbox.Close()
 			return inbox.Devices(ctx)
 		},
-		NewBot: func(token string) (setup.Bot, error) {
-			bot, err := telegram.New(token, nil)
-			if err != nil {
-				return nil, err
-			}
-			return bot, nil
+		NewAccount: func(creds telegram.Credentials, sessionFile string) (setup.Account, error) {
+			return telegram.NewAccount(creds, sessionFile, nil), nil
 		},
 		ServiceInstalled: func(ctx context.Context) bool {
 			return exec.CommandContext(ctx, "systemctl", "cat", "djisimbox").Run() == nil

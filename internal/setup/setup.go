@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,12 +21,12 @@ import (
 )
 
 const (
-	defaultBot      = "default"
-	tokenAttempts   = 3
+	apiAttempts     = 3
+	loginAttempts   = 3
 	pollInterval    = 2 * time.Second
 	pollAttempts    = 30
 	serviceTimeout  = 60 * time.Second
-	maxTokenFile    = 4096
+	maxAPIFile      = 4096
 	languagePrompt  = "Language / 语言: 1) 中文  2) English [%d]: "
 	languageDefault = config.LanguageChinese
 )
@@ -39,9 +38,11 @@ type Options struct {
 	Language string
 	// SecretsFile overrides the secrets path of a new configuration; an existing configuration keeps its own.
 	SecretsFile string
-	// TokenFile names a file whose first line is the bot token.
-	TokenFile string
-	// Routes are "SIM=CHATS" entries: SIM is an ICCID, a phone number or "all"; CHATS is a comma-separated chat ID list or "-".
+	// SessionFile overrides the session path of a new configuration, like SecretsFile.
+	SessionFile string
+	// APIFile names a file with TG_API_ID=... and TG_API_HASH=... lines.
+	APIFile string
+	// Routes are "SIM=USERS" entries: SIM is an ICCID, a phone number or "all"; USERS is a comma-separated user ID list or "-".
 	Routes []string
 	// Yes never prompts and saves directly.
 	Yes bool
@@ -49,18 +50,19 @@ type Options struct {
 	ServiceConfig string
 }
 
-// Bot is the part of the Telegram client the guide needs.
-type Bot interface {
+// Account is the part of the Telegram account the guide needs.
+type Account interface {
 	Me(ctx context.Context) (string, error)
-	RecentChats(ctx context.Context) ([]telegram.Chat, error)
+	Login(ctx context.Context, prompts telegram.Prompts) (string, error)
+	Contacts(ctx context.Context) ([]telegram.Chat, error)
 }
 
 // Env carries the guide's inputs, outputs and side effects so tests can replace them.
 type Env struct {
-	In      io.Reader
-	Out     io.Writer
-	Devices func(ctx context.Context) ([]modem.Device, error)
-	NewBot  func(token string) (Bot, error)
+	In         io.Reader
+	Out        io.Writer
+	Devices    func(ctx context.Context) ([]modem.Device, error)
+	NewAccount func(creds telegram.Credentials, sessionFile string) (Account, error)
 	// ServiceInstalled reports whether the systemd unit exists; StartService enables and restarts it.
 	ServiceInstalled func(ctx context.Context) bool
 	StartService     func(ctx context.Context) error
@@ -114,8 +116,8 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	next.Language = language
 	s.currentRoutes = next.Routes
 
-	// Verify the bot that will deliver notifications.
-	bot, username, err := s.chooseBot(next.Bots)
+	// Sign in the account that will deliver notifications.
+	account, accountName, err := s.chooseAccount(next)
 	if err != nil {
 		return err
 	}
@@ -129,7 +131,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	if err != nil {
 		return err
 	}
-	names, err := s.askRecipients(bot, sims, p)
+	names, err := s.askRecipients(account, sims, p)
 	if err != nil {
 		return err
 	}
@@ -141,7 +143,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	}
 
 	// Confirm what will be written.
-	s.summarize(next, username, sims, names)
+	s.summarize(next, accountName, sims, names)
 	if !opts.Yes {
 		save, err := s.confirm(s.t.askSave, true)
 		if err != nil {
@@ -254,10 +256,6 @@ func (s *session) startingPoint(existing *config.Config, loadErr error) (*config
 	if existing != nil {
 		next := *existing
 		next.Routes = slices.Clone(existing.Routes)
-		next.Bots = maps.Clone(existing.Bots)
-		if next.Bots == nil {
-			next.Bots = map[string]string{}
-		}
 		return &next, nil
 	}
 
@@ -276,127 +274,163 @@ func (s *session) startingPoint(existing *config.Config, loadErr error) (*config
 		}
 	}
 
-	// Defaults come from the service's own parser.
-	fresh, err := config.Parse([]byte("version: 1\n"), []byte("bots: {}\n"))
-	if err != nil {
-		return nil, fmt.Errorf("load default settings: %w", err)
-	}
+	fresh := config.Defaults()
 	if s.opts.SecretsFile != "" {
 		fresh.SecretsFile = s.opts.SecretsFile
 	}
+	if s.opts.SessionFile != "" {
+		fresh.SessionFile = s.opts.SessionFile
+	}
 
-	// Keep the tokens of other bots when the old secrets file is still valid.
-	fresh.Bots = savedBots(fresh.SecretsFile)
+	// Keep the API settings when the old secrets file is still valid.
+	fresh.Account = savedCredentials(fresh.SecretsFile)
 	return fresh, nil
 }
 
-// savedBots returns the bots of a valid secrets file, or none.
-func savedBots(path string) map[string]string {
+// savedCredentials returns the API settings of a valid secrets file, or none.
+func savedCredentials(path string) telegram.Credentials {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) > 1<<20 {
-		return map[string]string{}
+		return telegram.Credentials{}
 	}
-	parsed, err := config.Parse([]byte("version: 1\n"), data)
-	if err != nil || parsed.Bots == nil {
-		return map[string]string{}
+	parsed, err := config.Parse([]byte(fmt.Sprintf("version: %d\n", config.Version)), data)
+	if err != nil {
+		return telegram.Credentials{}
 	}
-	return parsed.Bots
+	return parsed.Account
 }
 
-func (s *session) chooseBot(bots map[string]string) (Bot, string, error) {
-	// A token from the command line side wins over the saved one and is never re-prompted.
-	token, err := providedToken(s.opts.TokenFile)
+// chooseAccount settles the API application and makes sure the account is signed in.
+// It returns a ready account and its display name.
+func (s *session) chooseAccount(next *config.Config) (Account, string, error) {
+	creds, err := s.apiCredentials(next.Account)
 	if err != nil {
 		return nil, "", err
 	}
-	if token != "" {
-		bot, username, err := s.verify(token)
-		if unreachable(err) {
-			return nil, "", errors.New(errUnreachable)
-		}
-		if err != nil {
-			return nil, "", fmt.Errorf("bot token from the token file: %w", err)
-		}
-		bots[defaultBot] = token
-		s.say(s.t.botReady, username)
-		return bot, username, nil
+	next.Account = creds
+	if err := prepareSessionDir(next.SessionFile); err != nil {
+		return nil, "", err
+	}
+	account, err := s.env.NewAccount(creds, next.SessionFile)
+	if err != nil {
+		return nil, "", err
 	}
 
-	// Offer to keep the saved bot.
-	if saved, ok := bots[defaultBot]; ok {
-		if bot, err := s.env.NewBot(saved); err == nil {
-			username, _ := bot.Me(s.ctx)
-			if s.opts.Yes {
-				return bot, username, nil
-			}
-			prompt := s.t.keepBotUnknown
-			if username != "" {
-				prompt = fmt.Sprintf(s.t.keepBot, username)
-			}
-			keep, err := s.confirm(prompt, true)
-			if err != nil {
-				return nil, "", err
-			}
-			if keep {
-				return bot, username, nil
-			}
+	// Reuse a saved login; a network failure says nothing about it, so let the user decide.
+	for {
+		name, err := account.Me(s.ctx)
+		if err == nil {
+			s.say(s.t.accountReady, name)
+			return account, name, nil
+		}
+		if telegram.NotLoggedIn(err) {
+			break
+		}
+		if !unreachable(err) {
+			return nil, "", fmt.Errorf("check the Telegram account: %w", err)
+		}
+		if err := s.retryUnreachable(); err != nil {
+			return nil, "", err
 		}
 	}
 	if s.opts.Yes {
-		return nil, "", errors.New("no bot token available; use --token-file PATH")
+		return nil, "", errors.New("the Telegram account is not signed in; run sudo djisimbox setup once interactively")
 	}
 
-	// Ask for a new token a few times.
-	for range tokenAttempts {
-		s.say("%s", s.t.askToken)
-		token, err := s.secret()
-		if err != nil {
-			return nil, "", err
-		}
-		if !config.ValidBotToken(token) {
-			s.say("%s", s.t.badToken)
-			continue
-		}
-		for {
-			bot, username, err := s.verify(token)
-			if err == nil {
-				bots[defaultBot] = token
-				s.say(s.t.botReady, username)
-				return bot, username, nil
-			}
-			if !unreachable(err) {
-				s.say(s.t.tokenRejected, err)
-				break
-			}
-
-			// A network failure says nothing about the token; let the user decide.
-			s.say("%s", s.t.cannotReach)
-			again, err := s.confirm(s.t.retryPrompt, true)
-			if err != nil {
+	// Sign in; the code and password stay in this process.
+	s.say("%s", s.t.needLogin)
+	for range loginAttempts {
+		name, err := account.Login(s.ctx, telegram.Prompts{
+			Phone: func() (string, error) {
+				s.say("%s", s.t.askPhone)
+				return s.readLine()
+			},
+			Code: func(sentTo string) (string, error) {
+				where := map[string]string{"app": s.t.codeSentApp, "sms": s.t.codeSentSMS}[sentTo]
+				if where == "" {
+					where = s.t.codeSentOther
+				}
+				s.say(s.t.askCode, where)
+				return s.readLine()
+			},
+			Password: func() (string, error) {
+				s.say("%s", s.t.askPassword)
+				return s.secret()
+			},
+		})
+		if err == nil {
+			if err := giveToService(next.SessionFile); err != nil {
 				return nil, "", err
 			}
-			if !again {
-				return nil, "", errors.New(errUnreachable)
-			}
+			s.say(s.t.accountReady, name)
+			return account, name, nil
 		}
+		if s.ctx.Err() != nil {
+			return nil, "", s.ctx.Err()
+		}
+		if unreachable(err) {
+			if err := s.retryUnreachable(); err != nil {
+				return nil, "", err
+			}
+			continue
+		}
+		s.say(s.t.loginRejected, err)
 	}
-	return nil, "", errors.New(s.t.tooManyTokens)
+	return nil, "", errors.New("login failed")
 }
 
-// verify checks the token format and asks Telegram who owns it. Its errors never contain the token.
-func (s *session) verify(token string) (Bot, string, error) {
-	if !config.ValidBotToken(token) {
-		return nil, "", errors.New("not a valid bot token")
-	}
-	bot, err := s.env.NewBot(token)
+// apiCredentials takes the api_id and api_hash from --api-file, the saved secrets, or a prompt.
+func (s *session) apiCredentials(saved telegram.Credentials) (telegram.Credentials, error) {
+	provided, err := providedCredentials(s.opts.APIFile)
 	if err != nil {
-		return nil, "", err
+		return telegram.Credentials{}, err
 	}
-	username, err := bot.Me(s.ctx)
+	if provided != (telegram.Credentials{}) {
+		if !config.ValidCredentials(provided) {
+			return telegram.Credentials{}, errors.New("the API file needs TG_API_ID and a 32-character TG_API_HASH")
+		}
+		return provided, nil
+	}
+	if config.ValidCredentials(saved) {
+		return saved, nil
+	}
+	if s.opts.Yes {
+		return telegram.Credentials{}, errors.New("no Telegram API settings available; use --api-file PATH")
+	}
+	for range apiAttempts {
+		s.say("%s", s.t.askAPIID)
+		line, err := s.readLine()
+		if err != nil {
+			return telegram.Credentials{}, err
+		}
+		id, _ := strconv.Atoi(line)
+		s.say("%s", s.t.askAPIHash)
+		hash, err := s.secret()
+		if err != nil {
+			return telegram.Credentials{}, err
+		}
+		creds := telegram.Credentials{APIID: id, APIHash: strings.ToLower(hash)}
+		if config.ValidCredentials(creds) {
+			return creds, nil
+		}
+		s.say("%s", s.t.badAPI)
+	}
+	return telegram.Credentials{}, errors.New(s.t.tooManyAPI)
+}
+
+func (s *session) retryUnreachable() error {
+	if s.opts.Yes {
+		return errors.New(errUnreachable)
+	}
+	s.say("%s", s.t.cannotReach)
+	again, err := s.confirm(s.t.retryPrompt, true)
 	if err != nil {
-		return nil, "", err
+		return err
 	}
-	return bot, username, nil
+	if !again {
+		return errors.New(errUnreachable)
+	}
+	return nil
 }
 
 const errUnreachable = "cannot reach Telegram: check the network connection"
@@ -407,21 +441,33 @@ func unreachable(err error) bool {
 	return errors.As(err, &failure) && failure.Code == 0 && !failure.Permanent
 }
 
-// providedToken reads the token from the first line of path; it returns "" when no file is given.
-func providedToken(path string) (string, error) {
+// providedCredentials reads TG_API_ID and TG_API_HASH lines from path; it returns zero values when no file is given.
+func providedCredentials(path string) (telegram.Credentials, error) {
 	if path == "" {
-		return "", nil
+		return telegram.Credentials{}, nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("open token file: %w", err)
+		return telegram.Credentials{}, fmt.Errorf("open API file: %w", err)
 	}
 	defer file.Close()
-	line, err := bufio.NewReader(io.LimitReader(file, maxTokenFile)).ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("read token file: %w", err)
+	data, err := io.ReadAll(io.LimitReader(file, maxAPIFile))
+	if err != nil {
+		return telegram.Credentials{}, fmt.Errorf("read API file: %w", err)
 	}
-	return strings.TrimSpace(line), nil
+	var creds telegram.Credentials
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		switch {
+		case !ok:
+		case strings.TrimSpace(key) == "TG_API_ID":
+			creds.APIID, _ = strconv.Atoi(value)
+		case strings.TrimSpace(key) == "TG_API_HASH":
+			creds.APIHash = strings.ToLower(value)
+		}
+	}
+	return creds, nil
 }
 
 func (s *session) findSIMs(specs []routeSpec) ([]sim, error) {
@@ -501,7 +547,7 @@ func (s *session) simLabel(number, iccid string) string {
 
 // askRecipients prompts for every connected SIM that the options did not settle.
 // It returns the chat names seen, for display.
-func (s *session) askRecipients(bot Bot, sims []sim, p *plan) (map[int64]string, error) {
+func (s *session) askRecipients(account Account, sims []sim, p *plan) (map[int64]string, error) {
 	// Only list chats when someone has to choose from them.
 	var pending []sim
 	for _, item := range sims {
@@ -514,14 +560,14 @@ func (s *session) askRecipients(bot Bot, sims []sim, p *plan) (map[int64]string,
 		return names, nil
 	}
 	list := &chatList{}
-	s.refreshChats(bot, list)
+	s.refreshChats(account, list)
 	for _, item := range list.chats {
 		names[item.ID] = item.Name
 	}
 
 	// Ask per SIM.
 	for _, item := range pending {
-		recipients, decided, err := s.askSIM(bot, item, list)
+		recipients, decided, err := s.askSIM(account, item, list)
 		if err != nil {
 			return nil, err
 		}
@@ -537,9 +583,9 @@ type chatList struct {
 	failed bool
 }
 
-// refreshChats loads and prints the recent chats; a failure only disables the list.
-func (s *session) refreshChats(bot Bot, list *chatList) {
-	chats, err := bot.RecentChats(s.ctx)
+// refreshChats loads and prints the account's contacts; a failure only disables the list.
+func (s *session) refreshChats(account Account, list *chatList) {
+	chats, err := account.Contacts(s.ctx)
 	list.chats, list.failed = chats, err != nil
 	switch {
 	case list.failed:
@@ -562,7 +608,7 @@ func chatLabel(chat telegram.Chat) string {
 }
 
 // askSIM returns the recipients for one SIM; decided is false when the current state stays as it is.
-func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []config.Recipient, decided bool, err error) {
+func (s *session) askSIM(account Account, item sim, list *chatList) (recipients []string, decided bool, err error) {
 	cfgRoute := s.currentRoute(item.ICCID)
 	for {
 		// Show the SIM and its current recipients.
@@ -584,7 +630,7 @@ func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []config
 		case line == "" && cfgRoute != nil:
 			return nil, false, nil
 		case line == "" && len(list.chats) == 0 && !list.failed:
-			s.refreshChats(bot, list)
+			s.refreshChats(account, list)
 		case line == "":
 			return nil, false, nil
 		case line == "-":
@@ -595,7 +641,7 @@ func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []config
 				s.say(s.t.badRecipients, bad)
 				continue
 			}
-			return recipientsFor(ids), true, nil
+			return ids, true, nil
 		}
 	}
 }

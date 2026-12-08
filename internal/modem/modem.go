@@ -89,6 +89,8 @@ type Client struct {
 	// Ambiguous deletes stay in RAM until a same-owner snapshot confirms their outcome.
 	deletions map[string]Message
 	calls     map[string]callNotice
+	// waitingSIM holds modems already reported as having no SIM, so the report is not repeated.
+	waitingSIM map[dbus.ObjectPath]bool
 }
 
 // Open connects to the system bus without starting a cellular data connection.
@@ -309,6 +311,11 @@ func (c *Client) reconcile(ctx context.Context, handle func(context.Context, Mes
 			continue
 		}
 
+		// Without a SIM, ModemManager exports no messaging interface and nothing can be routed.
+		if !c.simPresent(device) {
+			continue
+		}
+
 		// SMS and voice discovery fail independently; neither interface can suppress the other.
 		if err := c.reconcileMessages(ctx, device, handle); err != nil {
 			c.log.Warn("SMS reconciliation deferred", "modem", device.Path, "error", err)
@@ -318,6 +325,24 @@ func (c *Client) reconcile(ctx context.Context, handle func(context.Context, Mes
 		}
 	}
 	return nil
+}
+
+// simPresent reports whether device has a SIM, logging a missing SIM once per modem.
+func (c *Client) simPresent(device Device) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waitingSIM == nil {
+		c.waitingSIM = map[dbus.ObjectPath]bool{}
+	}
+	if device.SIMID != "" {
+		delete(c.waitingSIM, device.Path)
+		return true
+	}
+	if !c.waitingSIM[device.Path] {
+		c.waitingSIM[device.Path] = true
+		c.log.Info("modem has no SIM; waiting for one", "modem", device.Path)
+	}
+	return false
 }
 
 func (c *Client) retryDeletions(ctx context.Context, device Device, paths []dbus.ObjectPath,

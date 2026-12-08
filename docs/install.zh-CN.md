@@ -6,7 +6,8 @@
 
 - microSD 卡装好 ARM64 [Armbian](https://armbian.com/boards/orangepizero2w)（Debian 13），配置能访问 Telegram 的 Wi-Fi，并能 SSH 登录板子。
 - SIM 已激活且关闭 PIN 锁。USB0 接电源，USB1 用数据线连接 DJI 蜂窝模块。
-- 用 [BotFather](https://core.telegram.org/bots/features#botfather) 创建一个 bot，记下 token；让收件人在 Telegram 里给这个 bot 发一条任意消息（比如 `/start`）。
+- 一个给盒子专用的 Telegram 账号，并开启两步验证：通知都由它发出。用它登录 [my.telegram.org](https://my.telegram.org)，在 API development tools 里建一个应用，记下 `api_id` 和 `api_hash`。
+- 在 Telegram 里把每位收件人加为这个账号的联系人，收件人也把这个账号加回去。
 
 ## 安装
 
@@ -19,10 +20,11 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 它会下载最新版本，先关闭 DJI 模块的 USB 网口（不走 SIM 流量），装好服务，然后进入引导：
 
 1. 选择语言（中文或 English），通知文字也用这种语言。
-2. 输入 bot token（输入内容不会显示）。
-3. 列出识别到的每张 SIM（显示电话号码），给每张卡选收件人：从“最近给 bot 发过消息的聊天”列表里选编号，或直接输入聊天编号。
+2. 输入这个账号的 `api_id` 和 `api_hash`（`api_hash` 不会显示）。
+3. 登录：手机号、Telegram 发到该账号 App 或短信里的验证码，以及两步验证密码。它们只在板子上使用、不会保存；登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。
+4. 列出识别到的每张 SIM（显示电话号码），给每张卡选收件人：从账号的联系人列表里选编号，或直接输入用户编号。
 
-看到 `安装完成` 就好了。给 SIM 发一条短信，收件人的 Telegram 会收到：
+看到 `安装完成` 就好了。给 SIM 发一条短信，收件人会收到这个账号发来的消息：
 
 ```text
 短信通知
@@ -38,12 +40,13 @@ SIM: +8613800000000
 - **升级**：再运行一次上面那条命令，配置会保留。
 - **加卡、改收件人或语言**：运行 `sudo djisimbox setup` 重新走一遍引导；也可以在安装命令后加 `-- --setup`，升级的同时进入引导。
 - **实验性的通话音频**：见[通话音频](voice.zh-CN.md)。
-- **跳过引导（无人值守）**：把 token 存进一个只有 root 能读的文件，用选项直接给出语言和收件人，加 `--yes` 后不再提问：
+- **跳过引导（无人值守）**：账号登录过之后才能用，因为登录时要输入验证码。把 `TG_API_ID=...` 和 `TG_API_HASH=...` 两行存进一个只有 root 能读的文件，用选项直接给出语言和收件人，加 `--yes` 后不再提问：
 
   ```sh
   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)" -- \
-    --language zh-CN --token-file /root/bot-token --route all=123456789 --yes
+    --language zh-CN --api-file /root/telegram-api --route all=123456789 --yes
   ```
 
-  `--route` 可以重复，写法是 `卡=聊天编号`：卡可以是 ICCID、电话号码或 `all`（运行引导时已连接的所有卡），多个聊天编号用逗号分隔，`-` 表示停止转发这张卡。只给部分选项、不加 `--yes` 时，只跳过对应的问题。
-- 列表里没有收件人、要发到群组或频道，见[聊天编号帮助](operations.zh-CN.md#取得-telegram-聊天编号)；查看状态、日志或排查问题，见[日常使用](operations.zh-CN.md)。
+  `--route` 可以重复，写法是 `卡=用户编号`：卡可以是 ICCID、电话号码或 `all`（运行引导时已连接的所有卡），多个用户编号用逗号分隔，`-` 表示停止转发这张卡。只给部分选项、不加 `--yes` 时，只跳过对应的问题。
+- **从使用 bot 的旧版本升级**：旧配置不再适用。运行 `sudo djisimbox setup` 登录账号并重新选择收件人。
+- 列表里没有收件人，见[用户编号帮助](operations.zh-CN.md#取得-telegram-用户编号)；查看状态、日志或排查问题，见[日常使用](operations.zh-CN.md)。

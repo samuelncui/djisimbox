@@ -14,6 +14,9 @@ RestartSec=10s
 TimeoutStopSec=30s
 RuntimeDirectory=djisimbox
 RuntimeDirectoryMode=0700
+# The Telegram account's login (session_file) must survive restarts.
+StateDirectory=djisimbox
+StateDirectoryMode=0700
 LogNamespace=djisimbox
 MemorySwapMax=0
 LimitCORE=0

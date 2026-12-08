@@ -36,9 +36,9 @@ SHA256SUMS
 - `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，以及可选通话音频通道的 udev 规则、systemd 单元、加载脚本和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
 - `examples/config.yaml`、`examples/secrets.yaml`，只包含公开占位值。
 - `docs/install.md`、`operations.md`、`voice.md` 及对应的 `*.zh-CN.md`。
-- `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及 `go.mod` 固定的 godbus/dbus、x/sys 许可证，以及 go.yaml.in/yaml/v3（MIT 与 Apache-2.0）的 LICENSE 和 NOTICE。
+- `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及两个目标架构实际编进二进制的每个模块（`go list -deps ./cmd/djisimbox`）的许可证文件；清单在 `scripts/build-release.py` 的 `MODULE_LICENSES`，只在测试中使用的模块不入包。
 
-脚本逐个复制清单中的普通文件，新增文件需主动加入清单。运行配置、凭证、运行状态、`.git`、开发记录和研究文档不会因位于工作目录而自动入包。依赖许可证从 `go mod download` 后通过 `go mod verify` 的模块目录读取；新增、删除或本地替换依赖时，先审阅并更新许可证清单。压缩包元数据统一为固定时间、UID/GID 和文件权限；`djisimbox` 和 `install.sh` 保留执行权限。
+脚本逐个复制清单中的普通文件，新增文件需主动加入清单。运行配置、凭证、运行状态、`.git`、开发记录和研究文档不会因位于工作目录而自动入包。依赖许可证从 `go mod download` 后通过 `go mod verify` 的模块目录读取；编进二进制的模块有新增、删除或本地替换时，先审阅并更新许可证清单。压缩包元数据统一为固定时间、UID/GID 和文件权限；`djisimbox` 和 `install.sh` 保留执行权限。
 
 解压后执行 `sudo ./djisimbox/install.sh` 即可安装或升级（一行安装命令就是自动完成这一步）；首次安装由 `djisimbox setup` 引导生成配置，见[安装文档](../docs/install.zh-CN.md)。
 
@@ -63,6 +63,6 @@ sha256sum --check --strict SHA256SUMS
 tar -tzf djisimbox_linux_arm64.tar.gz
 ```
 
-将示例版本替换为实际版本；开发构建可使用 `dev-` 加提交 SHA 的前 12 位。输出目录必须为空，脚本无需主机凭证、真实设备或 bot。ARM64 包的实际启动、USB 热插拔、多 modem 和真实短信/来电仍需在目标设备验证，交叉编译不能替代这些检查。
+将示例版本替换为实际版本；开发构建可使用 `dev-` 加提交 SHA 的前 12 位。输出目录必须为空，脚本无需主机凭证、真实设备或 Telegram 账号。ARM64 包的实际启动、USB 热插拔、多 modem 和真实短信/来电仍需在目标设备验证，交叉编译不能替代这些检查。
 
 维护参考：[GitHub 最小权限与输入处理](https://docs.github.com/en/actions/reference/security/secure-use)、[上传 artifact](https://github.com/actions/upload-artifact)、[下载 artifact](https://github.com/actions/download-artifact)、[GitHub CLI 发布参数](https://cli.github.com/manual/gh_release_create)。

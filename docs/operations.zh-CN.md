@@ -4,31 +4,26 @@
 
 ## 修改收件人或增加 SIM
 
-最简单的方法是引导：运行 `sudo djisimbox setup`。它会列出已连接的 SIM 和最近的聊天，让你选择收件人和语言，并重启服务。它会重新生成 `/etc/djisimbox/config.yaml`，手写的注释不会保留。
+最简单的方法是引导：运行 `sudo djisimbox setup`。它会列出已连接的 SIM 和账号的联系人，让你选择收件人和语言，并重启服务。它会重新生成 `/etc/djisimbox/config.yaml`，手写的注释不会保留。
 
-也可以手动编辑 `/etc/djisimbox/config.yaml`。每张 SIM 在 `routes` 中占一项；每位收件人在该项的 `recipients` 中占一项。下面示例把第一张卡发给两人，第二张卡发给另一人，所有编号都需替换。注释以 `#` 开头：
+也可以手动编辑 `/etc/djisimbox/config.yaml`。每张 SIM 在 `routes` 中占一项；该项的 `recipients` 列出接收通知的 Telegram 用户编号，每位收件人都必须是账号的联系人。下面示例把第一张卡发给两人，第二张卡发给另一人，所有编号都需替换。注释以 `#` 开头：
 
 ```yaml
-version: 1
+version: 2
 language: zh-CN   # 通知语言：zh-CN 或 en
 routes:
   - iccid: "89000000000000000001"
     # name: 工作卡
     recipients:
-      - bot: default
-        chat_id: "123456789"
-      - bot: default
-        chat_id: "234567890"
+      - "123456789"
+      - "234567890"
   - iccid: "89000000000000000002"
     name: 备用卡
     recipients:
-      - bot: default
-        chat_id: "345678901"
+      - "345678901"
 ```
 
-使用 SIM 的完整 ICCID，不要填电话号码或 IMSI；路由只按 ICCID 匹配。`name` 可省略：省略时通知显示 SIM 内存储的本机号码；SIM 未存号码时显示 `ICCID 尾号 1234`（ICCID 末四位）。填写 `name` 时须为单行 1–80 个字符。增加 SIM 时，用 `sudo mmcli -L` 找到模块，再用 `sudo mmcli -m MODEM_ID` 找到 SIM 路径，最后用 `sudo mmcli -i SIM_ID` 读取 ICCID；模块和 SIM 的编号可能不同。多张卡同时在线需要多个模块（每个模块一张卡），两个模块同时运行已实机验证。新增收件人前，先[取得聊天编号](#取得-telegram-聊天编号)。
-
-需要不同 bot 时，在 `/etc/djisimbox/secrets.yaml` 的 `bots` 中增加一项，例如 `family: "另一个 bot 的完整 token"`，并把相应收件人的 `bot` 改为 `family`。
+使用 SIM 的完整 ICCID，不要填电话号码或 IMSI；路由只按 ICCID 匹配。`name` 可省略：省略时通知显示 SIM 内存储的本机号码；SIM 未存号码时显示 `ICCID 尾号 1234`（ICCID 末四位）。填写 `name` 时须为单行 1–80 个字符。增加 SIM 时，用 `sudo mmcli -L` 找到模块，再用 `sudo mmcli -m MODEM_ID` 找到 SIM 路径，最后用 `sudo mmcli -i SIM_ID` 读取 ICCID；模块和 SIM 的编号可能不同。多张卡同时在线需要多个模块（每个模块一张卡），两个模块同时运行已实机验证。新增收件人前，先[取得用户编号](#取得-telegram-用户编号)。
 
 保存并检查，成功后重启生效：
 
@@ -42,22 +37,23 @@ sudo systemctl restart djisimbox
 
 发送测试短信，确认指定收件人能收到。
 
-### 取得 Telegram 聊天编号
+### 取得 Telegram 用户编号
 
-让收件人给 bot 发 `/start`。在 Bash 终端查询更新，按提示输入 token；输入内容不会显示：
+引导会列出账号的联系人及其用户编号，最简单的办法就是运行 `sudo djisimbox setup`。列表里没有的人还不是联系人：先在 Telegram 里把他加为这个账号的联系人，再运行一次引导。
 
-```bash
-read -rsp 'Bot token: ' BOT_TOKEN; printf '\n'
-printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$BOT_TOKEN" |
-  curl --fail --silent --show-error --config -
-unset BOT_TOKEN
+也可以手工查：用任意账号在 Telegram 网页版（web.telegram.org）打开与这个人的聊天，地址栏 `#` 后的数字就是他的用户编号。通知只发给配置里写明的编号，而且只发给账号联系人里的人；不支持群组和频道。
+
+### Telegram 账号
+
+登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。这个文件等同于账号的完整登录：要保密，不要复制到别的机器，也不要在两处同时使用同一个文件。在 Telegram 的"设备"列表里，盒子显示为 `djisimbox`；在那里结束这个会话，盒子就会被登出。
+
+要重新登录或换一个账号，先停止服务、删掉会话文件，再运行引导：
+
+```sh
+sudo systemctl stop djisimbox
+sudo rm /var/lib/djisimbox/telegram-session.json
+sudo djisimbox setup
 ```
-
-从收件人消息中取 `message.chat.id`，在配置中写成字符串，如 `"123456789"`。群组中先加入 bot 并发 `/start@你的Bot用户名`；频道中将 bot 设为有发消息权限的管理员，发布测试消息，再取 `channel_post.chat.id`。群组和频道编号的负号要保留。
-
-`getUpdates` 为空时，再发一条消息后查询。它只返回尚未被任何程序确认的近期更新（Telegram 约保留 24 小时），所以收件人很久以前才和 bot 聊过时，请对方给 bot 随便发一条新消息（无需再发 `/start`），然后重新查询。已有 Webhook 或其他程序使用该 bot 时，沿用已知聊天编号，或新建 bot；保留现有 Webhook。
-
-不使用 bot 时，可在 Telegram 网页版（web.telegram.org）打开该聊天，地址栏 `#` 后的数字就是聊天编号；自己的编号请打开“已保存的消息”。群组的负号要保留。发送通知不需要持续查询更新，通知只发给明确配置的编号。
 
 ## 查看状态和日志
 
@@ -67,13 +63,13 @@ sudo -u djisimbox /usr/local/bin/djisimbox status
 sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 ```
 
-正常投递后，`queue.Messages` 应回到 `0`。从状态和日志检查模块、配置、网络或投递错误；查看实时日志时，在 `journalctl` 命令中加 `-f`。日志重启后可能消失，排错前先保存；公开前去掉 token、SIM 编号和消息等私人信息。
+正常投递后，`queue.Messages` 应回到 `0`。从状态和日志检查模块、配置、网络或投递错误；查看实时日志时，在 `journalctl` 命令中加 `-f`。日志重启后可能消失，排错前先保存；公开前去掉 SIM 编号和消息等私人信息。
 
 ## 没有收到通知
 
 - **找不到模块**：运行 `sudo mmcli -L`。列表为空时，检查供电和 USB1 上的数据线。
 - **模块没有短信**：将 `mmcli -L` 显示的编号填入 `sudo mmcli -m MODEM_ID` 和 `sudo mmcli -m MODEM_ID --messaging-list-sms`，确认 SIM 就绪并已注册网络。新发短信仍未出现时，把 SIM 放进手机测试。
-- **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID、token 和聊天编号，以及 bot 的发送权限。修正后检查配置并重启服务，再发测试短信。
+- **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID 和用户编号，以及收件人是否是账号的联系人。日志里出现 `account is not logged in` 表示登录已失效，需要[重新登录](#telegram-账号)；出现 `rate limited` 表示 Telegram 要求账号等待，之后会自动继续投递。修正后检查配置并重启服务，再发测试短信。
 - **蜂窝网口保护失败**：确认 systemd-networkd 正在运行、模块 USB 身份为 `2c7c:0125`，再运行一次安装命令。其他硬件或网络管理器需另行配置网口保护。
 - **短信正常，来电没有通知**：安装器不会配置语音或 VoLTE。每种 SIM、固件和运营商组合都需实际拨入测试。
 

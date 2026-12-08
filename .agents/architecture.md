@@ -16,14 +16,14 @@ flowchart LR
 | 组件 | 职责 |
 | --- | --- |
 | `internal/modem` | 发现 modem/SIM，接收完整短信、彩信通知（WAP Push 中的 M-Notification.ind，只取发件人、主题、大小和有效期）和被动来电事件，确认原件释放；ModemManager 负责协议与多段短信组装。 |
-| `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有凭据和 ICCID 到收件人的显式映射。 |
+| `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有 API 凭据、会话文件位置和 ICCID 到收件人（账号联系人的用户编号）的显式映射。 |
 | `internal/queue` | 来源身份、首次分配的收件人、有序分段、容量、重试和完成状态，全部保存在内存。 |
-| `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段、有界 HTTPS 请求和脱敏错误分类。 |
-| `internal/setup` | `djisimbox setup` 交互引导：选语言、bot token、为每张已连接 SIM 选收件人，生成带注释的配置并原子写入；安装器首次安装时调用。 |
-| `internal/app` | 协调接收与独立投递循环，网络等待不阻塞接收。 |
+| `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段；以网关的 Telegram 用户账号（MTProto，gotd/td）保持常驻连接发送，有界请求和脱敏错误分类；为引导提供登录和联系人列表。 |
+| `internal/setup` | `djisimbox setup` 交互引导：选语言、API 凭据、登录账号（验证码与两步验证密码只在本进程使用），从联系人中为每张已连接 SIM 选收件人，生成带注释的配置并原子写入；会话文件交给服务用户。安装器首次安装时调用。 |
+| `internal/app` | 协调接收、独立投递循环和账号连接三个任务，网络等待不阻塞接收。 |
 | `cmd/djisimbox` | 生命周期、tmpfs 检查、单实例锁及私有状态 socket。 |
 
-直接 Go 依赖为 `github.com/godbus/dbus/v5`，传递依赖见 `go.mod`/`go.sum`；程序没有短信数据库。
+直接 Go 依赖为 `github.com/godbus/dbus/v5`、`go.yaml.in/yaml/v3` 和 `github.com/gotd/td`，传递依赖见 `go.mod`/`go.sum`；程序没有短信数据库。唯一写盘的运行状态是账号会话文件（默认 `/var/lib/djisimbox/telegram-session.json`，由 systemd `StateDirectory` 提供），只在登录信息变化时写入。
 
 ## 短信生命周期
 
@@ -31,7 +31,7 @@ flowchart LR
 2. 读取接收 SIM 的 ICCID。未知身份或没有路由的通知不选收件人，短信原件保留。
 3. 只接纳完整的入站 SMS-DELIVER 文本和彩信通知。彩信内容需经 SIM 的蜂窝数据从运营商服务器下载，程序不下载。未完成的多段短信等待缺失分段，按短信时间戳超过 24 小时仍不完整则删除（ModemManager 不提供已收分段的文本，时间戳缺失时保留）；外发、状态报告与其他二进制对象留在 modem。
 4. 首次接纳时固定收件人和文本分段。目标之间独立推进，同一条通知在各目标内按分段顺序发送。
-5. 网络错误、超时和限流退避重试；Telegram 永久失败保留原件并等待修复。筛选受节流的目标后再限制每批数量，让其他 bot 继续投递。
+5. 网络错误、超时和限流退避重试；Telegram 永久失败保留原件并等待修复。`FLOOD_WAIT` 按整个账号暂停发送，单个聊天另有间隔；筛选受节流的目标后再限制每批数量，让其他收件人继续投递。
 6. 全部目标的全部分段成功后，请求删除 modem 原件。删除成功，或之后同一 modem、SIM 与 D-Bus owner 的有效快照证实原件已消失，才释放队列。删除响应丢失时，先在 RAM 中保留待确认状态。
 
 来源键包含主机启动身份、ModemManager 的唯一 D-Bus owner、modem/消息对象路径及 SIM。它只区分对象生命周期，不按号码、时间或正文做全局去重。未知时间保持缺失。
@@ -68,6 +68,20 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 
 Go 程序目前不参与这条通道，也不做呼叫控制；来电仍只产生文字通知。手动验证步骤与每通电话的桥接命令见[通话音频](../docs/voice.zh-CN.md)。做常驻呼叫服务时，这部分逻辑应移入程序，与 ModemManager 的 Voice 接口一起处理模块与声卡的配对，届时独立的加载脚本和接入触发服务可以删除。
 
+### 电话网关（2026-12-09 决定，开发中）
+
+电话网关是 djisimbox 的一部分：同一个程序、同一个服务、同一份配置，不做独立工具。短信、彩信和来电提醒也改由这个 Telegram **用户账号**发送，不再需要 bot（bot 不能通话；一个账号承担全部收发）。它把 SIM 卡的电话接到用户的 Telegram：来电时呼叫用户，接通后桥接模块声卡与 Telegram 通话；拨出由用户发消息触发。实现全程纯 Go（gotd/td 做信令与一对一通话、pion 做传输、go-opus 做编解码），主程序保持无 cgo 的静态编译。方案对比与实测结论见 [modem/voice-call-research.md](../modem/voice-call-research.md) 第八节；可行性原型暂在 `tgcall/`，并入主程序后删除。
+
+已定的行为：
+
+- 一个账号同时只能有一通 Telegram 通话，所以同一时间只处理一通电话；忙时其他来电只发文字提醒。
+- 来电先发带号码的文字提醒（等送达确认，最多 2 秒），再呼叫这张卡路由里的第一个收件人。Telegram 通话没有主叫号码字段，来电界面显示的是网关账号；不靠改账号名显示号码。
+- 收件人拒接则挂断手机来电；未接时不接听，对方挂断时一并取消 Telegram 呼叫。每通电话结束发一条通话记录（已接/未接/已拒、号码、卡、时长）。
+- 拨出：收件人发 `/call 号码` 或直接发号码，网关先呼叫他，接起后才拨出并放回铃音。收件人直接打给网关，表示回拨最近一个来电。
+- 通话中发纯数字消息即按键音，`/hangup` 挂断；`/sms 号码 内容` 发短信。多张卡时默认用路由里的第一张，命令末尾加 `@卡名或 ICCID 尾号` 指定。
+- 只有配置里的收件人能下命令、能打给网关；其他人的消息和来电一律忽略。
+- 网关只协商音频，不接视频。
+
 ## 源码构建与验证
 
 使用 Go 1.26+；运行与硬件接口面向 Linux。测试所用 `dbus-daemon` 应在执行环境可用，D-Bus 合约测试启动隔离 daemon，不连接真实硬件。
@@ -83,4 +97,4 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/djisimbox-linux-
 
 交叉编译可在开发机完成，目标主机仅需运行依赖。安装时以 `bin/djisimbox-linux-arm64` 作为 binary 来源，部署文件沿用[安装指南](../docs/install.zh-CN.md)。版本注入、发布包 allowlist 与 CI 见[发布流程](releasing.md)。
 
-维护的自动化测试覆盖路由隔离、容量、Unicode、重试、公平调度、完成与原件释放、错误脱敏、私有状态、真实隔离 D-Bus 信号及 daemon 更换。硬件兼容范围见[用户文档](../README.zh-CN.md)。协议依据另见 [Messaging/SMS API](https://www.freedesktop.org/software/ModemManager/doc/latest/ModemManager/gdbus-org.freedesktop.ModemManager1.Modem.Messaging.html)、[Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage) 和 [volatile journal](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)。
+维护的自动化测试覆盖路由隔离、容量、Unicode、重试、公平调度、完成与原件释放、错误脱敏、私有状态、真实隔离 D-Bus 信号及 daemon 更换。硬件兼容范围见[用户文档](../README.zh-CN.md)。协议依据另见 [Messaging/SMS API](https://www.freedesktop.org/software/ModemManager/doc/latest/ModemManager/gdbus-org.freedesktop.ModemManager1.Modem.Messaging.html)、[Telegram messages.sendMessage](https://core.telegram.org/method/messages.sendMessage) 和 [volatile journal](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)。

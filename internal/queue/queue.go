@@ -35,9 +35,8 @@ type Message struct {
 	Timestamp string
 }
 
-// Recipient snapshots the configured bot alias and Telegram chat for an SMS.
+// Recipient snapshots the Telegram user an SMS goes to.
 type Recipient struct {
-	Bot    string
 	ChatID string
 }
 
@@ -45,7 +44,6 @@ type Recipient struct {
 type Delivery struct {
 	ID        int64
 	MessageID int64
-	Bot       string
 	ChatID    string
 	Text      string
 	Attempts  int
@@ -147,7 +145,7 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 		}
 		handled := make(map[Recipient]struct{}, len(recipients))
 		for _, recipient := range recipients {
-			if recipient.Bot == "" || recipient.ChatID == "" {
+			if recipient.ChatID == "" {
 				return 0, false, errors.New("assigned SMS has an incomplete recipient")
 			}
 			if _, found := handled[recipient]; found {
@@ -173,12 +171,12 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 		return 0, false, ErrCapacity
 	}
 	for _, recipient := range assigned {
-		charge += routeBytes + int64(len(recipient.Bot)) + int64(len(recipient.ChatID))
+		charge += routeBytes + int64(len(recipient.ChatID))
 		if charge > remaining {
 			return 0, false, ErrCapacity
 		}
 		for _, part := range parts {
-			charge += taskBytes + int64(len(recipient.Bot)) + int64(len(recipient.ChatID)) + int64(len(part))
+			charge += taskBytes + int64(len(recipient.ChatID)) + int64(len(part))
 			if charge > remaining {
 				return 0, false, ErrCapacity
 			}
@@ -198,7 +196,7 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 			nextID++
 			r.tasks = append(r.tasks, &task{
 				value: Delivery{
-					ID: nextID, MessageID: existing.id, Bot: recipient.Bot, ChatID: recipient.ChatID, Text: part,
+					ID: nextID, MessageID: existing.id, ChatID: recipient.ChatID, Text: part,
 				},
 				route: r, nextAt: now,
 			})
@@ -241,7 +239,7 @@ func (q *Queue) Due(now time.Time, limit int, ready func(Delivery) bool) []Deliv
 			if candidate == nil || candidate.nextAt.After(now) {
 				continue
 			}
-			recipient := Recipient{Bot: candidate.value.Bot, ChatID: candidate.value.ChatID}
+			recipient := Recipient{ChatID: candidate.value.ChatID}
 			current := candidates[recipient]
 			if current == nil || earlier(candidate, current) {
 				candidates[recipient] = candidate

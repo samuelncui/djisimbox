@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"strconv"
 	"testing"
 	"time"
 
@@ -20,18 +19,14 @@ func (s observedSender) Send(_ context.Context, chat, _ string) (int64, error) {
 	return 123, s.err
 }
 
-func TestRateLimitedBotCannotFillBatchesAndStarveOtherBots(t *testing.T) {
-	// Put enough chats ahead of another bot to occupy a complete batch after the first 429 response.
+// TestFloodWaitPausesTheWholeAccount: Telegram limits a user account as a whole, so after
+// FLOOD_WAIT no other chat may be tried until the wait ends.
+func TestFloodWaitPausesTheWholeAccount(t *testing.T) {
 	w, _ := fixture(t, 10)
-	blocked := observedSender{calls: make(chan string, 66),
-		err: &telegram.Error{Code: 429, RetryAfter: time.Hour}}
-	available := observedSender{calls: make(chan string, 1)}
-	w.bots = map[string]sender{"limited": blocked, "available": available}
-	recipients := make([]queue.Recipient, 0, 66)
-	for i := 1; i <= 65; i++ {
-		recipients = append(recipients, queue.Recipient{Bot: "limited", ChatID: strconv.Itoa(i)})
-	}
-	recipients = append(recipients, queue.Recipient{Bot: "available", ChatID: "1000"})
+	limited := observedSender{calls: make(chan string, 3),
+		err: &telegram.Error{Code: 420, RetryAfter: time.Hour}}
+	w.sender = limited
+	recipients := []queue.Recipient{{ChatID: "1"}, {ChatID: "2"}, {ChatID: "3"}}
 	if _, _, err := w.queue.Accept(queue.Message{SourceKey: "many-chats"}, recipients, []string{"text"}); err != nil {
 		t.Fatal(err)
 	}
@@ -45,23 +40,17 @@ func TestRateLimitedBotCannotFillBatchesAndStarveOtherBots(t *testing.T) {
 		}
 	})
 
-	// The unaffected bot must progress before the rate limit expires, without sending to blocked chats.
 	select {
-	case <-blocked.calls:
+	case <-limited.calls:
 	case <-time.After(2 * time.Second):
-		t.Fatal("first bot was never attempted")
+		t.Fatal("no delivery was attempted")
 	}
 	select {
-	case chat := <-available.calls:
-		if chat != "1000" {
-			t.Fatal("wrong recipient selected")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("rate-limited bot filled batches and blocked another bot")
+	case chat := <-limited.calls:
+		t.Fatalf("sent to chat %s during an account-wide flood wait", chat)
+	case <-time.After(500 * time.Millisecond):
 	}
-	select {
-	case <-blocked.calls:
-		t.Fatal("bot-wide rate limit was ignored for another chat")
-	default:
+	if stats := w.queue.Stats(); stats.Pending != 3 || stats.Failed != 0 {
+		t.Fatalf("flood wait must keep every delivery pending: %+v", stats)
 	}
 }

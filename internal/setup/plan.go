@@ -15,16 +15,16 @@ import (
 // routeSpec is one parsed -route option.
 type routeSpec struct {
 	target string
-	chats  []string // empty removes the route
+	users  []string // empty removes the route
 }
 
 // plan records the route decisions: a nil value removes the route.
 type plan struct {
-	set   map[string][]config.Recipient
+	set   map[string][]string
 	order []string
 }
 
-func (p *plan) put(iccid string, recipients []config.Recipient) {
+func (p *plan) put(iccid string, recipients []string) {
 	if _, ok := p.set[iccid]; !ok {
 		p.order = append(p.order, iccid)
 	}
@@ -38,16 +38,16 @@ func parseRoutes(values []string) ([]routeSpec, error) {
 		target, list, ok := strings.Cut(value, "=")
 		target, list = strings.TrimSpace(target), strings.TrimSpace(list)
 		if !ok || target == "" || list == "" {
-			return nil, fmt.Errorf("invalid route %q; use SIM=CHAT_ID[,CHAT_ID] or SIM=-", value)
+			return nil, fmt.Errorf("invalid route %q; use SIM=USER_ID[,USER_ID] or SIM=-", value)
 		}
 		spec := routeSpec{target: target}
 		if list != "-" {
 			for _, part := range strings.Split(list, ",") {
-				id, ok := parseChatID(strings.TrimSpace(part))
+				id, ok := parseUserID(strings.TrimSpace(part))
 				if !ok {
-					return nil, fmt.Errorf("invalid chat ID in route for %q", target)
+					return nil, fmt.Errorf("invalid user ID in route for %q", target)
 				}
-				spec.chats = appendUnique(spec.chats, id)
+				spec.users = appendUnique(spec.users, id)
 			}
 		}
 		specs = append(specs, spec)
@@ -57,7 +57,7 @@ func parseRoutes(values []string) ([]routeSpec, error) {
 
 // newPlan applies the -route options; later options override earlier ones for the same SIM.
 func newPlan(specs []routeSpec, sims []sim) (*plan, error) {
-	p := &plan{set: map[string][]config.Recipient{}}
+	p := &plan{set: map[string][]string{}}
 	for _, spec := range specs {
 		// Resolve the target to ICCIDs.
 		var iccids []string
@@ -81,7 +81,7 @@ func newPlan(specs []routeSpec, sims []sim) (*plan, error) {
 
 		// Record the decision.
 		for _, iccid := range iccids {
-			p.put(iccid, recipientsFor(spec.chats))
+			p.put(iccid, spec.users)
 		}
 	}
 	return p, nil
@@ -125,18 +125,10 @@ func isICCID(value string) bool {
 	return len(value) >= 18 && len(value) <= 22 && strings.Trim(value, "0123456789") == ""
 }
 
-func recipientsFor(ids []string) []config.Recipient {
-	var recipients []config.Recipient
-	for _, id := range ids {
-		recipients = append(recipients, config.Recipient{Bot: defaultBot, ChatID: id})
-	}
-	return recipients
-}
-
-// parseChatID accepts a non-zero signed 64-bit integer and returns its canonical form.
-func parseChatID(value string) (string, bool) {
+// parseUserID accepts a positive 64-bit integer and returns its canonical form.
+func parseUserID(value string) (string, bool) {
 	id, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || id == 0 {
+	if err != nil || id <= 0 {
 		return "", false
 	}
 	return strconv.FormatInt(id, 10), true
@@ -149,9 +141,9 @@ func appendUnique(list []string, value string) []string {
 	return append(list, value)
 }
 
-// parseChoice reads list numbers and chat IDs separated by commas or spaces.
-// A positive integer of up to three digits is a list number and must be in range;
-// longer or negative integers are chat IDs. bad is the first field not understood.
+// parseChoice reads list numbers and user IDs separated by commas or spaces.
+// An integer of up to three digits is a list number and must be in range;
+// longer integers are user IDs. bad is the first field not understood.
 func parseChoice(line string, chats []telegram.Chat) (ids []string, bad string) {
 	fields := strings.FieldsFunc(line, func(char rune) bool {
 		return char == ',' || char == '，' || char == ' ' || char == '\t'
@@ -160,7 +152,7 @@ func parseChoice(line string, chats []telegram.Chat) (ids []string, bad string) 
 		return nil, line
 	}
 	for _, field := range fields {
-		if strings.Trim(strings.TrimPrefix(field, "-"), "0123456789") != "" {
+		if strings.Trim(field, "0123456789") != "" {
 			return nil, field
 		}
 		number, err := strconv.ParseInt(field, 10, 64)
@@ -168,7 +160,7 @@ func parseChoice(line string, chats []telegram.Chat) (ids []string, bad string) 
 			return nil, field
 		}
 		id := strconv.FormatInt(number, 10)
-		if number > 0 && len(field) <= 3 {
+		if len(field) <= 3 {
 			if number > int64(len(chats)) {
 				return nil, field
 			}
@@ -179,12 +171,12 @@ func parseChoice(line string, chats []telegram.Chat) (ids []string, bad string) 
 	return ids, ""
 }
 
-func (s *session) recipientNames(recipients []config.Recipient, list *chatList) string {
+func (s *session) recipientNames(recipients []string, list *chatList) string {
 	parts := make([]string, 0, len(recipients))
 	for _, recipient := range recipients {
-		part := recipient.ChatID
+		part := recipient
 		for _, chat := range list.chats {
-			if strconv.FormatInt(chat.ID, 10) == recipient.ChatID {
+			if strconv.FormatInt(chat.ID, 10) == recipient {
 				part = chatLabel(chat)
 			}
 		}
@@ -207,16 +199,12 @@ func (s *session) noteUnconfigured(saved []config.Route, p *plan, sims []sim) {
 	}
 }
 
-func (s *session) summarize(cfg *config.Config, username string, sims []sim, names map[int64]string) {
+func (s *session) summarize(cfg *config.Config, account string, sims []sim, names map[int64]string) {
 	// Describe settings, then each SIM with its final recipients.
 	s.say("")
 	s.say("%s", s.t.summaryTitle)
 	s.say("  "+s.t.summaryLanguage, cfg.Language)
-	bot := defaultBot
-	if username != "" {
-		bot = "@" + username
-	}
-	s.say("  "+s.t.summaryBot, bot)
+	s.say("  "+s.t.summaryAccount, account)
 
 	listed := map[string]bool{}
 	show := func(number, iccid string) {
@@ -228,7 +216,7 @@ func (s *session) summarize(cfg *config.Config, username string, sims []sim, nam
 			}
 			parts := make([]string, 0, len(route.Recipients))
 			for _, recipient := range route.Recipients {
-				label := recipient.ChatID
+				label := recipient
 				if id, err := strconv.ParseInt(label, 10, 64); err == nil && names[id] != "" {
 					label = chatLabel(telegram.Chat{ID: id, Name: names[id]})
 				}

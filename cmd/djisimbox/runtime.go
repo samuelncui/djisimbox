@@ -17,6 +17,7 @@ import (
 	"github.com/samuelncui/djisimbox/internal/app"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/queue"
+	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
 const tmpfsMagic = 0x01021994
@@ -115,7 +116,8 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		}
 		results <- err
 	}()
-	go func() { results <- app.Run(ctx, cfg, pending, inbox, logger) }()
+	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, nil)
+	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, logger) }()
 	first := <-results
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)

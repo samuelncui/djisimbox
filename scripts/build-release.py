@@ -38,11 +38,35 @@ SOURCE_FILES = (
     "docs/voice.md",
     "docs/voice.zh-CN.md",
 )
+# Modules compiled into the release binaries (both architectures) and the license files to bundle.
 MODULE_LICENSES = {
+    "github.com/andybalholm/brotli": ("LICENSE",),
+    "github.com/cenkalti/backoff/v4": ("LICENSE",),
+    "github.com/cespare/xxhash/v2": ("LICENSE.txt",),
+    "github.com/coder/websocket": ("LICENSE.txt",),
+    "github.com/go-faster/errors": ("LICENSE",),
+    "github.com/go-faster/jx": ("LICENSE",),
+    "github.com/go-faster/xor": ("LICENSE",),
     "github.com/godbus/dbus/v5": ("LICENSE",),
+    "github.com/gotd/ige": ("LICENSE",),
+    "github.com/gotd/log": ("LICENSE",),
+    "github.com/gotd/neo": ("LICENSE",),
+    "github.com/gotd/td": ("LICENSE",),
+    "github.com/klauspost/compress": ("LICENSE",),
+    "github.com/refraction-networking/utls": ("LICENSE",),
+    "github.com/segmentio/asm": ("LICENSE",),
+    "go.opentelemetry.io/otel": ("LICENSE",),
+    "go.opentelemetry.io/otel/metric": ("LICENSE",),
+    "go.opentelemetry.io/otel/trace": ("LICENSE",),
+    "go.uber.org/multierr": ("LICENSE.txt",),
     "go.yaml.in/yaml/v3": ("LICENSE", "NOTICE"),
+    "golang.org/x/crypto": ("LICENSE", "PATENTS"),
+    "golang.org/x/net": ("LICENSE", "PATENTS"),
+    "golang.org/x/sync": ("LICENSE", "PATENTS"),
     "golang.org/x/sys": ("LICENSE", "PATENTS"),
+    "rsc.io/qr": ("LICENSE",),
 }
+ARCHES = ("arm64", "amd64")
 # SemVer 2.0.0, with v as the release tag prefix. Numeric prerelease fields
 # have the same no-leading-zero rule as major, minor, and patch numbers.
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -78,13 +102,17 @@ def notices():
         if directory.is_dir():
             append(f"Go bundled golang.org/x/{name}", directory, ("LICENSE", "PATENTS"))
 
-    modules = run(
-        "go", "list", "-m", "-f",
-        '{{if not .Main}}{{.Path}}{{"\t"}}{{.Version}}{{"\t"}}{{.Dir}}'
-        '{{if .Replace}}{{"\t"}}REPLACED{{end}}{{end}}', "all",
-    )
+    # Only modules compiled into a release binary need notices; test-only modules do not ship.
+    lines = set()
+    for arch in ARCHES:
+        env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH=arch, GOWORK="off")
+        lines.update(run(
+            "go", "list", "-deps", "-f",
+            '{{with .Module}}{{if not .Main}}{{.Path}}{{"\t"}}{{.Version}}{{"\t"}}{{.Dir}}'
+            '{{if .Replace}}{{"\t"}}REPLACED{{end}}{{end}}{{end}}', "./cmd/djisimbox", env=env,
+        ).splitlines())
     found = set()
-    for line in modules.splitlines():
+    for line in sorted(lines):
         if not line:
             continue
         fields = line.split("\t")
@@ -183,7 +211,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="djisimbox-release-") as temporary:
         checksums = "".join(
             package(arch, args.version, output, Path(temporary), third_party)
-            for arch in ("arm64", "amd64")
+            for arch in ARCHES
         )
     (output / "SHA256SUMS").write_text(checksums, encoding="utf-8")
 

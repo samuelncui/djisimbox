@@ -44,10 +44,6 @@ func (i *testInbox) Delete(ctx context.Context, _ modem.Message) error {
 
 func (i *testInbox) Wake() {}
 
-type testSender struct{ err error }
-
-func (s testSender) Send(context.Context, string, string) (int64, error) { return 123, s.err }
-
 func fixture(t *testing.T, maxPending int) (*worker, *testInbox) {
 	t.Helper()
 	return routeFixture(t, maxPending, "测试 SIM")
@@ -58,12 +54,12 @@ func routeFixture(t *testing.T, maxPending int, name string) (*worker, *testInbo
 	// Create private, synthetic configuration through the same parser as production.
 	dir := t.TempDir()
 	secrets := filepath.Join(dir, "secrets.yaml")
-	if err := os.WriteFile(secrets, []byte(`{"bots":{"default":"123456789:FAKE_TEST_TOKEN_12345678901234567890"}}`), 0600); err != nil {
+	if err := os.WriteFile(secrets, []byte(`{"telegram":{"api_id":123456,"api_hash":"abababababababababababababababab"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	contents, err := yaml.Marshal(config.Config{Version: 1, RuntimeDir: dir,
-		SecretsFile: secrets, MaxPending: maxPending, MaxBytes: 16777216,
-		Routes: []config.Route{{ICCID: testSIM, Name: name, Recipients: []config.Recipient{{Bot: "default", ChatID: "123"}}}}})
+	contents, err := yaml.Marshal(config.Config{Version: config.Version, RuntimeDir: dir,
+		SecretsFile: secrets, SessionFile: filepath.Join(dir, "session.json"), MaxPending: maxPending, MaxBytes: 16777216,
+		Routes: []config.Route{{ICCID: testSIM, Name: name, Recipients: []string{"123"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +226,7 @@ func TestIncomingCallUsesSIMRouteAndAcknowledgmentLifecycle(t *testing.T) {
 	}
 	ready := w.queue.Due(time.Now(), 10, nil)
 	want := "来电通知\nSIM: 测试 SIM\n号码: +1234\n时间: 2026-10-22T12:00:00+08:00"
-	if len(ready) != 1 || ready[0].Bot != "default" || ready[0].ChatID != "123" || ready[0].Text != want {
+	if len(ready) != 1 || ready[0].ChatID != "123" || ready[0].Text != want {
 		t.Fatalf("call notice was misrouted or formatted incorrectly: %+v", ready)
 	}
 	if inbox.deletes != 0 {
@@ -258,20 +254,20 @@ func TestIncomingCallUsesSIMRouteAndAcknowledgmentLifecycle(t *testing.T) {
 	}
 }
 
-func TestRetryAndPermanentFailureDoNotBlockOtherBots(t *testing.T) {
+func TestFailureForOneRecipientDoesNotBlockOthers(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
-		{"temporary", &telegram.Error{Code: 429, RetryAfter: 10 * time.Second}},
+		{"temporary", &telegram.Error{Code: 500}},
 		{"permanent", &telegram.Error{Code: 403, Permanent: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Queue independent recipients and inject only the HTTP boundary.
+			// Queue independent recipients and inject only the Telegram boundary.
 			w, _ := fixture(t, 10)
-			w.bots = map[string]sender{"bad": testSender{err: tc.err}, "good": testSender{}}
+			w.sender = chatSender{"123": tc.err}
 			_, _, err := w.queue.Accept(queue.Message{SourceKey: "one"},
-				[]queue.Recipient{{Bot: "bad", ChatID: "123"}, {Bot: "good", ChatID: "456"}}, []string{"text"})
+				[]queue.Recipient{{ChatID: "123"}, {ChatID: "456"}}, []string{"text"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -280,7 +276,7 @@ func TestRetryAndPermanentFailureDoNotBlockOtherBots(t *testing.T) {
 			go func() { done <- w.deliver(ctx) }()
 			t.Cleanup(func() { cancel(); <-done })
 
-			// Acknowledged progress for another bot continues while the original stays on the modem.
+			// Acknowledged progress for another recipient continues while the original stays on the modem.
 			deadline := time.Now().Add(3 * time.Second)
 			for {
 				stats := w.queue.Stats()
@@ -294,7 +290,7 @@ func TestRetryAndPermanentFailureDoNotBlockOtherBots(t *testing.T) {
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("other bot's delivery blocked")
+					t.Fatal("other recipient's delivery blocked")
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -304,4 +300,14 @@ func TestRetryAndPermanentFailureDoNotBlockOtherBots(t *testing.T) {
 			}
 		})
 	}
+}
+
+// chatSender fails sends to the listed chats and accepts the rest.
+type chatSender map[string]error
+
+func (s chatSender) Send(_ context.Context, chat, _ string) (int64, error) {
+	if err := s[chat]; err != nil {
+		return 0, err
+	}
+	return 1, nil
 }

@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +23,12 @@ type Inbox interface {
 	Wake()
 }
 
+// Account is the gateway's Telegram session: Run keeps it connected and Send delivers through it.
+type Account interface {
+	Run(context.Context) error
+	Send(context.Context, string, string) (int64, error)
+}
+
 type sender interface {
 	Send(context.Context, string, string) (int64, error)
 }
@@ -33,47 +37,39 @@ type worker struct {
 	config *config.Config
 	queue  *queue.Queue
 	inbox  Inbox
-	bots   map[string]sender
+	sender sender
 	log    *slog.Logger
 	wake   chan struct{}
 }
 
 // Run keeps receiving notifications while the single delivery loop waits on Internet requests.
-func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, logger *slog.Logger) error {
-	// Construct immutable bot clients without retaining credentials in operational logs.
-	w := &worker{config: cfg, queue: pending, inbox: inbox, log: logger,
-		bots: make(map[string]sender, len(cfg.Bots)), wake: make(chan struct{}, 1)}
-	for name, token := range cfg.Bots {
-		client, err := telegram.New(token, &http.Client{Timeout: 20 * time.Second})
-		if err != nil {
-			return fmt.Errorf("initialize Telegram client: %w", err)
-		}
-		w.bots[name] = client
-	}
+func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, account Account, logger *slog.Logger) error {
+	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: account, log: logger, wake: make(chan struct{}, 1)}
 
 	// Every background operation has one cancellation owner, an error result, and a joined lifetime.
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan error, 2)
+	jobs := []func(context.Context) error{
+		func(ctx context.Context) error { return inbox.Run(ctx, w.accept) },
+		w.deliver,
+		account.Run,
+	}
+	results := make(chan error, len(jobs))
 	var tasks sync.WaitGroup
-	tasks.Add(2)
-	go func() {
-		defer tasks.Done()
-		results <- inbox.Run(ctx, w.accept)
-	}()
-	go func() {
-		defer tasks.Done()
-		results <- w.deliver(ctx)
-	}()
-	first := <-results
+	for _, job := range jobs {
+		tasks.Go(func() { results <- job(ctx) })
+	}
+	errs := []error{<-results}
 	cancel()
-	second := <-results
+	for range len(jobs) - 1 {
+		errs = append(errs, <-results)
+	}
 	tasks.Wait()
 	if parent.Err() != nil {
 		return nil
 	}
-	return errors.Join(first, second)
+	return errors.Join(errs...)
 }
 
 func (w *worker) accept(ctx context.Context, message modem.Message) error {
@@ -85,7 +81,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		// Copy the route's recipients into queue-owned delivery targets.
 		recipients = make([]queue.Recipient, 0, len(route.Recipients))
 		for _, recipient := range route.Recipients {
-			recipients = append(recipients, queue.Recipient{Bot: recipient.Bot, ChatID: recipient.ChatID})
+			recipients = append(recipients, queue.Recipient{ChatID: recipient})
 		}
 
 		// Label with the configured name, else the SIM's own number, else the routed ICCID's last digits.
@@ -152,53 +148,36 @@ func (w *worker) deliver(ctx context.Context) error {
 	// One worker owns sends; idle and retry waits stay in RAM and wake on fresh intake.
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
-	botNext := make(map[string]time.Time)
+	// Telegram rate-limits a user account as a whole, and each chat separately.
+	var accountNext time.Time
 	chatNext := make(map[string]time.Time)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
 
-		// Exclude throttled destinations before the batch limit so other bots can still progress.
+		// Exclude throttled chats before the batch limit so other recipients can still progress.
 		now := time.Now()
 		due := w.queue.Due(now, 64, func(delivery queue.Delivery) bool {
-			if now.Before(botNext[delivery.Bot]) {
-				return false
-			}
-			chat := delivery.Bot + "/" + canonicalChat(delivery.ChatID)
-			return !now.Before(chatNext[chat])
+			return !now.Before(accountNext) && !now.Before(chatNext[canonicalChat(delivery.ChatID)])
 		})
 
-		// Recheck pacing because an earlier request in this batch can throttle another destination.
+		// Recheck pacing because an earlier request in this batch can throttle the account.
 		for _, delivery := range due {
 			now := time.Now()
-			chat := delivery.Bot + "/" + canonicalChat(delivery.ChatID)
-			if now.Before(botNext[delivery.Bot]) || now.Before(chatNext[chat]) {
-				continue
-			}
-
-			// Missing credentials postpone only this recipient without invoking an HTTP client.
-			client, found := w.bots[delivery.Bot]
-			if !found {
-				if err := w.queue.Retry(delivery.ID, now.Add(5*time.Minute)); err != nil {
-					return err
-				}
-				w.log.Warn("delivery waiting for configured bot", "delivery_id", delivery.ID)
+			chat := canonicalChat(delivery.ChatID)
+			if now.Before(accountNext) || now.Before(chatNext[chat]) {
 				continue
 			}
 
 			// Pace subsequent requests from the completed attempt, including failed sends.
-			_, sendErr := client.Send(ctx, delivery.ChatID, delivery.Text)
+			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text)
 			if ctx.Err() != nil {
 				return nil
 			}
 			finished := time.Now()
-			botNext[delivery.Bot] = finished.Add(100 * time.Millisecond)
-			interval := 1100 * time.Millisecond
-			if strings.HasPrefix(canonicalChat(delivery.ChatID), "-") {
-				interval = 3100 * time.Millisecond
-			}
-			chatNext[chat] = finished.Add(interval)
+			accountNext = finished.Add(100 * time.Millisecond)
+			chatNext[chat] = finished.Add(1100 * time.Millisecond)
 
 			// Confirmed chunks advance independently; permanent errors retain the source for attention.
 			if sendErr == nil {
@@ -218,14 +197,14 @@ func (w *worker) deliver(ctx context.Context) error {
 				continue
 			}
 
-			// Transient failures honor Telegram's bot-wide retry time without blocking other bots.
+			// Transient failures honor Telegram's account-wide wait after a flood limit.
 			delay := retryDelay(delivery.Attempts)
 			if failure != nil && failure.RetryAfter > delay {
 				delay = failure.RetryAfter
 			}
 			when := finished.Add(delay)
-			if failure != nil && failure.Code == http.StatusTooManyRequests {
-				botNext[delivery.Bot] = when
+			if failure != nil && failure.RetryAfter > 0 {
+				accountNext = when
 			}
 			if err := w.queue.Retry(delivery.ID, when); err != nil {
 				return err
