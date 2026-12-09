@@ -29,7 +29,7 @@ const (
 )
 
 // audioStats counts what crossed the bridge in each direction, so a log line tells a
-// silent or one-way call from a working one. Each direction writes only its own fields.
+// silent or one-way call from a working one. Each worker writes only its own fields.
 type audioStats struct {
 	// SIM to Telegram: what the sound card captured from the far end.
 	simFrames  int64
@@ -42,6 +42,12 @@ type audioStats struct {
 	tgSamples    int64
 	tgSquares    float64
 	tgDropped    int64
+	// playoutSum adds up the queued samples at each of playoutFrames frames played.
+	playoutSum    int64
+	playoutFrames int64
+	// route and rtt are the Telegram media path, last seen while the call was up.
+	route string
+	rtt   time.Duration
 }
 
 func rms(squares float64, samples int64) int {
@@ -56,6 +62,8 @@ func (s *audioStats) attrs() []any {
 		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples), "telegram_send_errors", s.sendErrors,
 		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
 		"telegram_rms", rms(s.tgSquares, s.tgSamples), "telegram_dropped_ms", s.tgDropped * 1000 / voice.SampleRate,
+		"playout_ms", s.playoutSum * 1000 / voice.SampleRate / max(s.playoutFrames, 1),
+		"telegram_route", s.route, "telegram_rtt_ms", s.rtt.Milliseconds(),
 	}
 }
 
@@ -105,6 +113,9 @@ func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.Ob
 				stopped <- "Telegram call ended"
 				return
 			case <-time.After(g.poll):
+			}
+			if route, rtt, ok := peer.Route(); ok {
+				stats.route, stats.rtt = route, rtt
 			}
 			if g.callEnded(ctx, call) {
 				stopped <- "SIM call ended"
@@ -189,6 +200,8 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 			due := int(time.Since(start) / frameTime)
 			written = max(written, due-maxCatchUp)
 			for ; written < due; written++ {
+				stats.playoutSum += int64(len(queue.queue))
+				stats.playoutFrames++
 				queue.pop(frame)
 				if err := line.Write(frame); err != nil {
 					return fmt.Sprintf("SIM audio: %v", err)

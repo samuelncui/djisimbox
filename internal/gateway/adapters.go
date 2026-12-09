@@ -127,6 +127,8 @@ func (p *peer) Send(opus []byte) error {
 func (p *peer) Receive() <-chan []byte { return p.incoming }
 func (p *peer) Done() <-chan struct{}  { return p.done }
 
+func (p *peer) Route() (string, time.Duration, bool) { return p.conn.Route() }
+
 // SoundCards adapts internal/voice to Audio.
 type SoundCards struct {
 	Pairer  voice.Pairer

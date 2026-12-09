@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-faster/errors"
 	pion "github.com/pion/ice/v4"
@@ -111,6 +112,22 @@ func (c *Conn) OnStateChange(fn func(state string)) {
 	c.mu.Lock()
 	c.onStateChange = fn
 	c.mu.Unlock()
+}
+
+// Route reports the media's network path as the selected ICE candidate types,
+// local/remote (host, srflx, prflx or relay), and the latest round-trip time
+// measured on it; ok is false while no pair is selected.
+func (c *Conn) Route() (path string, rtt time.Duration, ok bool) {
+	if c.ice == nil {
+		return "", 0, false
+	}
+	pair, err := c.ice.GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		return "", 0, false
+	}
+	stats, _ := c.ice.GetSelectedCandidatePairStats()
+	return pair.Local.Typ.String() + "/" + pair.Remote.Typ.String(),
+		time.Duration(stats.CurrentRoundTripTime * float64(time.Second)), true
 }
 
 // State returns the current aggregate connection state.

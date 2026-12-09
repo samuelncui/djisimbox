@@ -53,6 +53,8 @@ type Peer interface {
 	Receive() <-chan []byte
 	// Done is closed when the call ends on the Telegram side.
 	Done() <-chan struct{}
+	// Route reports the media's network path and round-trip time once connected.
+	Route() (path string, rtt time.Duration, ok bool)
 }
 
 // Audio reaches a modem's sound card.

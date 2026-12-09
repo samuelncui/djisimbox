@@ -194,6 +194,10 @@ func (p *fakePeer) Send(opus []byte) error {
 func (p *fakePeer) Receive() <-chan []byte { return p.incoming }
 func (p *fakePeer) Done() <-chan struct{}  { return p.done }
 
+func (p *fakePeer) Route() (string, time.Duration, bool) {
+	return "host/host", 3 * time.Millisecond, true
+}
+
 func (p *fakePeer) sent() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -324,7 +328,8 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	}
 	// The end-of-call line shows audio went both ways.
 	logs := h.logs.String()
-	for _, want := range []string{"msg=\"call ended\"", "telegram_packets=50", "telegram_bad_packets=0", "telegram_send_errors=0"} {
+	for _, want := range []string{"msg=\"call ended\"", "telegram_packets=50", "telegram_bad_packets=0", "telegram_send_errors=0",
+		"telegram_route=host/host", "telegram_rtt_ms=3"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("logs lack %s:\n%s", want, logs)
 		}
