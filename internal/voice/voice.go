@@ -236,10 +236,12 @@ func closed(ch chan struct{}) bool {
 	}
 }
 
-// alsaArgs are the arecord/aplay settings verified with the modem's card.
+// alsaArgs are the arecord/aplay settings verified with the modem's card. A period
+// of one 20 ms frame keeps arecord and aplay from holding audio back in larger chunks.
 func (p Path) alsaArgs() []string {
 	return []string{"-q", "-D", fmt.Sprintf("plughw:%d,0", p.Card), "-f", "S16_LE",
-		"-r", strconv.Itoa(SampleRate), "-c", "1", "-t", "raw", "--buffer-size", "8192", "--period-size", "1024"}
+		"-r", strconv.Itoa(SampleRate), "-c", "1", "-t", "raw", "--buffer-size", "8192",
+		"--period-size", strconv.Itoa(FrameSamples)}
 }
 
 // Stream is a running arecord or aplay process.
@@ -284,7 +286,9 @@ func (p Path) Capture(ctx context.Context) (io.Reader, *Stream, error) {
 
 // Playback plays raw 8 kHz mono S16LE PCM to the far end of the call.
 func (p Path) Playback(ctx context.Context) (io.Writer, *Stream, error) {
-	cmd := exec.CommandContext(ctx, "aplay", p.alsaArgs()...)
+	// Start playing once 60 ms is buffered rather than when the whole buffer is full:
+	// the caller writes in real time, so the buffer stays near this level.
+	cmd := exec.CommandContext(ctx, "aplay", append(p.alsaArgs(), "--start-delay", "60000")...)
 	s := &Stream{cmd: cmd}
 	cmd.Stderr = &s.stderr
 	in, err := cmd.StdinPipe()

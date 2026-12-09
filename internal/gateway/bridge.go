@@ -13,8 +13,20 @@ import (
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
-// opusBitrate suits 8 kHz telephone audio.
-const opusBitrate = 24000
+const (
+	// opusBitrate suits 8 kHz telephone audio.
+	opusBitrate = 24000
+	// frameTime is one frame of voice.FrameSamples.
+	frameTime = 20 * time.Millisecond
+	// playoutMax bounds the Telegram audio waiting for the sound card. A burst beyond
+	// it, such as the audio queued while the far end was ringing or after a network
+	// stall, is cut back to playoutTrim by dropping the oldest samples.
+	playoutMax  = voice.SampleRate * 240 / 1000
+	playoutTrim = voice.SampleRate * 120 / 1000
+	// maxCatchUp frames are written at once after the writer fell behind; more would
+	// only add latency in the card's buffer.
+	maxCatchUp = 2
+)
 
 // audioStats counts what crossed the bridge in each direction, so a log line tells a
 // silent or one-way call from a working one. Each direction writes only its own fields.
@@ -29,6 +41,7 @@ type audioStats struct {
 	tgBadPackets int64
 	tgSamples    int64
 	tgSquares    float64
+	tgDropped    int64
 }
 
 func rms(squares float64, samples int64) int {
@@ -42,7 +55,7 @@ func (s *audioStats) attrs() []any {
 	return []any{
 		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples), "telegram_send_errors", s.sendErrors,
 		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
-		"telegram_rms", rms(s.tgSquares, s.tgSamples),
+		"telegram_rms", rms(s.tgSquares, s.tgSamples), "telegram_dropped_ms", s.tgDropped * 1000 / voice.SampleRate,
 	}
 }
 
@@ -68,7 +81,8 @@ func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Du
 // the line fails or ctx ends; it closes the line and returns why it stopped.
 //
 // Uplink: the far end of the SIM call, 20 ms PCM frames, Opus-encoded at 8 kHz.
-// Downlink: Opus from Telegram decoded straight to 8 kHz and played to the far end.
+// Downlink: Opus from Telegram decoded to 8 kHz, queued briefly and played to the far
+// end one frame every 20 ms, so the sound card's buffer never builds up latency.
 func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath) (string, audioStats) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -147,6 +161,11 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 		return fmt.Sprintf("Opus decoder: %v", err)
 	}
 	pcm := make([]int16, voice.SampleRate*120/1000) // the longest Opus packet, 120 ms
+	frame := make([]int16, voice.FrameSamples)
+	var queue playout
+	ticker := time.NewTicker(frameTime)
+	defer ticker.Stop()
+	start, written := time.Now(), 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -165,9 +184,38 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 				stats.tgSquares += float64(s) * float64(s)
 			}
 			stats.tgSamples += int64(n)
-			if err := line.Write(pcm[:n]); err != nil {
-				return fmt.Sprintf("SIM audio: %v", err)
+			stats.tgDropped += int64(queue.push(pcm[:n]))
+		case <-ticker.C:
+			due := int(time.Since(start) / frameTime)
+			written = max(written, due-maxCatchUp)
+			for ; written < due; written++ {
+				queue.pop(frame)
+				if err := line.Write(frame); err != nil {
+					return fmt.Sprintf("SIM audio: %v", err)
+				}
 			}
 		}
 	}
+}
+
+// playout is the decoded Telegram audio waiting for the sound card.
+type playout struct{ queue []int16 }
+
+// push queues decoded audio and reports how many of the oldest samples it dropped
+// to keep the queue within playoutMax.
+func (p *playout) push(pcm []int16) int {
+	p.queue = append(p.queue, pcm...)
+	if len(p.queue) <= playoutMax {
+		return 0
+	}
+	dropped := len(p.queue) - playoutTrim
+	p.queue = append(p.queue[:0], p.queue[dropped:]...)
+	return dropped
+}
+
+// pop fills frame with the oldest queued audio and pads it with silence.
+func (p *playout) pop(frame []int16) {
+	n := copy(frame, p.queue)
+	clear(frame[n:])
+	p.queue = append(p.queue[:0], p.queue[n:]...)
 }

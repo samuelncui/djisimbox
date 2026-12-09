@@ -311,8 +311,9 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	h.audio.line.mu.Lock()
 	samples, peak := h.audio.line.samples, h.audio.line.peak
 	h.audio.line.mu.Unlock()
-	// 50 packets of 20 ms decode to 8000 samples at 8 kHz, carrying the tone.
-	if samples < 7000 || peak < 2000 {
+	// The 50 queued packets are a 1 s burst: playback keeps only its newest part and
+	// plays it in real time, so the call's 400 ms carries the tone but not 1 s of audio.
+	if samples < 1600 || samples > 6000 || peak < 2000 {
 		t.Fatalf("SIM side got %d samples, peak %d", samples, peak)
 	}
 	if record := h.record(); !strings.Contains(record, "Answered, duration 0:00") || !strings.Contains(record, "+6591234567") {
@@ -330,6 +331,39 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	}
 	if strings.Contains(logs, "sim_rms=0 ") || strings.Contains(logs, "telegram_rms=0 ") || strings.Contains(logs, "level=WARN") {
 		t.Fatalf("a working call looked silent:\n%s", logs)
+	}
+	if strings.Contains(logs, "telegram_dropped_ms=0") {
+		t.Fatalf("the queued burst was played in full:\n%s", logs)
+	}
+}
+
+func TestPlayoutBoundsLatency(t *testing.T) {
+	var q playout
+	packet := make([]int16, 480) // 60 ms
+	for i := range packet {
+		packet[i] = int16(i + 1)
+	}
+	// Up to playoutMax queues without loss.
+	for range 4 {
+		if dropped := q.push(packet); dropped != 0 {
+			t.Fatalf("dropped %d samples within the bound", dropped)
+		}
+	}
+	// One more packet goes past it: the oldest audio goes, down to playoutTrim.
+	if dropped := q.push(packet); dropped != 5*480-playoutTrim || len(q.queue) != playoutTrim {
+		t.Fatalf("dropped %d, queued %d", dropped, len(q.queue))
+	}
+	// The newest audio is kept, in order.
+	frame := make([]int16, voice.FrameSamples)
+	q.pop(frame)
+	if frame[0] != packet[0] || frame[len(frame)-1] != packet[len(frame)-1] {
+		t.Fatalf("frame starts %d, ends %d", frame[0], frame[len(frame)-1])
+	}
+	// Running dry pads with silence.
+	q.queue = q.queue[:10]
+	q.pop(frame)
+	if frame[9] == 0 || frame[10] != 0 || frame[len(frame)-1] != 0 || len(q.queue) != 0 {
+		t.Fatalf("frame %v, queued %d", frame[8:12], len(q.queue))
 	}
 }
 
