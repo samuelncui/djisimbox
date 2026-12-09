@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -252,6 +253,7 @@ func (l *fakeLine) Close() error {
 }
 
 type harness struct {
+	logs  bytes.Buffer // written under slog's handler lock, read after the call
 	t     *testing.T
 	modem *fakeModem
 	tg    *fakeTelegram
@@ -269,7 +271,7 @@ func newHarness(t *testing.T) *harness {
 		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
 	}}
 	h.gw = New(cfg, h.modem, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait, h.gw.dialTimeout =
 		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
 	return h
@@ -318,6 +320,43 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	}
 	if h.tg.ends != 1 || h.modem.deletes != 1 {
 		t.Fatalf("ends=%d deletes=%d", h.tg.ends, h.modem.deletes)
+	}
+	// The end-of-call line shows audio went both ways.
+	logs := h.logs.String()
+	for _, want := range []string{"msg=\"call ended\"", "telegram_packets=50", "telegram_bad_packets=0", "telegram_send_errors=0"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("logs lack %s:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "sim_rms=0 ") || strings.Contains(logs, "telegram_rms=0 ") || strings.Contains(logs, "level=WARN") {
+		t.Fatalf("a working call looked silent:\n%s", logs)
+	}
+}
+
+func TestReportWarnsAboutSilence(t *testing.T) {
+	h := newHarness(t)
+	speech := audioStats{simFrames: 250, simSamples: 40000, simSquares: 40000 * 1000 * 1000,
+		tgPackets: 250, tgSamples: 40000, tgSquares: 40000 * 1000 * 1000}
+	h.gw.report(modemPath, "SIM call ended", 5*time.Second, speech)
+	if strings.Contains(h.logs.String(), "level=WARN") {
+		t.Fatalf("speech reported as silence:\n%s", h.logs.String())
+	}
+
+	h.logs.Reset()
+	silent := speech
+	silent.simSquares, silent.tgPackets = 0, 0
+	h.gw.report(modemPath, "SIM call ended", 5*time.Second, silent)
+	for _, want := range []string{"no audio from the SIM call", "no audio from the Telegram call"} {
+		if !strings.Contains(h.logs.String(), want) {
+			t.Fatalf("logs lack %q:\n%s", want, h.logs.String())
+		}
+	}
+
+	// A call too short to judge is not called silent.
+	h.logs.Reset()
+	h.gw.report(modemPath, "SIM call ended", time.Second, silent)
+	if strings.Contains(h.logs.String(), "level=WARN") {
+		t.Fatalf("a one-second call was judged:\n%s", h.logs.String())
 	}
 }
 

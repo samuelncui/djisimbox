@@ -280,11 +280,13 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 	record := telegram.CallRecord{Language: g.cfg.Language, Label: ring.Label, Number: call.Sender}
 	defer func() { g.sendRecord(ctx, ring.User, record) }()
 
+	g.log.Info("incoming call: ringing the recipient on Telegram", "modem", call.Modem)
 	peer, outcome := g.ring(ctx, call, ring.User)
 	record.Outcome = outcome
 	if peer == nil {
 		return
 	}
+	g.log.Info("incoming call: answered on Telegram", "modem", call.Modem)
 	defer g.endTelegram(ctx)
 	record.Duration, record.Outcome = g.connect(ctx, call, path, peer)
 }
@@ -296,6 +298,7 @@ func (g *Gateway) outgoing(ctx context.Context, d dial) {
 		g.send(ctx, d.user, fmt.Sprintf(g.words().unavailable, err))
 		return
 	}
+	g.log.Info("outgoing call: ringing the recipient on Telegram", "modem", device.Path)
 	ringCtx, stop := context.WithTimeout(ctx, g.ringTimeout)
 	peer, err := g.telegram.Ring(ringCtx, d.user)
 	stop()
@@ -303,6 +306,7 @@ func (g *Gateway) outgoing(ctx context.Context, d dial) {
 		g.log.Info("outgoing call canceled: Telegram call not answered", "error", err)
 		return
 	}
+	g.log.Info("outgoing call: answered on Telegram", "modem", device.Path)
 	defer g.endTelegram(ctx)
 	g.place(ctx, peer, device, path, d.route, d.number)
 }
@@ -337,6 +341,7 @@ func (g *Gateway) callBack(ctx context.Context, c Callback) {
 		g.log.Warn("answer Telegram call failed", "error", err)
 		return
 	}
+	g.log.Info("call-back: answered the recipient's Telegram call", "modem", device.Path)
 	defer g.endTelegram(ctx)
 	g.place(ctx, peer, device, path, g.cfg.Routes[i], last.number)
 }
@@ -357,13 +362,20 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	call := modem.Message{Modem: device.Path, Path: callPath}
 	defer g.hangup(ctx, call)
 	g.setCall(callPath)
+	g.log.Info("dialing; playing ringback on Telegram", "modem", device.Path)
 
-	switch g.ringback(ctx, peer, callPath) {
+	dialed := time.Now()
+	state := g.ringback(ctx, peer, callPath)
+	waited := int64(time.Since(dialed) / time.Second)
+	switch state {
 	case modem.CallActive:
+		g.log.Info("far end answered", "modem", device.Path, "dial_seconds", waited)
 	case modem.CallTerminated:
-		record.Outcome = telegram.Missed // Busy, rejected or unanswered at the far end.
+		g.log.Info("far end did not answer: busy, rejected or unreachable", "modem", device.Path, "dial_seconds", waited)
+		record.Outcome = telegram.Missed
 		return
 	default:
+		g.log.Info("dialing stopped before the far end answered", "modem", device.Path, "dial_seconds", waited)
 		return
 	}
 	line, err := g.audio.Open(ctx, path)
@@ -371,11 +383,11 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 		g.log.Warn("call audio failed", "modem", device.Path, "error", err)
 		return
 	}
-	g.log.Info("outgoing call connected", "modem", device.Path)
+	g.log.Info("outgoing call connected", "modem", device.Path, "sound_card", path.Card)
 	start := time.Now()
-	reason := g.bridge(ctx, line, peer, callPath)
+	reason, stats := g.bridge(ctx, line, peer, callPath)
 	record.Duration, record.Outcome = time.Since(start), telegram.Answered
-	g.log.Info("call ended", "modem", device.Path, "reason", reason, "seconds", int64(record.Duration/time.Second))
+	g.report(device.Path, reason, record.Duration, stats)
 }
 
 // lineFor finds the modem matching a condition and its call-audio path.
@@ -435,6 +447,7 @@ func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Pee
 
 	select {
 	case <-callerGone:
+		g.log.Info("incoming call: caller hung up while ringing", "modem", call.Modem)
 		if peer != nil {
 			g.endTelegram(ctx)
 		}
@@ -449,6 +462,7 @@ func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Pee
 	if errors.As(err, &discarded) && discarded.Known &&
 		(discarded.Reason == tgcalls.DiscardBusy || discarded.Reason == tgcalls.DiscardHangup) {
 		// Declined on Telegram: end the SIM call so the caller hears it.
+		g.log.Info("incoming call: declined on Telegram", "modem", call.Modem)
 		g.hangup(ctx, call)
 		return nil, telegram.Declined
 	}
@@ -473,11 +487,11 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 		g.log.Warn("call audio failed", "modem", call.Modem, "error", err)
 		return 0, telegram.Failed
 	}
-	g.log.Info("call connected", "modem", call.Modem)
+	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
 	start := time.Now()
-	reason := g.bridge(ctx, line, peer, call.Path)
+	reason, stats := g.bridge(ctx, line, peer, call.Path)
 	duration := time.Since(start)
-	g.log.Info("call ended", "modem", call.Modem, "reason", reason, "seconds", int64(duration/time.Second))
+	g.report(call.Modem, reason, duration, stats)
 	return duration, telegram.Answered
 }
 

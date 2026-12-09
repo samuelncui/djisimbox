@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -15,22 +16,71 @@ import (
 // opusBitrate suits 8 kHz telephone audio.
 const opusBitrate = 24000
 
+// audioStats counts what crossed the bridge in each direction, so a log line tells a
+// silent or one-way call from a working one. Each direction writes only its own fields.
+type audioStats struct {
+	// SIM to Telegram: what the sound card captured from the far end.
+	simFrames  int64
+	simSamples int64
+	simSquares float64
+	sendErrors int64
+	// Telegram to SIM: what the recipient said, as played to the far end.
+	tgPackets    int64
+	tgBadPackets int64
+	tgSamples    int64
+	tgSquares    float64
+}
+
+func rms(squares float64, samples int64) int {
+	if samples == 0 {
+		return 0
+	}
+	return int(math.Sqrt(squares / float64(samples)))
+}
+
+func (s *audioStats) attrs() []any {
+	return []any{
+		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples), "telegram_send_errors", s.sendErrors,
+		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
+		"telegram_rms", rms(s.tgSquares, s.tgSamples),
+	}
+}
+
+// silenceRMS is below any speech or line noise; a whole call under it carried no audio.
+const silenceRMS = 30
+
+// report logs the end of a bridged call and warns when a direction carried no audio.
+func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Duration, s audioStats) {
+	attrs := append([]any{"modem", device, "reason", reason, "seconds", int64(duration / time.Second)}, s.attrs()...)
+	g.log.Info("call ended", attrs...)
+	if duration < 3*time.Second {
+		return
+	}
+	if s.simFrames == 0 || rms(s.simSquares, s.simSamples) < silenceRMS {
+		g.log.Warn("no audio from the SIM call; the voice route may not work on this modem", "modem", device)
+	}
+	if s.tgPackets == 0 {
+		g.log.Warn("no audio from the Telegram call", "modem", device)
+	}
+}
+
 // bridge moves audio both ways until the Telegram call ends, the SIM call ends,
 // the line fails or ctx ends; it closes the line and returns why it stopped.
 //
 // Uplink: the far end of the SIM call, 20 ms PCM frames, Opus-encoded at 8 kHz.
 // Downlink: Opus from Telegram decoded straight to 8 kHz and played to the far end.
-func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath) string {
+func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath) (string, audioStats) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopped := make(chan string, 3)
+	var stats audioStats
 	var workers sync.WaitGroup
 
 	workers.Go(func() {
-		stopped <- uplink(line, peer)
+		stopped <- uplink(line, peer, &stats)
 	})
 	workers.Go(func() {
-		stopped <- downlink(ctx, line, peer)
+		stopped <- downlink(ctx, line, peer, &stats)
 	})
 	workers.Go(func() {
 		for {
@@ -61,10 +111,10 @@ func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.Ob
 		g.log.Warn("call audio stream failed", "error", err)
 	}
 	workers.Wait()
-	return reason
+	return reason, stats
 }
 
-func uplink(line Line, peer Peer) string {
+func uplink(line Line, peer Peer, stats *audioStats) string {
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
 	if err != nil {
 		return fmt.Sprintf("Opus encoder: %v", err)
@@ -75,17 +125,23 @@ func uplink(line Line, peer Peer) string {
 		if err := line.Read(frame); err != nil {
 			return fmt.Sprintf("SIM audio: %v", err)
 		}
+		stats.simFrames++
+		for _, s := range frame {
+			stats.simSquares += float64(s) * float64(s)
+		}
+		stats.simSamples += int64(len(frame))
 		n, err := enc.Encode(frame, packet)
 		if err != nil {
 			return fmt.Sprintf("Opus encode: %v", err)
 		}
+		// A failed write loses one packet; the Telegram side ending is seen through Done.
 		if err := peer.Send(packet[:n]); err != nil {
-			return fmt.Sprintf("Telegram audio: %v", err)
+			stats.sendErrors++
 		}
 	}
 }
 
-func downlink(ctx context.Context, line Line, peer Peer) string {
+func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) string {
 	dec, err := opus.NewDecoder(voice.SampleRate, 1)
 	if err != nil {
 		return fmt.Sprintf("Opus decoder: %v", err)
@@ -99,10 +155,16 @@ func downlink(ctx context.Context, line Line, peer Peer) string {
 			if !ok {
 				return "Telegram audio ended"
 			}
+			stats.tgPackets++
 			n, err := dec.Decode(payload, pcm)
 			if err != nil || n <= 0 {
+				stats.tgBadPackets++
 				continue // A damaged packet is skipped; the next one resynchronizes.
 			}
+			for _, s := range pcm[:n] {
+				stats.tgSquares += float64(s) * float64(s)
+			}
+			stats.tgSamples += int64(n)
 			if err := line.Write(pcm[:n]); err != nil {
 				return fmt.Sprintf("SIM audio: %v", err)
 			}
