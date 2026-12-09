@@ -150,11 +150,11 @@ func (s SoundCards) Pair(ctx context.Context, sysfs string) (voice.Path, error) 
 
 // Open starts a fresh audio route for this call and the card's capture and playback.
 func (s SoundCards) Open(ctx context.Context, path voice.Path) (Line, error) {
-	if err := path.StartRoute(ctx, s.ADB); err != nil {
+	route, err := path.StartRoute(ctx, s.ADB)
+	if err != nil {
 		return nil, err
 	}
-	l := &line{path: path, adb: s.ADB}
-	var err error
+	l := &line{route: route, adb: s.ADB}
 	if l.in, l.capture, err = path.Capture(ctx); err != nil {
 		_ = l.Close()
 		return nil, err
@@ -167,7 +167,7 @@ func (s SoundCards) Open(ctx context.Context, path voice.Path) (Line, error) {
 }
 
 type line struct {
-	path     voice.Path
+	route    *voice.Route
 	adb      voice.ADB
 	in       io.Reader
 	out      io.Writer
@@ -212,7 +212,7 @@ func (l *line) Close() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		errs = append(errs, l.path.StopRoute(ctx, l.adb))
+		errs = append(errs, l.route.Close(ctx, l.adb))
 		l.err = errors.Join(errs...)
 	})
 	return l.err

@@ -105,23 +105,66 @@ func TestPairWithoutRuntime(t *testing.T) {
 	}
 }
 
-func TestRouteCommands(t *testing.T) {
-	var calls []string
+// fakeBridge puts an adb on PATH that plays the modem's bridge: the route session
+// prints its output and runs until killall sends it SIGTERM. FAKE_ROUTE=fail makes
+// the session fail before the route is active.
+const fakeBridge = `#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
+case "$*" in
+*--voice-route-session)
+	if [ "$FAKE_ROUTE" = fail ]; then echo "pcm_open() failed"; exit 1; fi
+	echo "pcm_open() /dev/snd/pcmC0D4c"
+	trap 'echo stopped >> "$dir/calls"; exit 0' TERM
+	echo $$ > "$dir/pid"
+	echo "mavo-pcm-bridge[info]: VoLTE route session active on hw:0,4; send SIGTERM to stop"
+	while :; do sleep 1 >/dev/null 2>&1 & wait $!; done;;
+*killall*) kill -TERM "$(cat "$dir/pid")";;
+esac
+`
+
+func fakeBridgeADB(t *testing.T) (calls func() string) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "adb"), []byte(fakeBridge), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		out, _ := os.ReadFile(filepath.Join(dir, "calls"))
+		return strings.TrimSpace(string(out))
+	}
+}
+
+func TestRoute(t *testing.T) {
+	calls := fakeBridgeADB(t)
 	path := Path{Transport: 2, Card: 3}
-	adb := fakeADB("", &calls)
-	if err := path.StartRoute(context.Background(), adb); err != nil {
+
+	// The route stays up until Close stops the bridge with SIGTERM.
+	route, err := path.StartRoute(context.Background(), RunADB)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := path.StopRoute(context.Background(), adb); err != nil {
+	if closed(route.done) {
+		t.Fatal("route ended right after it started")
+	}
+	if err := route.Close(context.Background(), RunADB); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"-t 2 shell /tmp/mavo-pcm-bridge.armv7 --voice-route-session >/dev/null 2>&1 &",
-		"-t 2 shell /tmp/mavo-pcm-bridge.armv7 --audio-disable",
+	want := strings.Join([]string{
+		"-t 2 shell /tmp/mavo-pcm-bridge.armv7 --voice-route-session",
+		"-t 2 shell killall -TERM mavo-pcm-bridge.armv7",
+		"stopped",
+	}, "\n")
+	if got := calls(); got != want {
+		t.Fatalf("adb calls:\n%s", got)
 	}
-	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("adb calls:\n%s", strings.Join(calls, "\n"))
+
+	// A bridge that fails is reported with its last output line.
+	t.Setenv("FAKE_ROUTE", "fail")
+	if _, err := path.StartRoute(context.Background(), RunADB); err == nil || !strings.Contains(err.Error(), "pcm_open() failed") {
+		t.Fatalf("got %v", err)
 	}
+
 	if args := strings.Join(path.alsaArgs(), " "); !strings.Contains(args, "-D plughw:3,0 -f S16_LE -r 8000 -c 1") {
 		t.Fatalf("alsa args: %s", args)
 	}

@@ -4,6 +4,7 @@
 package voice
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -25,6 +26,9 @@ const (
 	FrameSamples = SampleRate / 50
 
 	bridge       = "/tmp/mavo-pcm-bridge.armv7"
+	routeActive  = "route session active"
+	routeTimeout = 5 * time.Second
+	stopTimeout  = 3 * time.Second
 	adbTimeout   = 15 * time.Second
 	soundClass   = "/sys/class/sound"
 	transportKey = "transport_id:"
@@ -141,17 +145,95 @@ func (p Pairer) cardFor(usbDevice string) (int, bool, error) {
 	return 0, false, nil
 }
 
-// StartRoute starts routing call audio inside the modem to its sound card. Call it
-// after the call connects; the card can stay silent if routing starts earlier.
-func (p Path) StartRoute(ctx context.Context, adb ADB) error {
-	_, err := adb(ctx, "-t", strconv.Itoa(p.Transport), "shell", bridge+" --voice-route-session >/dev/null 2>&1 &")
+// Route is the bridge program running inside the modem for one call. It routes
+// the call's audio to the sound card while its adb session stays open, and
+// restores the modem's routing when it receives SIGTERM.
+type Route struct {
+	transport string
+	cmd       *exec.Cmd
+	ready     chan struct{}
+	done      chan struct{}
+	// last and err describe how the bridge ended; read them after done closes.
+	last string
+	err  error
+}
+
+// StartRoute starts routing call audio inside the modem to its sound card and
+// waits until the route is active. Call it after the call connects; the card can
+// stay silent if routing starts earlier. The route lasts until Close.
+func (p Path) StartRoute(ctx context.Context, adb ADB) (*Route, error) {
+	r := &Route{transport: strconv.Itoa(p.Transport), ready: make(chan struct{}), done: make(chan struct{})}
+	r.cmd = exec.Command("adb", "-t", r.transport, "shell", bridge, "--voice-route-session")
+	out, err := r.cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	r.cmd.Stderr = r.cmd.Stdout
+	if err := r.cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start audio route: %w", err)
+	}
+	go r.watch(out)
+
+	timer := time.NewTimer(routeTimeout)
+	defer timer.Stop()
+	select {
+	case <-r.ready:
+		return r, nil
+	case <-r.done:
+		return nil, fmt.Errorf("audio route failed: %v: %s", r.err, r.last)
+	case <-timer.C:
+		err = errors.New("audio route did not start")
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	stop, cancel := context.WithTimeout(context.Background(), adbTimeout)
+	defer cancel()
+	return nil, errors.Join(err, r.Close(stop, adb))
+}
+
+// watch follows the bridge's output until it exits.
+func (r *Route) watch(out io.Reader) {
+	scanner := bufio.NewScanner(out)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if r.last = line; strings.Contains(line, routeActive) && !closed(r.ready) {
+			close(r.ready)
+		}
+	}
+	_, _ = io.Copy(io.Discard, out)
+	r.err = r.cmd.Wait()
+	close(r.done)
+}
+
+// Close sends the bridge SIGTERM so it restores the modem's routing, which also
+// ends its adb session. It reports a route that ended before Close.
+func (r *Route) Close(ctx context.Context, adb ADB) error {
+	if closed(r.done) {
+		return fmt.Errorf("audio route ended during the call: %v: %s", r.err, r.last)
+	}
+	_, err := adb(ctx, "-t", r.transport, "shell", "killall -TERM "+filepath.Base(bridge))
+	timer := time.NewTimer(stopTimeout)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+	case <-timer.C:
+		_ = r.cmd.Process.Kill()
+		<-r.done
+		err = errors.Join(err, errors.New("audio route did not stop; ended its adb session"))
+	}
 	return err
 }
 
-// StopRoute turns the routing off again; every call starts a fresh route.
-func (p Path) StopRoute(ctx context.Context, adb ADB) error {
-	_, err := adb(ctx, "-t", strconv.Itoa(p.Transport), "shell", bridge+" --audio-disable")
-	return err
+func closed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // alsaArgs are the arecord/aplay settings verified with the modem's card.
