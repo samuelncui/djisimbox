@@ -11,23 +11,20 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
-	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
-// Account is the part of the Telegram account the adapter uses (internal/telegram.Account).
+// Account is the part of the phone-call account the adapter uses (internal/telegram.Account).
 type Account interface {
 	Call(ctx context.Context, user int64) (*tgcalls.Conn, error)
 	Hangup(ctx context.Context, reason tgcalls.DiscardReason) error
-	Send(ctx context.Context, chatID, text string) (int64, error)
-	Replied(ctx context.Context, id int) (telegram.Header, error)
 }
 
 // connectTimeout bounds media setup after the user answered.
 const connectTimeout = 20 * time.Second
 
-// TelegramAccount adapts the account's call client to Telegram.
+// TelegramAccount adapts the account's call client to Phone.
 type TelegramAccount struct{ Account Account }
 
 // Ring places the call and waits until its media is connected.
@@ -72,16 +69,6 @@ func waitConnected(ctx context.Context, p *peer) (Peer, error) {
 // EndCall hangs up the current Telegram call.
 func (t TelegramAccount) EndCall(ctx context.Context) error {
 	return t.Account.Hangup(ctx, tgcalls.DiscardHangup)
-}
-
-// Send sends a text message through the account.
-func (t TelegramAccount) Send(ctx context.Context, chatID, text string) (int64, error) {
-	return t.Account.Send(ctx, chatID, text)
-}
-
-// Replied reads the account's notice or call record with this message ID.
-func (t TelegramAccount) Replied(ctx context.Context, id int) (telegram.Header, error) {
-	return t.Account.Replied(ctx, id)
 }
 
 // peer carries Opus over a connected Telegram call.

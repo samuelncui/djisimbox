@@ -14,12 +14,12 @@ type observedSender struct {
 	err   error
 }
 
-func (s observedSender) Send(_ context.Context, chat, _ string) (int64, error) {
+func (s observedSender) Send(_ context.Context, chat, _ string, _ telegram.Keyboard) (int64, error) {
 	s.calls <- chat
 	return 123, s.err
 }
 
-// TestFloodWaitPausesTheWholeAccount: Telegram limits a user account as a whole, so after
+// TestFloodWaitPausesTheWholeAccount: Telegram limits a bot as a whole, so after
 // FLOOD_WAIT no other chat may be tried until the wait ends.
 func TestFloodWaitPausesTheWholeAccount(t *testing.T) {
 	w, _ := fixture(t, 10)

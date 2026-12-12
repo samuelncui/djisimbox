@@ -9,8 +9,11 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// testHash stands in for an api_hash; errors must never echo it.
-const testHash = "abababababababababababababababab"
+// testHash and testToken stand in for an api_hash and a bot token; errors must never echo them.
+const (
+	testHash  = "abababababababababababababababab"
+	testToken = "123456789:synthetic_test_token_0123456789"
+)
 
 func TestRecipientsAreCanonicalBeforeDelivery(t *testing.T) {
 	// Numeric aliases accepted by parsing must become valid Telegram user IDs.
@@ -67,7 +70,7 @@ func TestLoadHandWrittenYAML(t *testing.T) {
 	// Operators write comments and unquoted numbers; ICCIDs and user IDs must keep their exact digits.
 	dir := t.TempDir()
 	secretPath := filepath.Join(dir, "secrets.yaml")
-	if err := os.WriteFile(secretPath, []byte("# Telegram account\ntelegram:\n  api_id: 123456\n  api_hash: "+testHash+"\n"), 0600); err != nil {
+	if err := os.WriteFile(secretPath, []byte("# Telegram\ntelegram:\n  bot_token: "+testToken+"\n  api_id: 123456\n  api_hash: "+testHash+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.yaml")
@@ -138,7 +141,7 @@ func TestParseValidatesDocumentsInMemory(t *testing.T) {
 		t.Fatalf("Parse: cfg=%+v err=%v", cfg, err)
 	}
 	if _, err := Parse(document, []byte(`{"telegram":{}}`)); err == nil {
-		t.Fatal("missing account credentials were accepted")
+		t.Fatal("a missing bot token was accepted")
 	}
 	if _, err := Parse([]byte("version: 3\n"), []byte(validSecrets())); err == nil {
 		t.Fatal("invalid configuration was accepted")
@@ -308,8 +311,7 @@ func TestLoadRouteValidation(t *testing.T) {
 		{"no recipients", func(route *Route) { route.Recipients = nil }},
 		{"empty user", func(route *Route) { route.Recipients[0] = "" }},
 		{"username", func(route *Route) { route.Recipients[0] = "@example" }},
-		{"zero user", func(route *Route) { route.Recipients[0] = "0" }},
-		{"group chat", func(route *Route) { route.Recipients[0] = "-1001234567890" }},
+		{"zero chat", func(route *Route) { route.Recipients[0] = "0" }},
 		{"overflow user", func(route *Route) { route.Recipients[0] = "9223372036854775808" }},
 		{"duplicate recipient", func(route *Route) { route.Recipients = append(route.Recipients, route.Recipients[0]) }},
 		{"equivalent user", func(route *Route) { route.Recipients = append(route.Recipients, "+123456789") }},
@@ -352,11 +354,13 @@ func TestLoadStrictYAMLAndNoSecretLeakage(t *testing.T) {
 		{"trailing garbage", validSecrets() + testHash},
 		{"not object", `"` + testHash + `"`},
 		{"null", `null`},
-		{"removed bots", `{"bots":{"default":"123456789:synthetic_test_token_0123456789"}}`},
-		{"missing api_id", `{"telegram":{"api_hash":"` + testHash + `"}}`},
-		{"zero api_id", `{"telegram":{"api_id":0,"api_hash":"` + testHash + `"}}`},
-		{"short api_hash", `{"telegram":{"api_id":123456,"api_hash":"abababababababab"}}`},
-		{"uppercase api_hash", `{"telegram":{"api_id":123456,"api_hash":"` + strings.ToUpper(testHash) + `"}}`},
+		{"removed bots", `{"bots":{"default":"` + testToken + `"}}`},
+		{"missing bot token", `{"telegram":{"api_id":123456,"api_hash":"` + testHash + `"}}`},
+		{"malformed bot token", `{"telegram":{"bot_token":"123456789:short"}}`},
+		{"missing api_id", `{"telegram":{"bot_token":"` + testToken + `","api_hash":"` + testHash + `"}}`},
+		{"zero api_id", `{"telegram":{"bot_token":"` + testToken + `","api_id":0,"api_hash":"` + testHash + `"}}`},
+		{"short api_hash", `{"telegram":{"bot_token":"` + testToken + `","api_id":123456,"api_hash":"abababababababab"}}`},
+		{"uppercase api_hash", `{"telegram":{"bot_token":"` + testToken + `","api_id":123456,"api_hash":"` + strings.ToUpper(testHash) + `"}}`},
 		{"second document", validSecrets() + "\n---\ntelegram:\n  api_hash: \"" + testHash + "\"\n"},
 		{"duplicate key", "telegram:\n  api_hash: \"" + testHash + "\"\n  api_hash: \"" + testHash + "\"\n"},
 		{"list", "- " + testHash + "\n"},
@@ -369,7 +373,7 @@ func TestLoadStrictYAMLAndNoSecretLeakage(t *testing.T) {
 			if err == nil {
 				t.Fatal("invalid secrets were accepted")
 			}
-			for _, sensitive := range []string{testHash, "89000000000000000001", "123456789", "synthetic_test_token"} {
+			for _, sensitive := range []string{testHash, "89000000000000000001", "123456789", "synthetic_test_token", "short"} {
 				if strings.Contains(err.Error(), sensitive) {
 					t.Fatal("error exposed credential or routing data")
 				}
@@ -462,7 +466,7 @@ func baseRoute() Route {
 }
 
 func validSecrets() string {
-	return `{"telegram":{"api_id":123456,"api_hash":"` + testHash + `"}}`
+	return `{"telegram":{"bot_token":"` + testToken + `","api_id":123456,"api_hash":"` + testHash + `"}}`
 }
 
 func writeFixture(t *testing.T, document map[string]any, credentials string, mode os.FileMode) string {
@@ -508,4 +512,26 @@ func readDocument(t *testing.T, path string) map[string]any {
 		t.Fatal(err)
 	}
 	return document
+}
+
+func TestBotOnlyAndGroupRecipients(t *testing.T) {
+	// Without the phone-call account the bot still delivers, and groups can receive.
+	route := baseRoute()
+	route.Recipients = []string{"-1001234567890", "700000001"}
+	document := baseDocument()
+	document["routes"] = []Route{route}
+	cfg, err := Load(writeFixture(t, document, `{"telegram":{"bot_token":"`+testToken+`"}}`, 0600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Calls() || cfg.BotToken != testToken {
+		t.Fatalf("calls %v, token set %v", cfg.Calls(), cfg.BotToken == testToken)
+	}
+	if got, _ := cfg.Route("89000000000000000001"); got.Recipients[0] != "-1001234567890" {
+		t.Fatalf("recipients %v", got.Recipients)
+	}
+	full, err := Load(writeFixture(t, baseDocument(), validSecrets(), 0600))
+	if err != nil || !full.Calls() {
+		t.Fatalf("calls %v, %v", full != nil && full.Calls(), err)
+	}
 }

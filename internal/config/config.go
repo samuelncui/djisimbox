@@ -1,4 +1,4 @@
-// Package config loads and validates the service's routing and Telegram account settings.
+// Package config loads and validates the service's routing and Telegram settings.
 package config
 
 import (
@@ -23,6 +23,7 @@ const maxFileSize = 1 << 20
 
 var (
 	apiHashPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]{20,128}$`)
 	yamlLinePattern = regexp.MustCompile(`line (\d+)`)
 )
 
@@ -41,18 +42,23 @@ type Config struct {
 	Language    string `yaml:"language,omitempty"`
 	RuntimeDir  string `yaml:"runtime_dir"`
 	SecretsFile string `yaml:"secrets_file"`
-	// SessionFile keeps the Telegram account's login; the service must be able to write it.
+	// SessionFile keeps the phone-call account's login; the service must be able to write it.
 	SessionFile string  `yaml:"session_file"`
 	MaxPending  int     `yaml:"max_pending"`
 	MaxBytes    int64   `yaml:"max_bytes"`
 	Routes      []Route `yaml:"routes"`
-	// Account identifies the API application the Telegram account signs in through.
+	// BotToken is the bot that carries notifications, commands and buttons.
+	BotToken string `yaml:"-"`
+	// Account identifies the API application the phone-call account signs in through;
+	// zero when phone calls are not set up.
 	Account telegram.Credentials `yaml:"-"`
 
 	routeIndexes map[string]int
 }
 
-// Route assigns a SIM to one or more Telegram recipients: user IDs of the account's contacts.
+// Route assigns a SIM to one or more Telegram chats the bot sends to: users by
+// their user ID, groups and channels by their negative chat ID. Users among them
+// can use the gateway's commands; the first user is rung for incoming calls.
 // An empty Name lets notifications show the SIM's own number instead.
 type Route struct {
 	ICCID      string   `yaml:"iccid"`
@@ -62,8 +68,9 @@ type Route struct {
 
 type secrets struct {
 	Telegram struct {
-		APIID   int    `yaml:"api_id"`
-		APIHash string `yaml:"api_hash"`
+		BotToken string `yaml:"bot_token"`
+		APIID    int    `yaml:"api_id"`
+		APIHash  string `yaml:"api_hash"`
 	} `yaml:"telegram"`
 }
 
@@ -80,7 +87,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	// Keep credentials in a private file and validate unused bot entries too.
+	// Keep credentials in a private file.
 	credentials, err := readFile(cfg.SecretsFile, "secrets", true)
 	if err != nil {
 		return nil, fmt.Errorf("load credentials: %w", err)
@@ -134,12 +141,25 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	if err := decodeYAML(credentials, "secrets", &parsed); err != nil {
 		return fmt.Errorf("load credentials: %w", err)
 	}
-	account := telegram.Credentials{APIID: parsed.Telegram.APIID, APIHash: parsed.Telegram.APIHash}
-	if !ValidCredentials(account) {
-		return errors.New("credentials need telegram.api_id and a 32-character telegram.api_hash")
+	if !ValidBotToken(parsed.Telegram.BotToken) {
+		return errors.New("credentials need telegram.bot_token; run djisimbox setup")
 	}
-	c.Account = account
+	account := telegram.Credentials{APIID: parsed.Telegram.APIID, APIHash: parsed.Telegram.APIHash}
+	if account != (telegram.Credentials{}) && !ValidCredentials(account) {
+		return errors.New("credentials for phone calls need telegram.api_id and a 32-character telegram.api_hash")
+	}
+	c.BotToken, c.Account = parsed.Telegram.BotToken, account
 	return nil
+}
+
+// Calls reports whether a Telegram account for phone calls is set up.
+func (c *Config) Calls() bool {
+	return c.Account != (telegram.Credentials{})
+}
+
+// ValidBotToken reports whether token has the format BotFather issues.
+func ValidBotToken(token string) bool {
+	return botTokenPattern.MatchString(token)
 }
 
 // ValidCredentials reports whether an api_id and api_hash have the format my.telegram.org issues.
@@ -159,7 +179,7 @@ func (c *Config) Route(iccid string) (Route, bool) {
 func (c *Config) validate() error {
 	// Validate process-wide limits before building any routing state.
 	if c.Version == 1 {
-		return errors.New("version 1 sent through a bot; run djisimbox setup to sign in the Telegram account")
+		return errors.New("version 1 is the old format; run djisimbox setup to convert it")
 	}
 	if c.Version != Version {
 		return fmt.Errorf("version must be %d", Version)
@@ -213,12 +233,12 @@ func (c *Config) validate() error {
 }
 
 func validateRecipients(recipients []string) error {
-	// Canonical user IDs prevent duplicate delivery through alternate spellings.
+	// Canonical chat IDs prevent duplicate delivery through alternate spellings.
 	found := make(map[string]struct{}, len(recipients))
 	for i, recipient := range recipients {
 		id, err := strconv.ParseInt(strings.TrimSpace(recipient), 10, 64)
-		if err != nil || id <= 0 {
-			return fmt.Errorf("recipient %d must be a Telegram user ID", i+1)
+		if err != nil || id == 0 {
+			return fmt.Errorf("recipient %d must be a Telegram chat ID", i+1)
 		}
 		key := strconv.FormatInt(id, 10)
 		if _, ok := found[key]; ok {

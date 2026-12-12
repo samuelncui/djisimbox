@@ -1,11 +1,9 @@
-// Package telegram talks to Telegram as one user account over MTProto: it sends
-// plain-text notifications and lists the account's contacts for setup.
+// Package telegram talks to Telegram: a bot carries notifications, commands and
+// buttons (Bot API), and an optional user account places phone calls (MTProto).
 package telegram
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	gotd "github.com/gotd/td/telegram"
 
@@ -70,7 +67,7 @@ func NotLoggedIn(err error) bool {
 	return errors.As(err, &failure) && failure.Code == 401
 }
 
-// Chat is a person the account can send to.
+// Chat is a chat the bot can send to.
 type Chat struct {
 	ID   int64
 	Name string
@@ -84,17 +81,17 @@ type Prompts struct {
 	Password func() (string, error)
 }
 
-// Account is the gateway account's saved session. Run keeps one connection for Send,
-// calls and incoming updates; Me, Contacts and Login each open a short connection of
-// their own and must not overlap Run. A gotd client serves a single Run, so every
-// connection gets a fresh one.
+// Account is the saved session of the user account that places phone calls. Run
+// keeps one connection for calls and their updates; Me and Login each open a short
+// connection of their own and must not overlap Run. A gotd client serves a single
+// Run, so every connection gets a fresh one.
 type Account struct {
 	creds       Credentials
 	sessionFile string
 	log         *slog.Logger
 
-	// The update manager converts short updates (how private messages usually arrive)
-	// and recovers gaps after reconnects before handing updates to the dispatcher.
+	// The update manager recovers gaps after reconnects before handing updates, call
+	// signaling among them, to the dispatcher.
 	dispatcher tg.UpdateDispatcher
 	updates    *updates.Manager
 
@@ -132,7 +129,7 @@ func (a *Account) newClient(handler gotd.UpdateHandler) *gotd.Client {
 	})
 }
 
-// Run connects with the saved session and serves Send, calls and incoming updates
+// Run connects with the saved session and serves calls and their updates
 // until ctx ends. It fails at once when the session is not logged in.
 func (a *Account) Run(ctx context.Context) error {
 	client := a.newClient(a.updates)
@@ -154,7 +151,7 @@ func (a *Account) Run(ctx context.Context) error {
 		a.mu.Unlock()
 		a.once.Do(func() { close(a.ready) })
 
-		// Track the update state: private messages and call signaling arrive as updates.
+		// Track the update state: call signaling arrives as updates.
 		err = a.updates.Run(ctx, client.API(), self.ID, updates.AuthOptions{Forget: true})
 		if ctx.Err() != nil {
 			return nil
@@ -162,49 +159,6 @@ func (a *Account) Run(ctx context.Context) error {
 		return err
 	})
 	return wrapRun(err)
-}
-
-// Incoming is a message a user sent to the account in a private chat.
-type Incoming struct {
-	From int64
-	Text string
-	// Contact is the phone number of a shared contact card; empty for other messages.
-	Contact string
-	// ReplyTo is the ID of the message this one replies to; 0 when it replies to none.
-	ReplyTo int
-}
-
-// OnMessage registers fn for messages that users send to the account in private chats.
-// fn runs on the update loop and must return quickly. Register before Run.
-func (a *Account) OnMessage(fn func(ctx context.Context, m Incoming)) {
-	a.dispatcher.OnNewMessage(func(ctx context.Context, _ tg.Entities, u *tg.UpdateNewMessage) error {
-		if m, ok := incomingMessage(u.Message); ok {
-			fn(ctx, m)
-		}
-		return nil
-	})
-}
-
-// Replied reads the notice or call record that the account sent as message id, so a
-// reply to it can act on its number. Any other message gives an empty Header.
-func (a *Account) Replied(ctx context.Context, id int) (Header, error) {
-	if err := a.waitReady(ctx); err != nil {
-		return Header{}, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	result, err := a.api().MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: id}})
-	if err != nil {
-		return Header{}, classify(err)
-	}
-	if messages, ok := result.AsModified(); ok {
-		for _, message := range messages.GetMessages() {
-			if msg, ok := message.(*tg.Message); ok && msg.ID == id && msg.Out {
-				return ParseHeader(msg.Message), nil
-			}
-		}
-	}
-	return Header{}, nil
 }
 
 // OnIncomingCall registers fn for Telegram calls to the account. fn must accept or
@@ -268,26 +222,6 @@ func (a *Account) waitReady(ctx context.Context) error {
 	}
 }
 
-// incomingMessage extracts a message another user sent in a private chat.
-func incomingMessage(message tg.MessageClass) (Incoming, bool) {
-	msg, isMessage := message.(*tg.Message)
-	if !isMessage || msg.Out {
-		return Incoming{}, false
-	}
-	peer, isUser := msg.PeerID.(*tg.PeerUser)
-	if !isUser {
-		return Incoming{}, false
-	}
-	m := Incoming{From: peer.UserID, Text: msg.Message}
-	if contact, ok := msg.Media.(*tg.MessageMediaContact); ok {
-		m.Contact = contact.PhoneNumber
-	}
-	if reply, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
-		m.ReplyTo, _ = reply.GetReplyToMsgID()
-	}
-	return m, true
-}
-
 func classifyOrNil(err error) error {
 	if err == nil {
 		return nil
@@ -299,42 +233,6 @@ func (a *Account) api() *tg.Client {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.live.API()
-}
-
-// Send sends validated UTF-8 text to a contact, without link previews.
-// Its error never contains the recipient, the message or a server description.
-func (a *Account) Send(ctx context.Context, chatID string, text string) (int64, error) {
-	// Reject local mistakes before touching the connection or consuming rate limits.
-	id, err := strconv.ParseInt(chatID, 10, 64)
-	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != chatID {
-		return 0, &Error{Permanent: true, kind: "invalid recipient ID"}
-	}
-	if text == "" || !utf8.ValidString(text) || textUnits(text) > MaxTextUnits {
-		return 0, &Error{Permanent: true, kind: "invalid message text"}
-	}
-
-	if err := a.waitReady(ctx); err != nil {
-		return 0, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	api := a.api()
-	peer, err := a.peer(ctx, api, id)
-	if err != nil {
-		return 0, err
-	}
-	result, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
-		Peer:      peer,
-		Message:   text,
-		RandomID:  randomID(),
-		NoWebpage: true,
-	})
-	if err != nil {
-		return 0, classify(err)
-	}
-	// The message is sent once the server answers; a missing ID must not cause a resend.
-	return sentMessageID(result), nil
 }
 
 // Me returns the account's display name, or an error for which NotLoggedIn is true.
@@ -373,26 +271,6 @@ func (a *Account) Login(ctx context.Context, prompts Prompts) (string, error) {
 		return nil
 	})
 	return name, wrapRun(err)
-}
-
-// Contacts lists the account's contacts, the people notifications can go to.
-func (a *Account) Contacts(ctx context.Context) ([]Chat, error) {
-	var chats []Chat
-	client := a.newClient(nil)
-	err := client.Run(ctx, func(ctx context.Context) error {
-		if err := requireLogin(ctx, client); err != nil {
-			return err
-		}
-		users, err := a.loadContacts(ctx, client.API())
-		if err != nil {
-			return err
-		}
-		for _, user := range users {
-			chats = append(chats, Chat{ID: user.ID, Name: displayName(user)})
-		}
-		return nil
-	})
-	return chats, wrapRun(err)
 }
 
 func requireLogin(ctx context.Context, client *gotd.Client) error {
@@ -488,26 +366,6 @@ func wrapRun(err error) error {
 		return nil
 	}
 	return classify(err)
-}
-
-func sentMessageID(result tg.UpdatesClass) int64 {
-	switch updates := result.(type) {
-	case *tg.UpdateShortSentMessage:
-		return int64(updates.ID)
-	case *tg.Updates:
-		for _, update := range updates.Updates {
-			if sent, ok := update.(*tg.UpdateMessageID); ok {
-				return int64(sent.ID)
-			}
-		}
-	}
-	return 0
-}
-
-func randomID() int64 {
-	var buf [8]byte
-	_, _ = rand.Read(buf[:])
-	return int64(binary.LittleEndian.Uint64(buf[:]) & (1<<63 - 1))
 }
 
 func displayName(user *tg.User) string {

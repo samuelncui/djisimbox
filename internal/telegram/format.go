@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -18,6 +19,8 @@ type wording struct {
 	sms, call, mms, from, time, unknownNumber, subject, size, expiry, notDownloaded, iccidEnding string
 	// Call records after the phone gateway handled a call.
 	record, incoming, outgoing, number, result, answered, missed, declined, failed string
+	// Buttons and the messages that carry them.
+	callBack, replySMS, hangUp, inCall, keypadHint, smsPrompt, smsAsk string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -26,13 +29,17 @@ var wordings = map[string]wording{
 		unknownNumber: "未知号码", subject: "主题: ", size: "大小: ", expiry: "有效期至: ",
 		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
 		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
-		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通"},
+		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通",
+		callBack: "回拨", replySMS: "回短信", hangUp: "挂断", inCall: "通话中", keypadHint: "点按键发送按键音。",
+		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。"},
 	"en": {sms: "SMS", call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
 		iccidEnding:   "ICCID ending ",
 		record:        "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
-		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect"},
+		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect",
+		callBack: "Call back", replySMS: "Reply by SMS", hangUp: "Hang up", inCall: "On a call",
+		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text."},
 }
 
 func wordingFor(language string) wording {
@@ -230,6 +237,68 @@ func formatHeader(w wording, title, label, number, timestamp string) string {
 		}
 	}
 	return header.String()
+}
+
+// Data of the buttons the gateway puts under its messages.
+const (
+	ActionCall   = "call"
+	ActionSMS    = "sms"
+	ActionHangup = "hangup"
+	// ActionTone is followed by the key to send as a keypad tone.
+	ActionTone = "tone:"
+)
+
+// replyable is a number that calls and SMS can go to, once spaces and dashes are removed.
+var replyable = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
+
+// NoticeKeyboard is the buttons under a notice or call record that names a number:
+// reply by SMS, and call back when the gateway can place calls. Other text gets none.
+func NoticeKeyboard(language, text string, calls bool) Keyboard {
+	number := strings.NewReplacer(" ", "", "-", "").Replace(ParseHeader(text).Number)
+	if !replyable.MatchString(number) {
+		return nil
+	}
+	w := wordingFor(language)
+	row := []Button{{Text: w.replySMS, Data: ActionSMS}}
+	if calls {
+		row = append([]Button{{Text: w.callBack, Data: ActionCall}}, row...)
+	}
+	return Keyboard{row}
+}
+
+// FormatInCall renders the message that carries the keypad while a call is connected.
+func FormatInCall(language, label, number string) string {
+	w := wordingFor(language)
+	return formatParty(w, w.inCall, label, number) + "\n\n" + w.keypadHint
+}
+
+// Keypad is the keypad tones and a hang-up button, for the message shown during a call.
+func Keypad(language string) Keyboard {
+	var rows Keyboard
+	for _, keys := range []string{"123", "456", "789", "*0#"} {
+		var row []Button
+		for _, key := range keys {
+			row = append(row, Button{Text: string(key), Data: ActionTone + string(key)})
+		}
+		rows = append(rows, row)
+	}
+	return append(rows, []Button{{Text: wordingFor(language).hangUp, Data: ActionHangup}})
+}
+
+// FormatSMSPrompt renders the request for the text of an SMS to number; a reply to
+// it is sent there, from the SIM label names.
+func FormatSMSPrompt(language, label, number string) string {
+	w := wordingFor(language)
+	return formatParty(w, w.smsPrompt, label, number) + "\n\n" + w.smsAsk
+}
+
+// formatParty renders a title with the SIM and number lines ParseHeader reads back.
+func formatParty(w wording, title, label, number string) string {
+	text := title
+	if label = headerValue(label); label != "" {
+		text += "\nSIM: " + label
+	}
+	return text + "\n" + w.number + headerValue(number)
 }
 
 // Header is what a notice or call record says about its SIM and the other party.

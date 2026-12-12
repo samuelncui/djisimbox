@@ -55,7 +55,7 @@ func routeFixture(t *testing.T, maxPending int, name string) (*worker, *testInbo
 	// Create private, synthetic configuration through the same parser as production.
 	dir := t.TempDir()
 	secrets := filepath.Join(dir, "secrets.yaml")
-	if err := os.WriteFile(secrets, []byte(`{"telegram":{"api_id":123456,"api_hash":"abababababababababababababababab"}}`), 0600); err != nil {
+	if err := os.WriteFile(secrets, []byte(`{"telegram":{"bot_token":"123456789:synthetic_test_token_0123456789","api_id":123456,"api_hash":"abababababababababababababababab"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	contents, err := yaml.Marshal(config.Config{Version: config.Version, RuntimeDir: dir,
@@ -306,7 +306,7 @@ func TestFailureForOneRecipientDoesNotBlockOthers(t *testing.T) {
 // chatSender fails sends to the listed chats and accepts the rest.
 type chatSender map[string]error
 
-func (s chatSender) Send(_ context.Context, chat, _ string) (int64, error) {
+func (s chatSender) Send(_ context.Context, chat, _ string, _ telegram.Keyboard) (int64, error) {
 	if err := s[chat]; err != nil {
 		return 0, err
 	}

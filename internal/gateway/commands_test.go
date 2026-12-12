@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,10 +77,16 @@ func TestOutgoingCallRingsTheUserThenDials(t *testing.T) {
 	h.modem.set(modem.CallActive)
 	time.Sleep(100 * time.Millisecond)
 
-	// A digit during the call is a tone, not a new call.
+	// A digit during the call is a tone, not a new call; so is a tap on the keypad shown meanwhile.
+	h.waitFor("keypad", func() bool { keypads, _, _, _ := h.tg.shown(); return len(keypads) == 1 })
+	if keypads, _, _, _ := h.tg.shown(); !strings.Contains(keypads[0], "On a call") || !strings.Contains(keypads[0], "+6591234567") {
+		t.Fatalf("keypad %q", keypads)
+	}
 	h.message(user, "1#")
 	h.waitFor("tones", func() bool { _, tones, _ := h.modem.snapshot(); return len(tones) == 1 })
-	if _, tones, _ := h.modem.snapshot(); tones[0] != string(callPath)+" 1#" {
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: telegram.ActionTone + "5"})
+	h.waitFor("tones", func() bool { _, tones, _ := h.modem.snapshot(); return len(tones) == 2 })
+	if _, tones, _ := h.modem.snapshot(); tones[0] != string(callPath)+" 1#" || tones[1] != string(callPath)+" 5" {
 		t.Fatalf("tones %q", tones)
 	}
 
@@ -91,6 +99,10 @@ func TestOutgoingCallRingsTheUserThenDials(t *testing.T) {
 	}
 	if _, hangups := h.modem.counts(); hangups != 1 {
 		t.Fatalf("hangups = %d", hangups)
+	}
+	// The keypad goes away with the call.
+	if _, _, _, cleared := h.tg.shown(); len(cleared) != 1 || cleared[0] != 101 {
+		t.Fatalf("cleared %v", cleared)
 	}
 }
 
@@ -183,7 +195,7 @@ func TestSIMSelectorAndHelp(t *testing.T) {
 	h.message(user, "/hangup")
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
-	for _, want := range []string{"No such SIM: 1234", "Commands:", "No call is in progress."} {
+	for _, want := range []string{"No such SIM: 1234", "Commands (", "No call is in progress."} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("replies lack %q:\n%s", want, joined)
 		}
@@ -233,24 +245,22 @@ func TestReplyToNotice(t *testing.T) {
 	record := telegram.FormatCallRecord(telegram.CallRecord{Language: config.LanguageEnglish, Label: "+6581234567",
 		Number: "+6598765432", Outcome: telegram.Missed})
 	stale := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "old", Number: "+6591234567"})
-	notices := map[int]string{7: sms, 8: record, 9: stale}
 
 	// Text replied to an SMS notice goes back to its sender, from the notice's SIM.
 	h := newHarness(t)
-	h.tg.notices = notices
 	h.run()
-	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", ReplyTo: 7})
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", Replied: sms})
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
 	if _, _, sent := h.modem.snapshot(); len(sent) != 1 || sent[0] != string(modemB)+" +6591234567 On my way" {
 		t.Fatalf("sms %q", sent)
 	}
 
 	// A reply to anything else is an ordinary message; a SIM the user no longer has is reported.
-	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hello", ReplyTo: 99})
-	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi", ReplyTo: 9})
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hello", Replied: "Commands: ..."})
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi", Replied: stale})
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
-	for _, want := range []string{"Commands:", "No such SIM: old"} {
+	for _, want := range []string{"Commands", "No such SIM: old"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("replies lack %q:\n%s", want, joined)
 		}
@@ -258,24 +268,90 @@ func TestReplyToNotice(t *testing.T) {
 
 	// /call replied to a call record calls its number back, on the SIM its own number names.
 	h = newHarness(t)
-	h.tg.notices = notices
 	h.tg.answer = newFakePeer(t)
 	h.modem.dialTo = modem.CallTerminated
 	h.run()
 	time.Sleep(10 * time.Millisecond)
-	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "/call", ReplyTo: 8})
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "/call", Replied: record})
 	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemPath)+" +6598765432" {
 		t.Fatalf("dialed %q", dialed)
 	}
 
 	// Strangers' contacts and replies are ignored.
 	h = newHarness(t)
-	h.tg.notices = notices
 	h.run()
 	h.gw.Message(context.Background(), telegram.Incoming{From: 7, Contact: "+6591234567"})
-	h.gw.Message(context.Background(), telegram.Incoming{From: 7, Text: "hi", ReplyTo: 7})
+	h.gw.Message(context.Background(), telegram.Incoming{From: 7, Text: "hi", Replied: sms})
 	time.Sleep(100 * time.Millisecond)
 	if dialed, _, sent := h.modem.snapshot(); len(dialed) != 0 || len(sent) != 0 || len(h.tg.records()) != 0 {
 		t.Fatal("a stranger's message was acted on")
+	}
+}
+
+func TestNoticeButtons(t *testing.T) {
+	sms := telegram.Format(telegram.Message{Language: config.LanguageEnglish, Label: "work", Sender: "+6591234567",
+		Timestamp: "10:00", Text: "Running late?"})[0]
+
+	// Reply by SMS asks for the text; the answer to that prompt goes to the number.
+	h := newHarness(t)
+	h.run()
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: telegram.ActionSMS, Message: sms})
+	h.waitFor("prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	_, prompts, _, _ := h.tg.shown()
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", Replied: prompts[0]})
+	h.waitFor("sms", func() bool { _, _, sent := h.modem.snapshot(); return len(sent) == 1 })
+	if _, _, sent := h.modem.snapshot(); sent[0] != string(modemB)+" +6591234567 On my way" {
+		t.Fatalf("sms %q", sent)
+	}
+
+	// Hang up and keypad tones without a call say so; strangers' taps are not answered.
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "2", Data: telegram.ActionHangup})
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "3", Data: telegram.ActionTone + "5"})
+	h.gw.Press(context.Background(), telegram.Press{From: 7, ID: "4", Data: telegram.ActionCall, Message: sms})
+	h.waitFor("answers", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 3 })
+	time.Sleep(50 * time.Millisecond)
+	if _, _, answers, _ := h.tg.shown(); len(answers) != 3 || slices.Index(answers, "") < 0 ||
+		strings.Count(strings.Join(answers, "|"), "No call is in progress.") != 2 {
+		t.Fatalf("answers %q", answers)
+	}
+
+	// Call back dials the notice's number on its SIM.
+	h = newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "5", Data: telegram.ActionCall, Message: sms})
+	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemB)+" +6591234567" {
+		t.Fatalf("dialed %q", dialed)
+	}
+	// The call record offers the same buttons.
+	if record := h.tg.records()[0]; !strings.Contains(record, "Call log") || len(h.tg.keyboards[0]) != 1 ||
+		h.tg.keyboards[0][0][0].Data != telegram.ActionCall {
+		t.Fatalf("record %q with %+v", record, h.tg.keyboards)
+	}
+}
+
+func TestWithoutPhoneCalls(t *testing.T) {
+	h := newHarness(t)
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, func(int64) bool { return true },
+		slog.New(slog.NewTextHandler(&h.logs, nil)))
+	h.run()
+	h.message(user, "/call +6591234567")
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Contact: "+6591234567"})
+	h.message(user, "hello")
+	h.message(user, "/sms +6591234567 hi")
+	h.waitFor("replies", func() bool { return len(h.tg.records()) == 4 })
+	joined := strings.Join(h.tg.records(), "\n---\n")
+	if strings.Count(joined, "Phone calls are not set up.") != 2 || strings.Contains(joined, "/call") ||
+		!strings.Contains(joined, "SMS sent to +6591234567") {
+		t.Fatalf("replies:\n%s", joined)
+	}
+	var names []string
+	for _, command := range h.gw.Commands() {
+		names = append(names, command.Name)
+	}
+	if strings.Join(names, " ") != "sms help" {
+		t.Fatalf("menu %v", names)
 	}
 }

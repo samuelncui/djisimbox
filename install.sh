@@ -56,20 +56,21 @@ usage() {
     '  --setup            run the setup guide even if configured' \
     '  --no-setup         never run setup (first install: configure later with sudo djisimbox setup)' \
     '  --language VALUE   zh-CN or en (also the installer language)' \
-    '  --api-file PATH    read TG_API_ID and TG_API_HASH of the Telegram account from a file' \
+    '  --token-file PATH  read the bot token from the first line of a file' \
+    '  --api-file PATH    set up phone calls: TG_API_ID and TG_API_HASH of the calling account, from a file' \
     '  --route SIM=CHATS  SIM is an ICCID, phone number or all; CHATS are comma-separated chat IDs or -; repeatable' \
     '  --yes              non-interactive setup' \
     '  --voice            also install the call-audio runtime (see docs/voice.md); kept on later upgrades' \
     'Setup options imply --setup. Pin a version: DJISIMBOX_VERSION=vX.Y.Z (default: newest release, prereleases included).' \
     'Non-interactive example:' \
-    '  sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)" -- --language en --api-file /root/telegram-api --route all=123456789 --yes' \
+    '  sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)" -- --language en --token-file /root/bot-token --route all=123456789 --yes' \
     '' \
     '一条命令安装或升级 djisimbox（Debian/Armbian，systemd-networkd）：' \
     '  sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)"' \
     '重复运行同一命令即升级，配置保持不变。' \
     '重新进入配置向导：在上面命令末尾加 -- --setup，或运行 sudo djisimbox setup。' \
     '选项：--setup 强制运行向导；--no-setup 不运行向导（首次安装后用 sudo djisimbox setup 配置）；' \
-    '--language、--api-file、--route、--yes 原样传给 setup（含 --setup 的效果）。' \
+    '--language、--token-file、--api-file、--route、--yes 原样传给 setup（含 --setup 的效果）。' \
     '--voice 同时安装通话音频运行时（见 docs/voice.zh-CN.md），之后升级会保留。' \
     '指定版本：DJISIMBOX_VERSION=vX.Y.Z（默认最新发布，含预发布）。'
 }
@@ -103,12 +104,12 @@ parse_args() {
       --no-setup) never=1 ;;
       --voice) VOICE=1 ;;
       --yes) forwarded=1 YES=1; SETUP_ARGS+=("$1") ;;
-      --language|--api-file|--route)
+      --language|--token-file|--api-file|--route)
         (( $# >= 2 )) || die "Option $1 needs a value. / 选项 $1 需要一个值。"
         forwarded=1; SETUP_ARGS+=("$1" "$2")
         if [[ $1 == --language ]]; then check_language "$2"; OPT_LANG=$2; fi
         shift ;;
-      --language=*|--api-file=*|--route=*)
+      --language=*|--token-file=*|--api-file=*|--route=*)
         forwarded=1; SETUP_ARGS+=("$1")
         if [[ $1 == --language=* ]]; then check_language "${1#*=}"; OPT_LANG=${1#*=}; fi ;;
       *) die "Unknown option '$1'. See --help. / 未知选项 '$1'，见 --help。" ;;

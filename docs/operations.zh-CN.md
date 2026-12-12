@@ -4,9 +4,9 @@
 
 ## 修改收件人或增加 SIM
 
-最简单的方法是引导：运行 `sudo djisimbox setup`。它会列出已连接的 SIM 和账号的联系人，让你选择收件人和语言，并重启服务。它会重新生成 `/etc/djisimbox/config.yaml`，手写的注释不会保留。
+最简单的方法是引导：运行 `sudo djisimbox setup`。它会列出已连接的 SIM 和最近给机器人发过消息的人，让你选择收件人和语言，并重启服务。它会重新生成 `/etc/djisimbox/config.yaml`，手写的注释不会保留。
 
-也可以手动编辑 `/etc/djisimbox/config.yaml`。每张 SIM 在 `routes` 中占一项；该项的 `recipients` 列出接收通知的 Telegram 用户编号，每位收件人都必须是账号的联系人。下面示例把第一张卡发给两人，第二张卡发给另一人，所有编号都需替换。注释以 `#` 开头：
+也可以手动编辑 `/etc/djisimbox/config.yaml`。每张 SIM 在 `routes` 中占一项；该项的 `recipients` 列出机器人要发通知的 Telegram 聊天：个人填用户编号，群组填负数的聊天编号。列在这里的人也能用机器人的按钮和命令；设置了打电话时，来电只打给其中第一个人，他必须是打电话账号的联系人。下面示例把第一张卡发给两人，第二张卡发给另一人，所有编号都需替换。注释以 `#` 开头：
 
 ```yaml
 version: 2
@@ -39,13 +39,17 @@ sudo systemctl restart djisimbox
 
 ### 取得 Telegram 用户编号
 
-引导会列出账号的联系人及其用户编号，最简单的办法就是运行 `sudo djisimbox setup`。列表里没有的人还不是联系人：先在 Telegram 里把他加为这个账号的联系人，再运行一次引导。
+引导会列出最近给机器人发过消息的人及其用户编号：先请这个人给机器人发任意一条消息，再运行 `sudo djisimbox setup`。引导读取机器人的聊天期间会暂停服务，否则正在运行的服务会先把这些消息取走。
 
-也可以手工查：用任意账号在 Telegram 网页版（web.telegram.org）打开与这个人的聊天，地址栏 `#` 后的数字就是他的用户编号。通知只发给配置里写明的编号，而且只发给账号联系人里的人；不支持群组和频道。
+也可以手工查：用任意账号在 Telegram 网页版（web.telegram.org）打开与这个人的聊天，地址栏 `#` 后的数字就是他的用户编号。通知只发给配置里写明的聊天，而且对方给机器人发过消息后，机器人才能给他发消息。
 
-### Telegram 账号
+### 机器人
 
-登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。这个文件等同于账号的完整登录：要保密，不要复制到别的机器，也不要在两处同时使用同一个文件。在 Telegram 的"设备"列表里，盒子显示为 `djisimbox`；在那里结束这个会话，盒子就会被登出。
+令牌保存在 `/etc/djisimbox/secrets.yaml` 的 `telegram.bot_token`。要换一个机器人，把新令牌写在一个只有 root 能读的文件第一行，运行 `sudo djisimbox setup --token-file 文件路径`。服务会接收这个机器人的消息和按钮点击；其他程序可以用同一个机器人发消息，但不能读取它的更新（`getUpdates` 或 webhook）。
+
+### 打电话账号
+
+只有设置了[打电话](voice.zh-CN.md)才有。登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。这个文件等同于账号的完整登录：要保密，不要复制到别的机器，也不要在两处同时使用同一个文件。在 Telegram 的"设备"列表里，盒子显示为 `djisimbox`；在那里结束这个会话，盒子就会被登出。
 
 要重新登录或换一个账号，先停止服务、删掉会话文件，再运行引导：
 
@@ -69,7 +73,7 @@ sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 
 - **找不到模块**：运行 `sudo mmcli -L`。列表为空时，检查供电和 USB1 上的数据线。
 - **模块没有短信**：将 `mmcli -L` 显示的编号填入 `sudo mmcli -m MODEM_ID` 和 `sudo mmcli -m MODEM_ID --messaging-list-sms`，确认 SIM 就绪并已注册网络。新发短信仍未出现时，把 SIM 放进手机测试。
-- **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID 和用户编号，以及收件人是否是账号的联系人。日志里出现 `account is not logged in` 表示登录已失效，需要[重新登录](#telegram-账号)；出现 `rate limited` 表示 Telegram 要求账号等待，之后会自动继续投递。修正后检查配置并重启服务，再发测试短信。
+- **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID 和用户编号，以及收件人是否给机器人发过消息。日志里出现 `Telegram destination requires attention` 表示 Telegram 拒绝发往这个聊天，常见原因是对方从没给机器人发过消息或屏蔽了它；出现 `rate limited` 表示 Telegram 要求机器人等待，之后会自动继续投递。修正后检查配置并重启服务，再发测试短信。
 - **蜂窝网口保护失败**：确认 systemd-networkd 正在运行、模块 USB 身份为 `2c7c:0125`，再运行一次安装命令。其他硬件或网络管理器需另行配置网口保护。
 - **短信正常，来电没有通知**：安装器不会配置语音或 VoLTE。每种 SIM、固件和运营商组合都需实际拨入测试。
 - **有来电提醒，但 Telegram 不响**：见[打电话的检查方法](voice.zh-CN.md#检查)。

@@ -199,11 +199,15 @@ func (s *session) noteUnconfigured(saved []config.Route, p *plan, sims []sim) {
 	}
 }
 
-func (s *session) summarize(cfg *config.Config, account string, sims []sim, names map[int64]string) {
+func (s *session) summarize(cfg *config.Config, bot, account string, sims []sim, names map[int64]string) {
 	// Describe settings, then each SIM with its final recipients.
 	s.say("")
 	s.say("%s", s.t.summaryTitle)
 	s.say("  "+s.t.summaryLanguage, cfg.Language)
+	s.say("  "+s.t.summaryBot, bot)
+	if account == "" {
+		account = s.t.callsOff
+	}
 	s.say("  "+s.t.summaryAccount, account)
 
 	listed := map[string]bool{}

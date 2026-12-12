@@ -4,9 +4,9 @@
 
 ## Change recipients or add a SIM
 
-The easiest way is the guide: run `sudo djisimbox setup`. It lists the connected SIMs and the account's contacts, lets you choose recipients and the language, and restarts the service. It rewrites `/etc/djisimbox/config.yaml`, so comments you added by hand are not kept.
+The easiest way is the guide: run `sudo djisimbox setup`. It lists the connected SIMs and the people who recently wrote to the bot, lets you choose recipients and the language, and restarts the service. It rewrites `/etc/djisimbox/config.yaml`, so comments you added by hand are not kept.
 
-To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the Telegram user IDs that receive its notifications. Each recipient must be a contact of the account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
+To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the Telegram chats the bot sends its notifications to: a person's user ID, or a group's negative chat ID. People listed here can also use the bot's buttons and commands; with phone calls set up, the first person is the one rung for incoming calls and must be a contact of the phone-call account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
 
 ```yaml
 version: 2
@@ -39,13 +39,17 @@ Send a test SMS to confirm the intended recipients receive it.
 
 ### Find a Telegram user ID
 
-The guide lists the account's contacts with their user IDs, so running `sudo djisimbox setup` is the easiest way. A person who is not listed is not a contact yet: add them as a contact of the account in Telegram, then run the guide again.
+The guide lists the people who recently wrote to the bot with their user IDs, so ask the person to send the bot any message, then run `sudo djisimbox setup`. The guide pauses the service while it reads the bot's chats, because the running service would otherwise take those messages.
 
-To look one up by hand, open the person's chat in Telegram Web (web.telegram.org) signed in as anyone: the number after `#` in the address bar is their user ID. Notifications go only to the IDs in the configuration, and only to people in the account's contacts; groups and channels are not supported.
+To look one up by hand, open the person's chat in Telegram Web (web.telegram.org) signed in as anyone: the number after `#` in the address bar is their user ID. Notifications go only to the chats in the configuration, and the bot can write to a person only after they have written to it.
 
-### The Telegram account
+### The bot
 
-The login is kept in `/var/lib/djisimbox/telegram-session.json`. The file is a complete login of the account: keep it private, never copy it to another machine, and do not use the same file in two places at once. The box shows up in the account's active sessions in Telegram as `djisimbox`; ending that session there logs the box out.
+The token is kept in `/etc/djisimbox/secrets.yaml` as `telegram.bot_token`. To use another bot, run `sudo djisimbox setup --token-file PATH` with the new token on the first line of a file only root can read. The service takes the bot's messages and button taps; other programs may send through the same bot, but must not read its updates (`getUpdates` or a webhook).
+
+### The phone-call account
+
+Only with [phone calls](voice.md). The login is kept in `/var/lib/djisimbox/telegram-session.json`. The file is a complete login of the account: keep it private, never copy it to another machine, and do not use the same file in two places at once. The box shows up in the account's active sessions in Telegram as `djisimbox`; ending that session there logs the box out.
 
 To sign in again or switch to another account, stop the service, delete the session file, and run the guide:
 
@@ -69,7 +73,7 @@ After successful delivery, `queue.Messages` should return to `0`. Check status a
 
 - **Modem missing:** Run `sudo mmcli -L`. Check power and the USB data cable on USB1 if the list is empty.
 - **No SMS on the modem:** Use the number from `mmcli -L` in `sudo mmcli -m MODEM_ID` and `sudo mmcli -m MODEM_ID --messaging-list-sms`. Check that the SIM is ready and registered. If a new SMS still does not appear, test the SIM in a phone.
-- **SMS present, but no Telegram notification:** Check status and logs, Wi-Fi access to Telegram, the configured ICCID and user ID, and that the recipient is a contact of the account. `account is not logged in` in the log means the session ended: [sign in again](#the-telegram-account). `rate limited` means Telegram asked the account to wait; delivery resumes on its own. After fixing the issue, check the configuration, restart the service, and send another test SMS.
+- **SMS present, but no Telegram notification:** Check status and logs, Wi-Fi access to Telegram, the configured ICCID and user ID, and that the recipient has written to the bot. `Telegram destination requires attention` in the log means Telegram refused that chat, often because the person never wrote to the bot or blocked it. `rate limited` means Telegram asked the bot to wait; delivery resumes on its own. After fixing the issue, check the configuration, restart the service, and send another test SMS.
 - **Cellular interface protection fails:** Confirm systemd-networkd is active and the modem's USB identity is `2c7c:0125`, then run the install command again. Other hardware or network managers need their own interface protection setup.
 - **SMS works, but call alerts do not:** The installer does not configure voice or VoLTE. Call alerts require a real incoming-call test with each SIM, firmware, and carrier combination.
 - **Alerts arrive, but calls do not ring on Telegram:** see the [phone calls check](voice.md#check).

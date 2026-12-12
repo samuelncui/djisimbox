@@ -2,7 +2,9 @@
 
 **English** · [简体中文](voice.zh-CN.md)
 
-With call audio installed, djisimbox works as a phone gateway: calls to the SIM ring on your Telegram, and you can call out and send SMS from the SIM by messaging the gateway account. Calls go through the same Telegram account that sends your notifications; the official Telegram app shows them like any Telegram call, with the system call screen on iPhone.
+With call audio installed and a phone-call account set up, djisimbox works as a phone gateway: calls to the SIM ring on your Telegram, and you can call out from the SIM with the bot's buttons and commands. Bots cannot place Telegram calls, so the calls come from a separate, dedicated Telegram account (the phone-call account); the bot keeps sending the notices and takes the commands. The official Telegram app shows the calls like any Telegram call, with the system call screen on iPhone.
+
+To set it up, run `sudo djisimbox setup` and answer yes to phone calls; see [install](install.md#prepare) for the account it needs.
 
 The modem's firmware removes the standard commands that route call audio over USB. The `--voice` option installs the missing piece: djisimbox loads a set of runtime files into each modem, after which the board exchanges call audio with the modem through a USB sound card (8 kHz mono).
 
@@ -10,37 +12,37 @@ Status: the audio path (firmware `QDC507GLEFM21_01.001.01.005`, Orange Pi Zero 2
 
 ## How calls work
 
-**Incoming call.** The text notice comes first, with the caller's number, the SIM and the time. Then the gateway account calls the first recipient of that SIM on Telegram.
+**Incoming call.** The bot's text notice comes first, with the caller's number, the SIM and the time. Then the phone-call account calls the first person among that SIM's recipients on Telegram.
 
 - Answer: djisimbox answers the SIM call and connects the audio.
 - Decline: the SIM call is hung up, so the caller hears it end.
 - No answer: the SIM call keeps ringing for the caller; when they hang up, the Telegram call stops.
 
-After every call a call log message follows: answered (with duration), missed, declined or failed, with the number and the SIM.
+While a call is connected, the bot shows a keypad: tap a key to send its tone, for menus, or Hang up to end the call. After every call the bot sends a call log message: answered (with duration), missed, declined or failed, with the number and the SIM.
 
-**Commands.** Send these to the gateway account in Telegram. Only recipients configured for a SIM can use them; messages and calls from anyone else are ignored.
+**Buttons and commands.** Notices and call logs that name a number carry two buttons: Call back, and Reply by SMS, which asks for the text. The commands are also in the menu next to the bot's input field. Only recipients configured for a SIM can use them; messages, taps and calls from anyone else are ignored.
 
 | Command | What happens |
 | --- | --- |
-| `/call NUMBER`, or just the number | The gateway calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up |
-| Call the gateway account on Telegram | It calls back your last caller |
-| Digits during a call | Keypad tones, for menus |
-| `/hangup` | Ends the current call |
-| `/sms NUMBER TEXT` | Sends an SMS and replies with the result |
+| `/call NUMBER`, or just the number | The phone-call account calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up |
 | Share a contact from your address book | Same as `/call` with its number |
-| Reply to an SMS notice, call notice or call log | Reply `/call` to call that number back, or any other text to send it to that number as an SMS, from the same SIM |
+| Reply to a notice or call log | Reply `/call` to call that number back, or any other text to send it to that number as an SMS, from the same SIM |
+| Call the phone-call account on Telegram | It calls back your last caller |
+| Digits during a call | Keypad tones, like the keypad's buttons |
+| `/hangup` | Ends the current call |
+| `/sms NUMBER TEXT` | Sends an SMS and replies with the result; works without phone calls too |
 
 With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last digits of its ICCID right after the command, for example `/call @5678 +6591234567` or `/sms @5678 +6591234567 On my way`. Any other message gets the list of commands.
 
 ## Limits
 
 - One call at a time, the most a Telegram account can hold. Another incoming call during a call gets only its text notice.
-- The Telegram call screen shows the gateway account, not the caller's number; the notice and the call log carry the number.
+- The Telegram call screen shows the phone-call account, not the caller's number; the notice and the call log carry the number.
 - When an iPhone's region is set to China, the Telegram app does not use the system call screen.
 - Telegram calls cannot go through a proxy: the board needs direct access to Telegram, including UDP.
 - Audio is 8 kHz, like an ordinary phone call.
 - When a modem restarts or is plugged in, the service restarts to rebuild its queue, which ends a call in progress on any modem.
-- Telegram watches accounts that use unofficial clients; keep the gateway account dedicated to the box.
+- Telegram watches accounts that use unofficial clients; keep the phone-call account dedicated to the box.
 
 ## Prerequisite: unlock each modem once
 

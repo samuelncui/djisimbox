@@ -15,12 +15,16 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
 const (
+	tokenAttempts   = 3
+	maxTokenFile    = 1024
 	apiAttempts     = 3
 	loginAttempts   = 3
 	pollInterval    = 2 * time.Second
@@ -40,7 +44,9 @@ type Options struct {
 	SecretsFile string
 	// SessionFile overrides the session path of a new configuration, like SecretsFile.
 	SessionFile string
-	// APIFile names a file with TG_API_ID=... and TG_API_HASH=... lines.
+	// TokenFile names a file whose first line is the bot token.
+	TokenFile string
+	// APIFile names a file with TG_API_ID=... and TG_API_HASH=... lines; it sets up phone calls.
 	APIFile string
 	// Routes are "SIM=USERS" entries: SIM is an ICCID, a phone number or "all"; USERS is a comma-separated user ID list or "-".
 	Routes []string
@@ -50,11 +56,16 @@ type Options struct {
 	ServiceConfig string
 }
 
-// Account is the part of the Telegram account the guide needs.
+// Bot is the part of the Telegram bot the guide needs.
+type Bot interface {
+	Me(ctx context.Context) (string, error)
+	RecentChats(ctx context.Context) ([]telegram.Chat, error)
+}
+
+// Account is the part of the phone-call account the guide needs.
 type Account interface {
 	Me(ctx context.Context) (string, error)
 	Login(ctx context.Context, prompts telegram.Prompts) (string, error)
-	Contacts(ctx context.Context) ([]telegram.Chat, error)
 }
 
 // Env carries the guide's inputs, outputs and side effects so tests can replace them.
@@ -62,10 +73,13 @@ type Env struct {
 	In         io.Reader
 	Out        io.Writer
 	Devices    func(ctx context.Context) ([]modem.Device, error)
+	NewBot     func(token string) (Bot, error)
 	NewAccount func(creds telegram.Credentials, sessionFile string) (Account, error)
-	// ServiceInstalled reports whether the systemd unit exists; StartService enables and restarts it.
+	// ServiceInstalled reports whether the systemd unit exists; StartService enables and
+	// restarts it, StopService stops it.
 	ServiceInstalled func(ctx context.Context) bool
 	StartService     func(ctx context.Context) error
+	StopService      func(ctx context.Context) error
 	// Wait sleeps for d or until ctx ends; nil uses a real timer.
 	Wait func(ctx context.Context, d time.Duration) error
 }
@@ -78,6 +92,8 @@ type session struct {
 	t    *texts
 	// currentRoutes are the saved routes being edited.
 	currentRoutes []config.Route
+	// stopped is set while the guide holds the service stopped, so the bot's chats can be read.
+	stopped bool
 }
 
 type sim struct {
@@ -116,8 +132,16 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	next.Language = language
 	s.currentRoutes = next.Routes
 
-	// Sign in the account that will deliver notifications.
-	account, accountName, err := s.chooseAccount(next)
+	// While the guide reads the bot's chats it holds the service stopped; start it
+	// again however the guide ends.
+	defer s.resumeService()
+
+	// The bot delivers notifications; the optional account places phone calls.
+	bot, botName, err := s.chooseBot(next)
+	if err != nil {
+		return err
+	}
+	accountName, err := s.choosePhone(next)
 	if err != nil {
 		return err
 	}
@@ -131,7 +155,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	if err != nil {
 		return err
 	}
-	names, err := s.askRecipients(account, sims, p)
+	names, err := s.askRecipients(bot, sims, p)
 	if err != nil {
 		return err
 	}
@@ -143,7 +167,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	}
 
 	// Confirm what will be written.
-	s.summarize(next, accountName, sims, names)
+	s.summarize(next, botName, accountName, sims, names)
 	if !opts.Yes {
 		save, err := s.confirm(s.t.askSave, true)
 		if err != nil {
@@ -178,10 +202,11 @@ func Run(ctx context.Context, opts Options, env Env) error {
 
 // updateService enables and restarts the service, but only when the saved file is the one it reads.
 func (s *session) updateService() error {
-	if filepath.Clean(s.opts.ConfigPath) != filepath.Clean(s.opts.ServiceConfig) {
+	if !s.ownsService() {
 		s.say(s.t.serviceNotChanged, s.opts.ConfigPath)
 		return nil
 	}
+	s.stopped = false
 
 	// Cancellation must not abandon a half-applied change, so use a fresh bounded context.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), serviceTimeout)
@@ -196,6 +221,42 @@ func (s *session) updateService() error {
 	}
 	s.say("%s", s.t.serviceStarted)
 	return nil
+}
+
+// ownsService reports whether the guide edits the file the service reads.
+func (s *session) ownsService() bool {
+	return filepath.Clean(s.opts.ConfigPath) == filepath.Clean(s.opts.ServiceConfig)
+}
+
+// pauseService stops the running service, whose bot would otherwise take the
+// messages the guide lists chats from.
+func (s *session) pauseService() {
+	if s.stopped || !s.ownsService() || s.env.StopService == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), serviceTimeout)
+	defer cancel()
+	if !s.env.ServiceInstalled(ctx) {
+		return
+	}
+	if err := s.env.StopService(ctx); err != nil {
+		return // The list may then come up empty; IDs can still be typed.
+	}
+	s.stopped = true
+	s.say("%s", s.t.servicePaused)
+}
+
+// resumeService starts the service the guide stopped when nothing else did.
+func (s *session) resumeService() {
+	if !s.stopped {
+		return
+	}
+	s.stopped = false
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), serviceTimeout)
+	defer cancel()
+	if err := s.env.StartService(ctx); err != nil {
+		s.say("%s: %v", s.t.restartFailed, err)
+	}
 }
 
 func wait(ctx context.Context, d time.Duration) error {
@@ -282,22 +343,150 @@ func (s *session) startingPoint(existing *config.Config, loadErr error) (*config
 		fresh.SessionFile = s.opts.SessionFile
 	}
 
-	// Keep the API settings when the old secrets file is still valid.
-	fresh.Account = savedCredentials(fresh.SecretsFile)
+	// Keep the bot token and API settings when the old secrets file still has them.
+	fresh.BotToken, fresh.Account = savedSecrets(fresh.SecretsFile)
 	return fresh, nil
 }
 
-// savedCredentials returns the API settings of a valid secrets file, or none.
-func savedCredentials(path string) telegram.Credentials {
+// savedSecrets returns the bot token and API settings of a secrets file, each only
+// when valid. A secrets file of the earlier account-only format still gives its API settings.
+func savedSecrets(path string) (string, telegram.Credentials) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) > 1<<20 {
-		return telegram.Credentials{}
+		return "", telegram.Credentials{}
 	}
-	parsed, err := config.Parse([]byte(fmt.Sprintf("version: %d\n", config.Version)), data)
+	var parsed struct {
+		Telegram struct {
+			BotToken string `yaml:"bot_token"`
+			APIID    int    `yaml:"api_id"`
+			APIHash  string `yaml:"api_hash"`
+		} `yaml:"telegram"`
+	}
+	if yaml.Unmarshal(data, &parsed) != nil {
+		return "", telegram.Credentials{}
+	}
+	token := parsed.Telegram.BotToken
+	if !config.ValidBotToken(token) {
+		token = ""
+	}
+	account := telegram.Credentials{APIID: parsed.Telegram.APIID, APIHash: parsed.Telegram.APIHash}
+	if !config.ValidCredentials(account) {
+		account = telegram.Credentials{}
+	}
+	return token, account
+}
+
+// chooseBot settles the bot token: from --token-file, else the saved one, else a prompt.
+// It returns the bot and its username.
+func (s *session) chooseBot(next *config.Config) (Bot, string, error) {
+	// A token from the command line wins over the saved one and is never re-prompted.
+	token, err := providedToken(s.opts.TokenFile)
 	if err != nil {
-		return telegram.Credentials{}
+		return nil, "", err
 	}
-	return parsed.Account
+	if token != "" {
+		bot, username, err := s.verify(token)
+		if unreachable(err) {
+			return nil, "", errors.New(errUnreachable)
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("bot token from the token file: %w", err)
+		}
+		next.BotToken = token
+		s.say(s.t.botReady, username)
+		return bot, username, nil
+	}
+
+	// Keep the saved bot; --token-file changes it.
+	if next.BotToken != "" {
+		if bot, err := s.env.NewBot(next.BotToken); err == nil {
+			username, _ := bot.Me(s.ctx)
+			s.say(s.t.botReady, username)
+			return bot, username, nil
+		}
+	}
+	if s.opts.Yes {
+		return nil, "", errors.New("no bot token available; use --token-file PATH")
+	}
+
+	// Ask for a new token a few times.
+	for range tokenAttempts {
+		s.say("%s", s.t.askToken)
+		token, err := s.secret()
+		if err != nil {
+			return nil, "", err
+		}
+		if !config.ValidBotToken(token) {
+			s.say("%s", s.t.badToken)
+			continue
+		}
+		for {
+			bot, username, err := s.verify(token)
+			if err == nil {
+				next.BotToken = token
+				s.say(s.t.botReady, username)
+				return bot, username, nil
+			}
+			if !unreachable(err) {
+				s.say(s.t.tokenRejected, err)
+				break
+			}
+			if err := s.retryUnreachable(); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	return nil, "", errors.New(s.t.tooManyTokens)
+}
+
+// verify checks the token format and asks Telegram who owns it. Its errors never contain the token.
+func (s *session) verify(token string) (Bot, string, error) {
+	if !config.ValidBotToken(token) {
+		return nil, "", errors.New("not a valid bot token")
+	}
+	bot, err := s.env.NewBot(token)
+	if err != nil {
+		return nil, "", err
+	}
+	username, err := bot.Me(s.ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	return bot, username, nil
+}
+
+// providedToken reads the token from the first line of path; it returns "" when no file is given.
+func providedToken(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open token file: %w", err)
+	}
+	defer file.Close()
+	line, err := bufio.NewReader(io.LimitReader(file, maxTokenFile)).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read token file: %w", err)
+	}
+	return strings.TrimSpace(line), nil
+}
+
+// choosePhone decides whether phone calls are set up, signing their account in when
+// they are. It returns the account's name, or "" without phone calls. --api-file
+// sets them up; saved settings are kept; otherwise the guide asks.
+func (s *session) choosePhone(next *config.Config) (string, error) {
+	if s.opts.APIFile == "" && !next.Calls() {
+		if s.opts.Yes {
+			return "", nil
+		}
+		want, err := s.confirm(s.t.askCalls, false)
+		if err != nil || !want {
+			return "", err
+		}
+	}
+	_, name, err := s.chooseAccount(next)
+	return name, err
 }
 
 // chooseAccount settles the API application and makes sure the account is signed in.
@@ -547,7 +736,7 @@ func (s *session) simLabel(number, iccid string) string {
 
 // askRecipients prompts for every connected SIM that the options did not settle.
 // It returns the chat names seen, for display.
-func (s *session) askRecipients(account Account, sims []sim, p *plan) (map[int64]string, error) {
+func (s *session) askRecipients(bot Bot, sims []sim, p *plan) (map[int64]string, error) {
 	// Only list chats when someone has to choose from them.
 	var pending []sim
 	for _, item := range sims {
@@ -559,15 +748,16 @@ func (s *session) askRecipients(account Account, sims []sim, p *plan) (map[int64
 	if s.opts.Yes || len(pending) == 0 {
 		return names, nil
 	}
+	s.pauseService()
 	list := &chatList{}
-	s.refreshChats(account, list)
+	s.refreshChats(bot, list)
 	for _, item := range list.chats {
 		names[item.ID] = item.Name
 	}
 
 	// Ask per SIM.
 	for _, item := range pending {
-		recipients, decided, err := s.askSIM(account, item, list)
+		recipients, decided, err := s.askSIM(bot, item, list)
 		if err != nil {
 			return nil, err
 		}
@@ -583,9 +773,9 @@ type chatList struct {
 	failed bool
 }
 
-// refreshChats loads and prints the account's contacts; a failure only disables the list.
-func (s *session) refreshChats(account Account, list *chatList) {
-	chats, err := account.Contacts(s.ctx)
+// refreshChats loads and prints the bot's recent chats; a failure only disables the list.
+func (s *session) refreshChats(bot Bot, list *chatList) {
+	chats, err := bot.RecentChats(s.ctx)
 	list.chats, list.failed = chats, err != nil
 	switch {
 	case list.failed:
@@ -608,7 +798,7 @@ func chatLabel(chat telegram.Chat) string {
 }
 
 // askSIM returns the recipients for one SIM; decided is false when the current state stays as it is.
-func (s *session) askSIM(account Account, item sim, list *chatList) (recipients []string, decided bool, err error) {
+func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []string, decided bool, err error) {
 	cfgRoute := s.currentRoute(item.ICCID)
 	for {
 		// Show the SIM and its current recipients.
@@ -630,7 +820,7 @@ func (s *session) askSIM(account Account, item sim, list *chatList) (recipients 
 		case line == "" && cfgRoute != nil:
 			return nil, false, nil
 		case line == "" && len(list.chats) == 0 && !list.failed:
-			s.refreshChats(account, list)
+			s.refreshChats(bot, list)
 		case line == "":
 			return nil, false, nil
 		case line == "-":

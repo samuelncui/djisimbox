@@ -120,23 +120,44 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		}
 		results <- err
 	}()
-	account := telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
-	calls := gateway.New(cfg, inbox, gateway.TelegramAccount{Account: account},
+	bot, err := telegram.NewBot(cfg.BotToken, nil)
+	if err != nil {
+		return err
+	}
+	chat := gateway.Chat(bot)
+	jobs := []func(context.Context) error{}
+
+	// Phone calls need the user account; without it the bot still serves SMS commands.
+	var phone gateway.Phone
+	var account *telegram.Account
+	if cfg.Calls() {
+		account = telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
+		phone = gateway.TelegramAccount{Account: account}
+	}
+	calls := gateway.New(cfg, inbox, phone, chat,
 		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
 			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, app.NoticeSent(pending), logger)
-	account.OnMessage(calls.Message)
-	account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
-		if calls.Callback(gateway.IncomingCallback(in)) {
-			return
-		}
-		// Not a recipient, or another call is in progress; the update loop must not wait.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = in.Reject(ctx)
-		}()
+	jobs = append(jobs, func(ctx context.Context) error {
+		setCommands(ctx, bot, calls.Commands(), logger)
+		return bot.Poll(ctx, calls.Message, calls.Press)
 	})
-	go func() { results <- app.Run(ctx, cfg, pending, inbox, account, calls, logger) }()
+	var forward app.Calls
+	if account != nil {
+		account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
+			if calls.Callback(gateway.IncomingCallback(in)) {
+				return
+			}
+			// Not a recipient, or another call is in progress; the update loop must not wait.
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = in.Reject(ctx)
+			}()
+		})
+		jobs = append(jobs, account.Run, calls.Run)
+		forward = calls
+	}
+	go func() { results <- app.Run(ctx, cfg, pending, inbox, bot, forward, logger, jobs...) }()
 	first := <-results
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -149,6 +170,16 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		return nil
 	}
 	return errors.Join(first, second)
+}
+
+// setCommands fills the bot's command menu; the menu is a convenience, so a failure
+// is only logged.
+func setCommands(ctx context.Context, bot *telegram.Bot, commands []telegram.Command, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := bot.SetCommands(ctx, commands); err != nil {
+		logger.Warn("bot command menu not set", "error", err)
+	}
 }
 
 func printStatus(ctx context.Context, dir string) error {

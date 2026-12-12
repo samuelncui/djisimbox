@@ -1,9 +1,9 @@
-// Package gateway connects the SIM's phone calls to the recipient's Telegram. A
-// ringing SIM rings the recipient through the gateway account; a recipient can
-// also have the gateway dial out, call back the last caller, send tones and SMS.
-// Once both sides are connected, call audio is bridged between the modem's sound
-// card and the Telegram call. One call is handled at a time, the most a Telegram
-// account can hold.
+// Package gateway connects the SIM's phone calls to the recipient's Telegram and
+// takes the recipient's commands and button taps from the bot. A ringing SIM rings
+// the recipient through the phone-call account; a recipient can also have the
+// gateway dial out, call back the last caller, send tones and SMS. Once both sides
+// are connected, call audio is bridged between the modem's sound card and the
+// Telegram call. One call is handled at a time, the most a Telegram account can hold.
 package gateway
 
 import (
@@ -37,17 +37,23 @@ type Modem interface {
 	SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string) error
 }
 
-// Telegram is the gateway account.
-type Telegram interface {
+// Phone is the Telegram user account that places and takes calls.
+type Phone interface {
 	// Ring calls a user and returns once the call is answered and connected. When the
 	// user declines, the error is a *tgcalls.DiscardedError. Canceling ctx withdraws the call.
 	Ring(ctx context.Context, user int64) (Peer, error)
 	// EndCall hangs up the current Telegram call.
 	EndCall(ctx context.Context) error
-	Send(ctx context.Context, chatID, text string) (int64, error)
-	// Replied reads the SIM and number of the account's notice or call record with
-	// this message ID; it is empty for any other message.
-	Replied(ctx context.Context, id int) (telegram.Header, error)
+}
+
+// Chat is the bot, which talks to the recipients (telegram.Bot).
+type Chat interface {
+	Send(ctx context.Context, chatID, text string, keyboard telegram.Keyboard) (int64, error)
+	// Prompt asks for text that comes back as a reply to the prompt.
+	Prompt(ctx context.Context, chatID, text string) (int64, error)
+	ClearKeyboard(ctx context.Context, chatID string, messageID int64) error
+	// Answer acknowledges a button press, showing text briefly when it is not empty.
+	Answer(ctx context.Context, pressID, text string) error
 }
 
 // Peer is a connected Telegram call carrying Opus audio.
@@ -124,10 +130,12 @@ type session struct {
 
 // Gateway forwards calls; Run handles them one at a time.
 type Gateway struct {
-	cfg      *config.Config
-	modem    Modem
-	telegram Telegram
-	audio    Audio
+	cfg   *config.Config
+	modem Modem
+	// phone is nil when no account for phone calls is set up.
+	phone Phone
+	chat  Chat
+	audio Audio
 	// noticeSent reports whether the text notice with a queue ID was delivered.
 	noticeSent func(id int64) bool
 	log        *slog.Logger
@@ -151,9 +159,11 @@ type Gateway struct {
 	answerWait   time.Duration
 }
 
-// New builds a gateway; noticeSent reports whether a queued text notice was delivered.
-func New(cfg *config.Config, m Modem, tg Telegram, audio Audio, noticeSent func(int64) bool, logger *slog.Logger) *Gateway {
-	return &Gateway{cfg: cfg, modem: m, telegram: tg, audio: audio, noticeSent: noticeSent, log: logger,
+// New builds a gateway; phone is nil when phone calls are not set up, which leaves
+// the commands that need no call. noticeSent reports whether a queued text notice
+// was delivered.
+func New(cfg *config.Config, m Modem, phone Phone, chat Chat, audio Audio, noticeSent func(int64) bool, logger *slog.Logger) *Gateway {
+	return &Gateway{cfg: cfg, modem: m, phone: phone, chat: chat, audio: audio, noticeSent: noticeSent, log: logger,
 		requests: make(chan job), callers: map[int64]caller{}, prepared: map[dbus.ObjectPath]string{},
 		prepareEvery: 15 * time.Second, noticeWait: 2 * time.Second, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 5 * time.Second}
@@ -189,7 +199,9 @@ func (g *Gateway) Callback(c Callback) bool {
 // Run handles calls until ctx ends, and keeps the voice runtime loaded in every modem.
 func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()
-	g.tasks.Go(func() { g.keepPrepared(ctx) })
+	if g.phone != nil {
+		g.tasks.Go(func() { g.keepPrepared(ctx) })
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -293,7 +305,7 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 	}
 	g.log.Info("incoming call: answered on Telegram", "modem", call.Modem)
 	defer g.endTelegram(ctx)
-	record.Duration, record.Outcome = g.connect(ctx, call, path, peer)
+	record.Duration, record.Outcome = g.connect(ctx, call, path, peer, ring.Label)
 }
 
 // outgoing rings the user first, and dials the number once they answer.
@@ -305,7 +317,7 @@ func (g *Gateway) outgoing(ctx context.Context, d dial) {
 	}
 	g.log.Info("outgoing call: ringing the recipient on Telegram", "modem", device.Path)
 	ringCtx, stop := context.WithTimeout(ctx, g.ringTimeout)
-	peer, err := g.telegram.Ring(ringCtx, d.user)
+	peer, err := g.phone.Ring(ringCtx, d.user)
 	stop()
 	if err != nil {
 		g.log.Info("outgoing call canceled: Telegram call not answered", "error", err)
@@ -389,6 +401,7 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 		return
 	}
 	g.log.Info("outgoing call connected", "modem", device.Path, "sound_card", path.Card)
+	defer g.keypad(ctx, g.activeUser(), record.Label, number)()
 	start := time.Now()
 	reason, stats := g.bridge(ctx, line, peer, callPath)
 	record.Duration, record.Outcome = time.Since(start), telegram.Answered
@@ -446,7 +459,7 @@ func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Pee
 			}
 		}
 	}()
-	peer, err := g.telegram.Ring(ringCtx, user)
+	peer, err := g.phone.Ring(ringCtx, user)
 	stop()
 	<-watching
 
@@ -475,8 +488,9 @@ func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Pee
 	return nil, telegram.Missed
 }
 
-// connect answers the SIM call and bridges audio until either side hangs up.
-func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Path, peer Peer) (time.Duration, telegram.Outcome) {
+// connect answers the SIM call and bridges audio until either side hangs up; label
+// names the SIM on the keypad shown meanwhile.
+func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Path, peer Peer, label string) (time.Duration, telegram.Outcome) {
 	defer g.hangup(ctx, call)
 	if err := g.modem.Accept(ctx, call.Path); err != nil {
 		g.log.Warn("answer SIM call failed", "modem", call.Modem, "error", err)
@@ -493,6 +507,7 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 		return 0, telegram.Failed
 	}
 	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
+	defer g.keypad(ctx, g.activeUser(), label, call.Sender)()
 	start := time.Now()
 	reason, stats := g.bridge(ctx, line, peer, call.Path)
 	duration := time.Since(start)
@@ -559,7 +574,7 @@ func (g *Gateway) hangup(ctx context.Context, call modem.Message) {
 func (g *Gateway) endTelegram(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := g.telegram.EndCall(ctx); err != nil {
+	if err := g.phone.EndCall(ctx); err != nil {
 		g.log.Warn("hang up Telegram call failed", "error", err)
 	}
 }
@@ -568,13 +583,36 @@ func (g *Gateway) sendRecord(ctx context.Context, user int64, record telegram.Ca
 	if user == 0 {
 		return
 	}
-	g.send(ctx, user, telegram.FormatCallRecord(record))
+	text := telegram.FormatCallRecord(record)
+	g.sendWith(ctx, user, text, telegram.NoticeKeyboard(g.cfg.Language, text, true))
 }
 
 func (g *Gateway) send(ctx context.Context, user int64, text string) {
+	g.sendWith(ctx, user, text, nil)
+}
+
+func (g *Gateway) sendWith(ctx context.Context, user int64, text string, keyboard telegram.Keyboard) int64 {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if _, err := g.telegram.Send(ctx, strconv.FormatInt(user, 10), text); err != nil {
+	id, err := g.chat.Send(ctx, strconv.FormatInt(user, 10), text, keyboard)
+	if err != nil {
 		g.log.Warn("reply not sent", "error", err)
+	}
+	return id
+}
+
+// keypad shows the keypad and a hang-up button while a call is connected; the
+// returned function takes them away again.
+func (g *Gateway) keypad(ctx context.Context, user int64, label, number string) func() {
+	id := g.sendWith(ctx, user, telegram.FormatInCall(g.cfg.Language, label, number), telegram.Keypad(g.cfg.Language))
+	return func() {
+		if id == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := g.chat.ClearKeyboard(ctx, strconv.FormatInt(user, 10), id); err != nil {
+			g.log.Debug("keypad not removed", "error", err)
+		}
 	}
 }

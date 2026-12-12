@@ -223,11 +223,12 @@ printf '%s\\n' "$SETUP_MODE" "$OPT_LANG"; printf '[%s]\\n' "${{SETUP_ARGS[@]}}"
 """)
 
     def test_parse_accepts_forms_and_keeps_route_order(self):
-        result = self.parse("--language=en", "--route", "all=1,2", "--api-file", "/t", "--route=+86138=-", "--yes")
+        result = self.parse("--language=en", "--route", "all=1,2", "--token-file", "/b", "--api-file", "/t",
+                            "--route=+86138=-", "--token-file=/c", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
-            "force", "en", "[--language=en]", "[--route]", "[all=1,2]", "[--api-file]", "[/t]",
-            "[--route=+86138=-]", "[--yes]"])
+            "force", "en", "[--language=en]", "[--route]", "[all=1,2]", "[--token-file]", "[/b]", "[--api-file]", "[/t]",
+            "[--route=+86138=-]", "[--token-file=/c]", "[--yes]"])
 
     def test_parse_modes(self):
         self.assertEqual(self.parse().stdout.splitlines()[0], "auto")
@@ -386,7 +387,7 @@ printf 'START=%s\\n' "$START"
         self.assertIn("DJISIMBOX_VERSION=vX.Y.Z", result.stdout)
         self.assertIn("sudo djisimbox setup", result.stdout)
         self.assertNotIn("BOT_TOKEN", result.stdout)
-        for option in ["-- --setup", "--no-setup", "--api-file", "--route", "--yes", "--voice"]:
+        for option in ["-- --setup", "--no-setup", "--token-file", "--api-file", "--route", "--yes", "--voice"]:
             self.assertIn(option, result.stdout)
         self.assertFalse(marker.exists())
 

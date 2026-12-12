@@ -48,50 +48,6 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestSentMessageID(t *testing.T) {
-	if id := sentMessageID(&tg.UpdateShortSentMessage{ID: 42}); id != 42 {
-		t.Fatalf("short result: %d", id)
-	}
-	full := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{}, &tg.UpdateMessageID{ID: 7}}}
-	if id := sentMessageID(full); id != 7 {
-		t.Fatalf("full result: %d", id)
-	}
-	if id := sentMessageID(&tg.UpdatesTooLong{}); id != 0 {
-		t.Fatalf("unknown result: %d", id)
-	}
-}
-
-// TestSendRejectsLocally checks inputs are refused before any connection is needed.
-func TestSendRejectsLocally(t *testing.T) {
-	account := NewAccount(Credentials{APIID: 1, APIHash: "x"}, t.TempDir()+"/session.json", nil)
-	for _, test := range []struct{ chat, text string }{
-		{"-100123", "hi"},
-		{"007", "hi"},
-		{"abc", "hi"},
-		{"123", ""},
-		{"123", "\xff"},
-		{"123", strings.Repeat("a", MaxTextUnits+1)},
-	} {
-		_, err := account.Send(context.Background(), test.chat, test.text)
-		var failure *Error
-		if !errors.As(err, &failure) || !failure.Permanent {
-			t.Fatalf("Send(%q, %d bytes) = %v, want a permanent local error", test.chat, len(test.text), err)
-		}
-	}
-}
-
-// TestSendWaitsForConnection: without Run, a valid send gives up with a retryable error.
-func TestSendWaitsForConnection(t *testing.T) {
-	account := NewAccount(Credentials{APIID: 1, APIHash: "x"}, t.TempDir()+"/session.json", nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, err := account.Send(ctx, "123", "hi")
-	var failure *Error
-	if !errors.As(err, &failure) || failure.Permanent || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v", err)
-	}
-}
-
 func TestDisplayName(t *testing.T) {
 	for _, test := range []struct {
 		user tg.User
@@ -103,33 +59,6 @@ func TestDisplayName(t *testing.T) {
 	} {
 		if got := displayName(&test.user); got != test.want {
 			t.Fatalf("displayName = %q, want %q", got, test.want)
-		}
-	}
-}
-
-func TestIncomingMessage(t *testing.T) {
-	bob := &tg.PeerUser{UserID: 700000001}
-	reply := &tg.MessageReplyHeader{}
-	reply.SetReplyToMsgID(42)
-	for _, test := range []struct {
-		name    string
-		message tg.MessageClass
-		want    Incoming
-		ok      bool
-	}{
-		{"private message", &tg.Message{PeerID: bob, Message: "/call +6591234567"},
-			Incoming{From: 700000001, Text: "/call +6591234567"}, true},
-		{"shared contact", &tg.Message{PeerID: bob, Media: &tg.MessageMediaContact{PhoneNumber: "+65 9123 4567"}},
-			Incoming{From: 700000001, Contact: "+65 9123 4567"}, true},
-		{"reply", &tg.Message{PeerID: bob, Message: "ok", ReplyTo: reply},
-			Incoming{From: 700000001, Text: "ok", ReplyTo: 42}, true},
-		{"our own message", &tg.Message{Out: true, PeerID: bob, Message: "hi"}, Incoming{}, false},
-		{"group message", &tg.Message{PeerID: &tg.PeerChat{ChatID: 5}, Message: "hi"}, Incoming{}, false},
-		{"service message", &tg.MessageService{PeerID: bob}, Incoming{}, false},
-	} {
-		got, ok := incomingMessage(test.message)
-		if got != test.want || ok != test.ok {
-			t.Errorf("%s: got %+v %v", test.name, got, ok)
 		}
 	}
 }

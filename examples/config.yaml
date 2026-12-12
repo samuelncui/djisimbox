@@ -12,13 +12,14 @@ routes:
   - iccid: "89000000000000000001"
     # Optional label shown in notifications. When omitted, the SIM's own phone number is shown.
     # name: Work phone
-    # Telegram user IDs of the account's contacts who receive this SIM's notifications.
+    # Telegram chats the bot sends this SIM's notifications to: a user ID, or a group's
+    # negative chat ID. Users listed here can also use the bot's commands and buttons.
     recipients:
       - "123456789"
 
 # Optional settings, shown with their defaults:
 # secrets_file: /etc/djisimbox/secrets.yaml
-# session_file: /var/lib/djisimbox/telegram-session.json  # the account's login, written by setup
+# session_file: /var/lib/djisimbox/telegram-session.json  # the phone-call account's login, written by setup
 # max_pending: 10000     # notifications kept in memory, including held ones
 # max_bytes: 16777216    # memory budget for those notifications (16 MiB)
 # runtime_dir: /run/djisimbox

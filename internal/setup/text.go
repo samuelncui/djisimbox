@@ -6,6 +6,15 @@ import "github.com/samuelncui/djisimbox/internal/config"
 type texts struct {
 	badConfig           string
 	startNew            string
+	askToken            string
+	badToken            string
+	tokenRejected       string
+	tooManyTokens       string
+	botReady            string
+	askCalls            string
+	servicePaused       string
+	summaryBot          string
+	callsOff            string
 	askAPIID            string
 	askAPIHash          string
 	badAPI              string
@@ -53,12 +62,21 @@ type texts struct {
 
 var texts_en = texts{
 	badConfig:           "The existing configuration cannot be used: %v",
-	startNew:            "Start a new configuration instead? The saved Telegram API settings are kept. [y/N]",
+	startNew:            "Start a new configuration instead? The saved bot token and Telegram API settings are kept. [y/N]",
+	askToken:            "Paste the bot token from @BotFather (typing is hidden). The bot sends notifications and takes commands:",
+	badToken:            "That does not look like a bot token. Try again.",
+	tokenRejected:       "Telegram did not accept that token (%v). Try again.",
+	tooManyTokens:       "no valid bot token after 3 attempts",
+	botReady:            "Bot verified: @%s",
+	askCalls:            "Set up phone calls too? They need a separate Telegram account that places the calls. [y/N]",
+	servicePaused:       "The service is stopped while the guide reads the bot's chats; it starts again at the end.",
+	summaryBot:          "Bot: @%s",
+	callsOff:            "not set up",
 	askAPIID:            "api_id of the gateway account's API application (https://my.telegram.org, API development tools):",
 	askAPIHash:          "api_hash (typing is hidden):",
 	badAPI:              "The api_id must be a number and the api_hash 32 hexadecimal characters. Try again.",
 	tooManyAPI:          "no valid api_id and api_hash after 3 attempts",
-	needLogin:           "Sign in the gateway account. Use a dedicated Telegram account: notifications and calls come from it.",
+	needLogin:           "Sign in the phone-call account. Use a dedicated Telegram account: the calls come from it.",
 	askPhone:            "Phone number with country code, such as +6581234567:",
 	askCode:             "Login code (%s):",
 	codeSentApp:         "sent to the Telegram app where this account is signed in",
@@ -72,9 +90,9 @@ var texts_en = texts{
 	simsFound:           "SIM cards found:",
 	numberUnknown:       "number unknown",
 	simLabel:            "%s (ICCID ending %s)",
-	chatsHeader:         "Contacts of the account:",
-	chatsEmpty:          "The account has no contacts yet. Add each recipient as a contact in Telegram, then press Enter to refresh, or type a user ID.",
-	chatsFailed:         "Contacts cannot be listed. Type user IDs instead.",
+	chatsHeader:         "Recent chats with the bot:",
+	chatsEmpty:          "No chats yet. Ask each recipient to send any message to the bot, then press Enter to refresh, or type a user ID.",
+	chatsFailed:         "Chats cannot be listed (a webhook or another program may be using the bot). Type user IDs instead.",
 	currentRecips:       "Current recipients: %s",
 	hintKeep:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter keeps the current ones, - stops forwarding.",
 	hintSkip:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter skips this SIM, - does the same.",
@@ -82,7 +100,7 @@ var texts_en = texts{
 	keptRoutes:          "%d configured SIM(s) not connected now were kept unchanged.",
 	summaryTitle:        "Summary:",
 	summaryLanguage:     "Language: %s",
-	summaryAccount:      "Telegram account: %s",
+	summaryAccount:      "Phone calls: %s",
 	notForwarded:        "not forwarded",
 	askSave:             "Save? [Y/n]",
 	noChanges:           "No changes saved",
@@ -104,12 +122,21 @@ var texts_en = texts{
 
 var texts_zh = texts{
 	badConfig:           "现有配置无法使用：%v",
-	startNew:            "是否改为新建配置？已保存的 Telegram API 设置会保留。[y/N]",
+	startNew:            "是否改为新建配置？已保存的机器人令牌和 Telegram API 设置会保留。[y/N]",
+	askToken:            "请粘贴 @BotFather 给出的机器人令牌（输入不会显示）。机器人负责发通知、收命令：",
+	badToken:            "这不像机器人令牌，请重试。",
+	tokenRejected:       "Telegram 未接受该令牌（%v），请重试。",
+	tooManyTokens:       "3 次尝试后仍无有效的机器人令牌",
+	botReady:            "机器人已验证：@%s",
+	askCalls:            "要同时设置打电话功能吗？需要另一个专门用来打电话的 Telegram 账号。[y/N]",
+	servicePaused:       "读取机器人的聊天期间已暂停服务，向导结束时会重新启动。",
+	summaryBot:          "机器人：@%s",
+	callsOff:            "未设置",
 	askAPIID:            "网关账号 API 应用的 api_id（在 https://my.telegram.org 的 API development tools 获取）：",
 	askAPIHash:          "api_hash（输入不会显示）：",
 	badAPI:              "api_id 应为数字，api_hash 应为 32 位十六进制字符，请重试。",
 	tooManyAPI:          "3 次尝试后仍无有效的 api_id 和 api_hash",
-	needLogin:           "请登录网关账号。建议使用专门的 Telegram 账号：通知和电话都由它发出。",
+	needLogin:           "请登录打电话用的账号。建议使用专门的 Telegram 账号：电话都由它打出。",
 	askPhone:            "手机号（带国家码，例如 +6581234567）：",
 	askCode:             "验证码（%s）：",
 	codeSentApp:         "已发到该账号已登录的 Telegram App",
@@ -123,9 +150,9 @@ var texts_zh = texts{
 	simsFound:           "发现的 SIM 卡：",
 	numberUnknown:       "号码未知",
 	simLabel:            "%s（ICCID 尾号 %s）",
-	chatsHeader:         "该账号的联系人：",
-	chatsEmpty:          "该账号还没有联系人。请在 Telegram 里把每位接收人加为联系人，然后按回车刷新，或直接输入用户 ID。",
-	chatsFailed:         "无法列出联系人，请直接输入用户 ID。",
+	chatsHeader:         "最近与机器人对话的聊天：",
+	chatsEmpty:          "暂无聊天。请让每位接收人给机器人发任意一条消息，然后按回车刷新，或直接输入用户 ID。",
+	chatsFailed:         "无法列出聊天（可能有 webhook 或其他程序正在使用该机器人），请直接输入用户 ID。",
 	currentRecips:       "当前接收人：%s",
 	hintKeep:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车保持不变，- 停止转发。",
 	hintSkip:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车跳过此 SIM 卡，- 效果相同。",
@@ -133,7 +160,7 @@ var texts_zh = texts{
 	keptRoutes:          "另有 %d 张已配置但当前未连接的 SIM 卡，配置保持不变。",
 	summaryTitle:        "配置摘要：",
 	summaryLanguage:     "语言：%s",
-	summaryAccount:      "Telegram 账号：%s",
+	summaryAccount:      "打电话：%s",
 	notForwarded:        "不转发",
 	askSave:             "保存？[Y/n]",
 	noChanges:           "未保存任何更改",

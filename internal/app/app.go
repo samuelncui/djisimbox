@@ -24,14 +24,9 @@ type Inbox interface {
 	Wake()
 }
 
-// Account is the gateway's Telegram session: Run keeps it connected and Send delivers through it.
-type Account interface {
-	Run(context.Context) error
-	Send(context.Context, string, string) (int64, error)
-}
-
-type sender interface {
-	Send(context.Context, string, string) (int64, error)
+// Sender delivers one message to a chat with buttons under it (telegram.Bot).
+type Sender interface {
+	Send(ctx context.Context, chatID, text string, keyboard telegram.Keyboard) (int64, error)
 }
 
 // Calls is the phone gateway: it takes ringing SIM calls and runs until ctx ends.
@@ -44,31 +39,29 @@ type worker struct {
 	config *config.Config
 	queue  *queue.Queue
 	inbox  Inbox
-	sender sender
+	sender Sender
 	calls  Calls
 	log    *slog.Logger
 	wake   chan struct{}
 }
 
-// Run keeps receiving notifications while the single delivery loop waits on Internet requests.
-// calls may be nil, leaving incoming calls to their text notices.
-func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, account Account,
-	calls Calls, logger *slog.Logger) error {
-	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: account, calls: calls, log: logger,
+// Run keeps receiving notifications while the single delivery loop waits on Internet
+// requests, and runs jobs alongside, such as the bot and the phone gateway; the
+// first to end stops the rest. calls is nil without phone calls, leaving incoming
+// calls to their text notices.
+func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, sender Sender,
+	calls Calls, logger *slog.Logger, jobs ...func(context.Context) error) error {
+	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: sender, calls: calls, log: logger,
 		wake: make(chan struct{}, 1)}
 
 	// Every background operation has one cancellation owner, an error result, and a joined lifetime.
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	jobs := []func(context.Context) error{
+	jobs = append([]func(context.Context) error{
 		func(ctx context.Context) error { return inbox.Run(ctx, w.accept) },
 		w.deliver,
-		account.Run,
-	}
-	if calls != nil {
-		jobs = append(jobs, calls.Run)
-	}
+	}, jobs...)
 	results := make(chan error, len(jobs))
 	var tasks sync.WaitGroup
 	for _, job := range jobs {
@@ -158,7 +151,7 @@ func (w *worker) deliver(ctx context.Context) error {
 	// One worker owns sends; idle and retry waits stay in RAM and wake on fresh intake.
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
-	// Telegram rate-limits a user account as a whole, and each chat separately.
+	// Telegram rate-limits a bot as a whole, and each chat separately.
 	var accountNext time.Time
 	chatNext := make(map[string]time.Time)
 	for {
@@ -181,7 +174,11 @@ func (w *worker) deliver(ctx context.Context) error {
 			}
 
 			// Pace subsequent requests from the completed attempt, including failed sends.
-			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text)
+			keyboard := telegram.Keyboard(nil)
+			if isUser(delivery.ChatID) {
+				keyboard = telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil)
+			}
+			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text, keyboard)
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -207,7 +204,7 @@ func (w *worker) deliver(ctx context.Context) error {
 				continue
 			}
 
-			// Transient failures honor Telegram's account-wide wait after a flood limit.
+			// Transient failures honor Telegram's bot-wide wait after a flood limit.
 			delay := retryDelay(delivery.Attempts)
 			if failure != nil && failure.RetryAfter > delay {
 				delay = failure.RetryAfter
@@ -237,16 +234,24 @@ func (w *worker) deliver(ctx context.Context) error {
 	}
 }
 
-// forwardCall hands a new incoming call to the gateway, which rings the route's first recipient.
+// forwardCall hands a new incoming call to the gateway, which rings the route's first
+// user; groups and channels cannot take calls.
 func (w *worker) forwardCall(message modem.Message, route config.Route, label string, notice int64) {
 	if w.calls == nil || message.Kind != modem.IncomingCall {
 		return
 	}
-	user, err := strconv.ParseInt(route.Recipients[0], 10, 64)
-	if err != nil {
-		return
+	for _, recipient := range route.Recipients {
+		if user, err := strconv.ParseInt(recipient, 10, 64); err == nil && user > 0 {
+			w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
+			return
+		}
 	}
-	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
+}
+
+// isUser reports whether a chat ID is a person's private chat, where buttons work for them.
+func isUser(chatID string) bool {
+	id, err := strconv.ParseInt(chatID, 10, 64)
+	return err == nil && id > 0
 }
 
 // NoticeSent reports whether a queued notice was delivered: complete, or already released.

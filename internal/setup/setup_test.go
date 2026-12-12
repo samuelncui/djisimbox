@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	token    = "123456789:abababababababababababab"
 	apiID    = "123456"
 	apiHash  = "abababababababababababababababab"
 	phone    = "+6581234567"
@@ -37,8 +38,6 @@ type fakeAccount struct {
 	// failLogins rejects that many login attempts before one succeeds.
 	failLogins int
 	meErr      error
-	chats      []telegram.Chat
-	chatsErr   error
 
 	mes, logins            int
 	phones, codes, secrets []string
@@ -81,18 +80,34 @@ func (a *fakeAccount) Login(_ context.Context, prompts telegram.Prompts) (string
 	return a.name, nil
 }
 
-func (a *fakeAccount) Contacts(context.Context) ([]telegram.Chat, error) { return a.chats, a.chatsErr }
+// fakeBot stands in for the bot: its name and the chats that wrote to it.
+type fakeBot struct {
+	name     string
+	chats    []telegram.Chat
+	chatsErr error
+	lists    int
+}
+
+func (b *fakeBot) Me(context.Context) (string, error) { return b.name, nil }
+
+func (b *fakeBot) RecentChats(context.Context) ([]telegram.Chat, error) {
+	b.lists++
+	return b.chats, b.chatsErr
+}
 
 type harness struct {
 	t         *testing.T
 	dir       string
 	out       bytes.Buffer
 	devices   []modem.Device
+	bot       *fakeBot
+	tokens    []string
 	account   *fakeAccount
 	creds     []telegram.Credentials
 	sessions  []string
 	installed bool
 	starts    int
+	stops     int
 	waits     int
 	// appearAfter hides the SIMs until that many waits happened.
 	appearAfter int
@@ -103,7 +118,8 @@ func newHarness(t *testing.T) *harness {
 		t:       t,
 		dir:     t.TempDir(),
 		devices: []modem.Device{{SIMID: iccidA, OwnNumber: numberA}},
-		account: &fakeAccount{name: "Phone Box", chats: []telegram.Chat{{ID: 700000001, Name: "Bob Stone"}}},
+		bot:     &fakeBot{name: "example_bot", chats: []telegram.Chat{{ID: 700000001, Name: "Bob Stone"}}},
+		account: &fakeAccount{name: "Phone Box"},
 	}
 }
 
@@ -127,6 +143,10 @@ func (h *harness) env(in io.Reader) Env {
 			}
 			return h.devices, nil
 		},
+		NewBot: func(value string) (Bot, error) {
+			h.tokens = append(h.tokens, value)
+			return h.bot, nil
+		},
 		NewAccount: func(creds telegram.Credentials, sessionFile string) (Account, error) {
 			h.creds = append(h.creds, creds)
 			h.sessions = append(h.sessions, sessionFile)
@@ -135,6 +155,10 @@ func (h *harness) env(in io.Reader) Env {
 		ServiceInstalled: func(context.Context) bool { return h.installed },
 		StartService: func(context.Context) error {
 			h.starts++
+			return nil
+		},
+		StopService: func(context.Context) error {
+			h.stops++
 			return nil
 		},
 		Wait: func(context.Context, time.Duration) error {
@@ -157,7 +181,7 @@ func (h *harness) options(opts Options) Options {
 func (h *harness) run(input string, opts Options) error {
 	h.out.Reset()
 	err := Run(context.Background(), h.options(opts), h.env(strings.NewReader(input)))
-	for _, secret := range []string{apiHash, code, password} {
+	for _, secret := range []string{token, apiHash, code, password} {
 		if strings.Contains(h.out.String(), secret) || (err != nil && strings.Contains(err.Error(), secret)) {
 			h.t.Errorf("%q leaked into output or an error", secret)
 		}
@@ -199,9 +223,19 @@ func (h *harness) apiFile() string {
 	return path
 }
 
-// fresh answers the language prompt, then the API settings and login of a new setup.
+// fresh answers the language prompt, the bot token, yes to phone calls, then the API
+// settings and login of a new setup.
 func fresh(language string) string {
-	return language + "\n" + apiID + "\n" + apiHash + "\n" + phone + "\n" + code + "\n"
+	return language + "\n" + token + "\ny\n" + apiID + "\n" + apiHash + "\n" + phone + "\n" + code + "\n"
+}
+
+func (h *harness) tokenFile() string {
+	h.t.Helper()
+	path := filepath.Join(h.dir, "token")
+	if err := os.WriteFile(path, []byte(token+"\n"), 0600); err != nil {
+		h.t.Fatal(err)
+	}
+	return path
 }
 
 func assertRecipients(t *testing.T, cfg *config.Config, iccid string, want ...string) {
@@ -328,18 +362,18 @@ func TestInvalidRecipientInputReprompts(t *testing.T) {
 
 func TestEmptyContactListRefreshes(t *testing.T) {
 	h := newHarness(t)
-	h.account.chats = nil
+	h.bot.chats = nil
 	// Enter refreshes while the list is empty; a typed ID then ends the prompt.
 	h.mustRun(fresh("2")+"\n5555\n\n", Options{})
 	assertRecipients(t, h.load(), iccidA, "5555")
-	if strings.Count(h.out.String(), "no contacts yet") != 2 {
+	if strings.Count(h.out.String(), "No chats yet") != 2 {
 		t.Errorf("list was not refreshed:\n%s", h.out.String())
 	}
 }
 
 func TestContactListFailureAllowsTypedIDs(t *testing.T) {
 	h := newHarness(t)
-	h.account.chatsErr = errors.New("failed")
+	h.bot.chatsErr = errors.New("failed")
 	h.mustRun(fresh("2")+"5555\n\n", Options{})
 	assertRecipients(t, h.load(), iccidA, "5555")
 	if !strings.Contains(h.out.String(), "cannot be listed") {
@@ -431,7 +465,7 @@ func TestBrokenConfigStartOver(t *testing.T) {
 	if err := os.WriteFile(h.configPath(), []byte("version: 1\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	h.mustRun("y\n"+apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
+	h.mustRun("y\n"+token+"\ny\n"+apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
 	assertRecipients(t, h.load(), iccidA, "700000001")
 	if !strings.Contains(h.out.String(), "djisimbox setup") {
 		t.Errorf("bot-era explanation missing:\n%s", h.out.String())
@@ -448,8 +482,8 @@ func TestBrokenConfigKeepsSavedAPISettings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Start over without being asked for the API settings again.
-	h.mustRun("y\n1\n\n", Options{Language: "en"})
+	// Start over without being asked for the API settings again; only the bot token is new.
+	h.mustRun("y\n"+token+"\n1\n\n", Options{Language: "en"})
 	if cfg := h.load(); cfg.Account.APIID != 654321 || h.creds[0].APIID != 654321 {
 		t.Errorf("saved API settings not reused: %+v", h.creds)
 	}
@@ -457,9 +491,10 @@ func TestBrokenConfigKeepsSavedAPISettings(t *testing.T) {
 
 func TestEnglishPrompts(t *testing.T) {
 	h := newHarness(t)
-	h.mustRun(apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
-	for _, want := range []string{"api_id of the gateway account", "Phone number with country code",
-		"Login code (sent to the Telegram app", "Telegram account: Phone Box", "Save? [Y/n]"} {
+	h.mustRun(token+"\ny\n"+apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
+	for _, want := range []string{"Paste the bot token", "Bot verified: @example_bot", "Set up phone calls too?",
+		"api_id of the gateway account", "Phone number with country code", "Login code (sent to the Telegram app",
+		"Telegram account: Phone Box", "Recent chats with the bot", "Phone calls: Phone Box", "Save? [Y/n]"} {
 		if !strings.Contains(h.out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, h.out.String())
 		}
@@ -476,8 +511,9 @@ func TestDeclineSave(t *testing.T) {
 	if _, err := os.Stat(h.configPath()); err == nil {
 		t.Error("config written")
 	}
-	if h.starts != 0 || !strings.Contains(h.out.String(), "No changes saved") {
-		t.Errorf("restarts=%d, output:\n%s", h.starts, h.out.String())
+	// The service the guide stopped to read the bot's chats runs again.
+	if h.stops != 1 || h.starts != 1 || !strings.Contains(h.out.String(), "No changes saved") {
+		t.Errorf("stops=%d restarts=%d, output:\n%s", h.stops, h.starts, h.out.String())
 	}
 }
 
@@ -502,7 +538,7 @@ func TestYesFirstRunRoutes(t *testing.T) {
 	h.installed = true
 
 	// ICCID, phone number, and a SIM that is not connected yet.
-	h.mustRun("", Options{Yes: true, Language: "en", APIFile: h.apiFile(), Routes: []string{
+	h.mustRun("", Options{Yes: true, Language: "en", TokenFile: h.tokenFile(), APIFile: h.apiFile(), Routes: []string{
 		iccidA + "=111,222", numberB + "=333", iccidC + "=444",
 	}})
 	cfg := h.load()
@@ -531,14 +567,14 @@ func TestYesFirstRunRoutes(t *testing.T) {
 func TestYesAllAndNote(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.devices = []modem.Device{{SIMID: iccidA, OwnNumber: numberA}, {SIMID: iccidB}}
-	h.mustRun("", Options{Yes: true, APIFile: h.apiFile(), Routes: []string{"all=9"}})
+	h.mustRun("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile(), Routes: []string{"all=9"}})
 	cfg := h.load()
 	assertRecipients(t, cfg, iccidA, "9")
 	assertRecipients(t, cfg, iccidB, "9")
 
 	// A SIM without route or option is reported, not configured.
 	h2 := newHarness(t).signedIn()
-	h2.mustRun("", Options{Yes: true, Language: "en", APIFile: h2.apiFile()})
+	h2.mustRun("", Options{Yes: true, Language: "en", TokenFile: h2.tokenFile(), APIFile: h2.apiFile()})
 	if !strings.Contains(h2.out.String(), "no recipients yet") {
 		t.Errorf("note missing:\n%s", h2.out.String())
 	}
@@ -546,7 +582,7 @@ func TestYesAllAndNote(t *testing.T) {
 
 func TestRouteTargetsMustResolve(t *testing.T) {
 	h := newHarness(t).signedIn()
-	opts := Options{Yes: true, APIFile: h.apiFile()}
+	opts := Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile()}
 	opts.Routes = []string{"+000=1"}
 	if err := h.run("", opts); err == nil {
 		t.Error("unknown phone number accepted")
@@ -576,25 +612,46 @@ func TestBadAPIFileFails(t *testing.T) {
 	if err := os.WriteFile(path, []byte("TG_API_ID=abc\nTG_API_HASH="+secret+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := h.run("", Options{Yes: true, APIFile: path})
+	err := h.run("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: path})
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(h.out.String(), secret) {
 		t.Errorf("Run() error = %v; want an error without the file's values", err)
 	}
 
 	// Non-interactive runs cannot type a login code.
 	h = newHarness(t)
-	err = h.run("", Options{Yes: true, APIFile: h.apiFile()})
+	err = h.run("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile()})
 	if err == nil || !strings.Contains(err.Error(), "interactively") || h.account.logins != 0 {
 		t.Errorf("err=%v logins=%d", err, h.account.logins)
 	}
 }
 
-func TestYesWithoutAPISettingsFails(t *testing.T) {
+func TestYesWithoutTokenFails(t *testing.T) {
 	h := newHarness(t)
 	err := h.run("", Options{Yes: true})
-	if err == nil || !strings.Contains(err.Error(), "--api-file") {
-		t.Errorf("Run() error = %v, want api-file hint", err)
+	if err == nil || !strings.Contains(err.Error(), "--token-file") {
+		t.Errorf("Run() error = %v, want token-file hint", err)
 	}
+}
+
+func TestBotOnlyWithoutPhoneCalls(t *testing.T) {
+	// Non-interactive: no API file means no phone calls, and no login.
+	h := newHarness(t)
+	h.mustRun("", Options{Yes: true, Language: "en", TokenFile: h.tokenFile(), Routes: []string{"all=700000001"}})
+	cfg := h.load()
+	if cfg.Calls() || cfg.BotToken != token || h.account.mes != 0 || len(h.creds) != 0 {
+		t.Errorf("calls=%v token kept=%v account used=%d/%d", cfg.Calls(), cfg.BotToken == token, h.account.mes, len(h.creds))
+	}
+	if strings.Contains(h.read(h.secretsPath()), "api_") || !strings.Contains(h.out.String(), "Phone calls: not set up") {
+		t.Errorf("secrets or summary mention calls:\n%s", h.out.String())
+	}
+
+	// Interactive: answering no to phone calls does the same.
+	h = newHarness(t)
+	h.mustRun(token+"\n\n1\n\n", Options{Language: "en"})
+	if cfg := h.load(); cfg.Calls() {
+		t.Error("phone calls set up after declining")
+	}
+	assertRecipients(t, h.load(), iccidA, "700000001")
 }
 
 func TestCancelDuringPrompt(t *testing.T) {
@@ -632,7 +689,7 @@ func TestServiceUntouchedForCustomConfig(t *testing.T) {
 
 func TestListNumberMustBeInRange(t *testing.T) {
 	h := newHarness(t)
-	h.account.chats = []telegram.Chat{{ID: 1111, Name: "A"}, {ID: 2222, Name: "B"}, {ID: 3333, Name: "C"}}
+	h.bot.chats = []telegram.Chat{{ID: 1111, Name: "A"}, {ID: 2222, Name: "B"}, {ID: 3333, Name: "C"}}
 	h.mustRun(fresh("2")+"4\n0\n3\n\n", Options{})
 	assertRecipients(t, h.load(), iccidA, "3333")
 	if strings.Count(h.out.String(), "Not understood") != 2 {
@@ -641,7 +698,7 @@ func TestListNumberMustBeInRange(t *testing.T) {
 
 	// Without a list, a short number cannot be a user ID either.
 	h = newHarness(t)
-	h.account.chats = nil
+	h.bot.chats = nil
 	h.mustRun(fresh("2")+"1\n1001234\n\n", Options{})
 	assertRecipients(t, h.load(), iccidA, "1001234")
 }
@@ -649,7 +706,7 @@ func TestListNumberMustBeInRange(t *testing.T) {
 func TestYesWaitsForSIM(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.appearAfter = 3
-	h.mustRun("", Options{Yes: true, Language: "en", APIFile: h.apiFile(), Routes: []string{"all=1"}})
+	h.mustRun("", Options{Yes: true, Language: "en", TokenFile: h.tokenFile(), APIFile: h.apiFile(), Routes: []string{"all=1"}})
 	assertRecipients(t, h.load(), iccidA, "1")
 	if h.waits != 3 || strings.Count(h.out.String(), "Waiting for the SIM") != 1 {
 		t.Errorf("waits=%d, output:\n%s", h.waits, h.out.String())
@@ -658,7 +715,7 @@ func TestYesWaitsForSIM(t *testing.T) {
 	// A SIM that never appears ends in an error after the full polling window.
 	h = newHarness(t).signedIn()
 	h.devices = nil
-	if err := h.run("", Options{Yes: true, APIFile: h.apiFile(), Routes: []string{"all=1"}}); err == nil || h.waits != pollAttempts-1 {
+	if err := h.run("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile(), Routes: []string{"all=1"}}); err == nil || h.waits != pollAttempts-1 {
 		t.Errorf("err=%v waits=%d, want error after %d waits", err, h.waits, pollAttempts-1)
 	}
 }
@@ -679,7 +736,7 @@ func TestUnreachableTelegram(t *testing.T) {
 	// Retrying asks Telegram again.
 	h = newHarness(t)
 	h.account.meErr = &telegram.Error{}
-	_ = h.run("2\n"+apiID+"\n"+apiHash+"\ny\nn\n", Options{})
+	_ = h.run("2\n"+token+"\ny\n"+apiID+"\n"+apiHash+"\ny\nn\n", Options{})
 	if h.account.mes != 2 {
 		t.Errorf("checks = %d, want 2", h.account.mes)
 	}
@@ -687,7 +744,7 @@ func TestUnreachableTelegram(t *testing.T) {
 	// Non-interactive runs fail with the same message.
 	h = newHarness(t)
 	h.account.meErr = &telegram.Error{}
-	err = h.run("", Options{Yes: true, APIFile: h.apiFile()})
+	err = h.run("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile()})
 	if err == nil || !strings.Contains(err.Error(), "cannot reach Telegram") {
 		t.Errorf("err = %v", err)
 	}

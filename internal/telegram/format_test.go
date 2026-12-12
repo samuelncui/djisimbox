@@ -269,3 +269,32 @@ func TestParseHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestNoticeButtonsAndPrompts(t *testing.T) {
+	sms := Format(Message{Language: "zh-CN", Label: "work", Sender: "+65 9123-4567", Text: "hi"})[0]
+	if got := NoticeKeyboard("zh-CN", sms, true); len(got) != 1 || len(got[0]) != 2 ||
+		got[0][0] != (Button{Text: "回拨", Data: ActionCall}) || got[0][1] != (Button{Text: "回短信", Data: ActionSMS}) {
+		t.Fatalf("keyboard %+v", got)
+	}
+	// Without phone calls only the SMS reply is offered; a sender name gets no buttons.
+	if got := NoticeKeyboard("en", sms, false); len(got) != 1 || len(got[0]) != 1 || got[0][0].Data != ActionSMS {
+		t.Fatalf("keyboard %+v", got)
+	}
+	named := Format(Message{Language: "en", Label: "work", Sender: "DBS", Text: "hi"})[0]
+	if got := NoticeKeyboard("en", named, true); got != nil {
+		t.Fatalf("keyboard %+v", got)
+	}
+
+	// The prompt and the in-call message name the SIM and number the way notices do.
+	for _, language := range []string{"zh-CN", "en"} {
+		for _, text := range []string{FormatSMSPrompt(language, "work", "+6591234567"), FormatInCall(language, "work", "+6591234567")} {
+			if got := ParseHeader(text); got != (Header{SIM: "work", Number: "+6591234567"}) {
+				t.Errorf("%q gave %+v", text, got)
+			}
+		}
+	}
+	keypad := Keypad("en")
+	if len(keypad) != 5 || keypad[3][0].Data != ActionTone+"*" || keypad[4][0].Data != ActionHangup {
+		t.Fatalf("keypad %+v", keypad)
+	}
+}

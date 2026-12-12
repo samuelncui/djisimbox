@@ -62,17 +62,19 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 	document = []byte(b.String())
 
 	// Marshal credentials as data so no character can alter the document structure.
-	type telegramAPI struct {
-		APIID   int    `yaml:"api_id"`
-		APIHash string `yaml:"api_hash"`
+	type telegramSecrets struct {
+		BotToken string `yaml:"bot_token"`
+		APIID    int    `yaml:"api_id,omitempty"`
+		APIHash  string `yaml:"api_hash,omitempty"`
 	}
 	body, err := yaml.Marshal(struct {
-		Telegram telegramAPI `yaml:"telegram"`
-	}{telegramAPI{cfg.Account.APIID, cfg.Account.APIHash}})
+		Telegram telegramSecrets `yaml:"telegram"`
+	}{telegramSecrets{cfg.BotToken, cfg.Account.APIID, cfg.Account.APIHash}})
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode credentials: %w", err)
 	}
-	credentials = append([]byte("# Telegram API application of the gateway account. Keep this file private: mode 0600.\n"), body...)
+	credentials = append([]byte("# The bot token, and the API application of the phone-call account when calls are set up.\n"+
+		"# Keep this file private: mode 0600.\n"), body...)
 
 	// Refuse to write anything the service would reject at startup.
 	if _, err := config.Parse(document, credentials); err != nil {

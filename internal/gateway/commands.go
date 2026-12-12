@@ -31,47 +31,65 @@ var (
 
 // words holds the gateway's replies for one language.
 type words struct {
-	help, busy, noCall, unknownSIM, badNumber, unavailable, noCallback, smsSent, smsFailed string
+	busy, noCall, noPhone, unknownSIM, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
+	// help is the command list: its SMS part, the part that needs phone calls, and the SIM selector.
+	helpTitle, helpSMS, helpCalls, helpSIMs string
+	// menu describes the commands in the bot's command menu.
+	menuCall, menuSMS, menuHangup, menuHelp string
 }
 
 var replies = map[string]words{
 	config.LanguageChinese: {
-		help: "可用命令：\n" +
-			"/call 号码：先打给你，你接起后再拨出\n" +
+		helpTitle: "可用命令（输入框旁的菜单里也有）：",
+		helpSMS: "/sms 号码 内容：发短信\n" +
+			"短信提醒下点「回短信」，或直接回复提醒：给对方回短信",
+		helpCalls: "/call 号码，或直接发号码：先打给你，你接起后再拨出\n" +
 			"分享通讯录联系人：拨打这个号码\n" +
-			"回复短信提醒或通话记录：发文字即回短信，发 /call 即回拨\n" +
-			"/sms 号码 内容：发短信\n" +
+			"提醒下点「回拨」，或回复提醒 /call：回拨\n" +
+			"通话中：用弹出的拨号盘按键或挂断，也可以直接发数字\n" +
 			"/hangup：挂断当前通话\n" +
-			"通话中发数字：按键音\n" +
-			"直接用 Telegram 打给我：回拨最近一个来电\n" +
-			"有多张卡时，在命令后加 @卡名或 ICCID 尾号，例如 /call @5678 +6591234567",
+			"用 Telegram 打给通话账号：回拨最近一个来电",
+		helpSIMs:    "有多张卡时，在命令后加 @卡名或 ICCID 尾号，例如 /sms @5678 +6591234567 马上到",
 		busy:        "正在通话中，请稍后再试。",
 		noCall:      "当前没有进行中的通话。",
+		noPhone:     "没有设置电话功能。",
 		unknownSIM:  "找不到这张卡：%s",
 		badNumber:   "号码无效：%s",
 		unavailable: "这张卡现在不能通话：%v",
 		noCallback:  "没有可以回拨的来电。",
 		smsSent:     "短信已发送到 %s",
 		smsFailed:   "短信没有发出：%v",
+		calling:     "先打给你，接起后再拨出",
+		menuCall:    "打电话：/call 号码",
+		menuSMS:     "发短信：/sms 号码 内容",
+		menuHangup:  "挂断当前通话",
+		menuHelp:    "使用说明",
 	},
 	config.LanguageEnglish: {
-		help: "Commands:\n" +
-			"/call NUMBER: I call you first, then dial once you answer\n" +
+		helpTitle: "Commands (also in the menu next to the input field):",
+		helpSMS: "/sms NUMBER TEXT: send an SMS\n" +
+			"Tap Reply by SMS under a notice, or reply to the notice: text the sender back",
+		helpCalls: "/call NUMBER, or just the number: I call you first, then dial once you answer\n" +
 			"Share a contact: call its number\n" +
-			"Reply to an SMS notice or call log: text sends an SMS back, /call calls back\n" +
-			"/sms NUMBER TEXT: send an SMS\n" +
+			"Tap Call back under a notice, or reply /call to it: call back\n" +
+			"During a call: tap the keypad that appears for tones or to hang up, or send digits\n" +
 			"/hangup: end the current call\n" +
-			"Digits during a call: keypad tones\n" +
-			"Call me on Telegram: call back the last caller\n" +
-			"With several SIMs, add @name or the ICCID's last digits after the command, such as /call @5678 +6591234567",
+			"Call the phone-call account on Telegram: call back the last caller",
+		helpSIMs:    "With several SIMs, add @name or the ICCID's last digits after the command, such as /sms @5678 +6591234567 On my way",
 		busy:        "A call is in progress. Try again later.",
 		noCall:      "No call is in progress.",
+		noPhone:     "Phone calls are not set up.",
 		unknownSIM:  "No such SIM: %s",
 		badNumber:   "Not a phone number: %s",
 		unavailable: "This SIM cannot make calls now: %v",
 		noCallback:  "There is no incoming call to call back.",
 		smsSent:     "SMS sent to %s",
 		smsFailed:   "SMS not sent: %v",
+		calling:     "Calling you first; I dial once you answer",
+		menuCall:    "Call: /call NUMBER",
+		menuSMS:     "Send an SMS: /sms NUMBER TEXT",
+		menuHangup:  "End the current call",
+		menuHelp:    "How to use",
 	},
 }
 
@@ -82,9 +100,33 @@ func (g *Gateway) words() words {
 	return replies[config.LanguageChinese]
 }
 
-// Message handles a message a user sent to the account. Only recipients of a route
-// may use it; everyone else is ignored. It returns quickly: replies and SMS run in
-// the background.
+// help lists what the user can do; the call part only when phone calls are set up.
+func (g *Gateway) help() string {
+	w := g.words()
+	parts := []string{w.helpTitle, w.helpSMS}
+	if g.phone != nil {
+		parts = append(parts, w.helpCalls)
+	}
+	return strings.Join(append(parts, w.helpSIMs), "\n")
+}
+
+// Commands is the bot's command menu.
+func (g *Gateway) Commands() []telegram.Command {
+	w := g.words()
+	var commands []telegram.Command
+	if g.phone != nil {
+		commands = append(commands, telegram.Command{Name: "call", Description: w.menuCall})
+	}
+	commands = append(commands, telegram.Command{Name: "sms", Description: w.menuSMS})
+	if g.phone != nil {
+		commands = append(commands, telegram.Command{Name: "hangup", Description: w.menuHangup})
+	}
+	return append(commands, telegram.Command{Name: "help", Description: w.menuHelp})
+}
+
+// Message handles a message a user sent to the bot. Only recipients of a route may
+// use it; everyone else is ignored. It returns quickly: replies and SMS run in the
+// background.
 func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
 	routes := g.routesFor(m.From)
 	if len(routes) == 0 {
@@ -93,17 +135,16 @@ func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
 	switch {
 	case m.Contact != "":
 		g.requestDial(ctx, m.From, routes[0], m.Contact)
-	case m.ReplyTo != 0:
-		// Reading the replied message needs the network; the update loop must not wait.
+	case m.Replied != "":
 		g.tasks.Go(func() { g.reply(ctx, m, routes) })
 	default:
 		g.command(ctx, m.From, m.Text, routes)
 	}
 }
 
-// reply acts on a reply to a notice or call record: /call calls its number back and
-// other text goes to it as an SMS, from the notice's SIM. A reply to any other
-// message, and digits during the user's call, are handled as ordinary messages.
+// reply acts on a reply to a notice, call record or SMS prompt: /call calls its
+// number back and other text goes to it as an SMS, from the notice's SIM. A reply to
+// any other message, and digits during the user's call, are ordinary messages.
 func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []config.Route) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -112,15 +153,8 @@ func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []confi
 		return
 	}
 	call := strings.EqualFold(text, "/call")
-	if text == "" || (strings.HasPrefix(text, "/") && !call) {
-		g.command(ctx, m.From, m.Text, routes)
-		return
-	}
-	header, err := g.telegram.Replied(ctx, m.ReplyTo)
-	if err != nil {
-		g.log.Warn("read replied message failed", "error", err)
-	}
-	if header.Number == "" {
+	header := telegram.ParseHeader(m.Replied)
+	if text == "" || (strings.HasPrefix(text, "/") && !call) || header.Number == "" {
 		g.command(ctx, m.From, m.Text, routes)
 		return
 	}
@@ -139,6 +173,62 @@ func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []confi
 		return
 	}
 	g.sendSMS(ctx, m.From, route, number, text)
+}
+
+// Press handles a tap on a button under the bot's messages. Only recipients' taps
+// count; each is answered in the background with a brief text, if any.
+func (g *Gateway) Press(ctx context.Context, p telegram.Press) {
+	routes := g.routesFor(p.From)
+	if len(routes) == 0 {
+		return
+	}
+	g.tasks.Go(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := g.chat.Answer(ctx, p.ID, g.pressed(ctx, p, routes)); err != nil {
+			g.log.Debug("button press not answered", "error", err)
+		}
+	})
+}
+
+// pressed acts on a button and returns the text to show briefly.
+func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config.Route) string {
+	switch {
+	case p.Data == telegram.ActionHangup:
+		if !g.hangUp(p.From) {
+			return g.words().noCall
+		}
+		return ""
+	case strings.HasPrefix(p.Data, telegram.ActionTone):
+		key := strings.TrimPrefix(p.Data, telegram.ActionTone)
+		if !tones.MatchString(key) || !g.sendTones(ctx, p.From, key) {
+			return g.words().noCall
+		}
+		return ""
+	}
+
+	// Call back and reply by SMS act on the number of the message carrying the button.
+	header := telegram.ParseHeader(p.Message)
+	if header.Number == "" {
+		return ""
+	}
+	route, ok := g.routeByLabel(ctx, routes, header.SIM)
+	if !ok {
+		return fmt.Sprintf(g.words().unknownSIM, header.SIM)
+	}
+	switch p.Data {
+	case telegram.ActionCall:
+		if reply := g.dial(p.From, route, header.Number); reply != "" {
+			return reply
+		}
+		return g.words().calling
+	case telegram.ActionSMS:
+		prompt := telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, header.Number)
+		if _, err := g.chat.Prompt(ctx, strconv.FormatInt(p.From, 10), prompt); err != nil {
+			g.log.Warn("SMS prompt not sent", "error", err)
+		}
+	}
+	return ""
 }
 
 // routeByLabel finds the user's route that a notice's SIM label names, by the rule
@@ -180,7 +270,7 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			return
 		}
 		if len(args) == 0 {
-			g.later(ctx, from, g.words().help)
+			g.later(ctx, from, g.help())
 			return
 		}
 		if command == "/call" {
@@ -190,7 +280,7 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 		number := normalize(args[0])
 		body := textAfter(text, args[0])
 		if !dialable.MatchString(number) || body == "" {
-			g.later(ctx, from, g.words().help)
+			g.later(ctx, from, g.help())
 			return
 		}
 		g.tasks.Go(func() { g.sendSMS(ctx, from, route, number, body) })
@@ -208,19 +298,30 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			g.requestDial(ctx, from, routes[0], compact)
 			return
 		}
-		g.later(ctx, from, g.words().help)
+		g.later(ctx, from, g.help())
 	}
 }
 
+// requestDial queues a call to number for user, or tells them why it cannot.
 func (g *Gateway) requestDial(ctx context.Context, user int64, route config.Route, number string) {
+	if reply := g.dial(user, route, number); reply != "" {
+		g.later(ctx, user, reply)
+	}
+}
+
+// dial queues a call to number for user and returns why it could not, or "".
+func (g *Gateway) dial(user int64, route config.Route, number string) string {
+	if g.phone == nil {
+		return g.words().noPhone
+	}
 	number = normalize(number)
 	if !dialable.MatchString(number) {
-		g.later(ctx, user, fmt.Sprintf(g.words().badNumber, number))
-		return
+		return fmt.Sprintf(g.words().badNumber, number)
 	}
 	if !g.submit(job{dial: &dial{user: user, route: route, number: number}}) {
-		g.later(ctx, user, g.words().busy)
+		return g.words().busy
 	}
+	return ""
 }
 
 // sendTones sends DTMF on the user's connected call; false means there is none.

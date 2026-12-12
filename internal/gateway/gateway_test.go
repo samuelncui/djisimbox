@@ -114,20 +114,21 @@ func (m *fakeModem) counts() (accepts, hangups int) {
 	return m.accepts, m.hangups
 }
 
-// fakeTelegram answers with a peer, declines, or rings until canceled.
+// fakeTelegram is both the phone-call account, which answers with a peer, declines
+// or rings until canceled, and the bot, which keeps what it is asked to show.
 type fakeTelegram struct {
 	mu      sync.Mutex
 	answer  *fakePeer
 	decline bool
 	rang    chan time.Time
 	ends    int
-	sent    []string
-	// notices are the account's messages by ID, for replies to them.
-	notices map[int]string
-}
-
-func (t *fakeTelegram) Replied(_ context.Context, id int) (telegram.Header, error) {
-	return telegram.ParseHeader(t.notices[id]), nil
+	// sent and keyboards are the messages other than the in-call keypad, which goes to keypads.
+	sent      []string
+	keyboards []telegram.Keyboard
+	keypads   []string
+	cleared   []int64
+	prompts   []string
+	answers   []string
 }
 
 func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {
@@ -149,11 +150,44 @@ func (t *fakeTelegram) EndCall(context.Context) error {
 	return nil
 }
 
-func (t *fakeTelegram) Send(_ context.Context, _ string, text string) (int64, error) {
+func (t *fakeTelegram) Send(_ context.Context, _ string, text string, keyboard telegram.Keyboard) (int64, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sent = append(t.sent, text)
-	return 1, nil
+	if n := len(keyboard); n > 0 && keyboard[n-1][0].Data == telegram.ActionHangup {
+		t.keypads = append(t.keypads, text)
+		return int64(100 + len(t.keypads)), nil
+	}
+	t.sent, t.keyboards = append(t.sent, text), append(t.keyboards, keyboard)
+	return int64(len(t.sent)), nil
+}
+
+func (t *fakeTelegram) Prompt(_ context.Context, _ string, text string) (int64, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prompts = append(t.prompts, text)
+	return 50, nil
+}
+
+func (t *fakeTelegram) ClearKeyboard(_ context.Context, _ string, id int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cleared = append(t.cleared, id)
+	return nil
+}
+
+func (t *fakeTelegram) Answer(_ context.Context, _ string, text string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.answers = append(t.answers, text)
+	return nil
+}
+
+// shown returns copies of what the bot showed besides plain messages.
+func (t *fakeTelegram) shown() (keypads, prompts, answers []string, cleared []int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.keypads...), append([]string(nil), t.prompts...),
+		append([]string(nil), t.answers...), append([]int64(nil), t.cleared...)
 }
 
 func (t *fakeTelegram) records() []string {
@@ -281,7 +315,7 @@ func newHarness(t *testing.T) *harness {
 		{ICCID: iccidA, Recipients: []string{"700000001"}},
 		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
 	}}
-	h.gw = New(cfg, h.modem, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
+	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait, h.gw.dialTimeout =
 		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
