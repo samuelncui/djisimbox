@@ -93,7 +93,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		}
 
 		// Label with the configured name, else the SIM's own number, else the routed ICCID's last digits.
-		label = telegram.SIMLabel(w.config.Language, route.Name, message.OwnNumber, message.SIMID)
+		label = route.Label(w.config.Language, message.OwnNumber)
 		language := w.config.Language
 		switch message.Kind {
 		case modem.SMS:

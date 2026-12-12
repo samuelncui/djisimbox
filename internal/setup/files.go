@@ -39,6 +39,9 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 		if route.Name != "" {
 			fmt.Fprintf(&b, "    name: %s\n", scalar(route.Name))
 		}
+		if route.Number != "" {
+			fmt.Fprintf(&b, "    number: %s\n", scalar(route.Number))
+		}
 		b.WriteString("    recipients:\n")
 		for _, recipient := range route.Recipients {
 			fmt.Fprintf(&b, "      - %s\n", scalar(recipient))

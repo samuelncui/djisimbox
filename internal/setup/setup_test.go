@@ -336,17 +336,29 @@ func TestDisconnectedRoutesKept(t *testing.T) {
 	h := newHarness(t)
 	h.firstRun()
 
-	// Only another SIM is connected now.
+	// Only another SIM is connected now; it reports no number, so the guide asks for one.
 	h.devices = []modem.Device{{SIMID: iccidB}}
-	h.mustRun("\n12345\n\n", Options{})
+	h.mustRun("\n12345\nabc\n+65 9876-5432\n\n", Options{})
 	cfg := h.load()
 	assertRecipients(t, cfg, iccidA, "700000001")
 	assertRecipients(t, cfg, iccidB, "12345")
+	if route, _ := cfg.Route(iccidB); route.Number != "+6598765432" || route.Label("en", "") != "+6598765432" {
+		t.Errorf("number %q, label %q", route.Number, route.Label("en", ""))
+	}
+	if !strings.Contains(h.out.String(), "号码应为数字") {
+		t.Errorf("bad number not rejected:\n%s", h.out.String())
+	}
 	if !strings.Contains(h.out.String(), "另有 1 张") {
 		t.Errorf("kept count not reported:\n%s", h.out.String())
 	}
 	if !strings.Contains(h.out.String(), "号码未知") {
 		t.Errorf("unknown number not shown")
+	}
+
+	// A rerun shows the configured number and does not ask again.
+	h.mustRun("\n\n\n", Options{})
+	if !strings.Contains(h.out.String(), "+6598765432（ICCID 尾号 0002）") || strings.Contains(h.out.String(), "读不到本机号码") {
+		t.Errorf("configured number not used:\n%s", h.out.String())
 	}
 }
 

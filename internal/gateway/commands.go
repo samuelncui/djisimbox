@@ -270,11 +270,11 @@ func (g *Gateway) labelFor(ctx context.Context, route config.Route) string {
 			ownNumber = devices[i].OwnNumber
 		}
 	}
-	return telegram.SIMLabel(g.cfg.Language, route.Name, ownNumber, route.ICCID)
+	return route.Label(g.cfg.Language, ownNumber)
 }
 
 // routeByLabel finds the user's route that a notice's SIM label names, by the rule
-// of telegram.SIMLabel; a user with one route needs no match.
+// of config.Route.Label; a user with one route needs no match.
 func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label string) (config.Route, bool) {
 	if len(routes) == 1 {
 		return routes[0], true
@@ -285,7 +285,7 @@ func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label
 		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
 			ownNumber = devices[i].OwnNumber
 		}
-		if telegram.SIMLabel(g.cfg.Language, route.Name, ownNumber, route.ICCID) == label {
+		if route.Label(g.cfg.Language, ownNumber) == label {
 			return route, true
 		}
 	}

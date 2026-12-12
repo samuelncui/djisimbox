@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ const maxFileSize = 1 << 20
 var (
 	apiHashPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]{20,128}$`)
+	numberPattern   = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
 	yamlLinePattern = regexp.MustCompile(`line (\d+)`)
 )
 
@@ -59,11 +61,19 @@ type Config struct {
 // Route assigns a SIM to one or more Telegram chats the bot sends to: users by
 // their user ID, groups and channels by their negative chat ID. Users among them
 // can use the gateway's commands; the first user is rung for incoming calls.
-// An empty Name lets notifications show the SIM's own number instead.
+// An empty Name lets notifications show the SIM's phone number instead: the one the
+// SIM reports, else Number, for SIMs that do not store their own.
 type Route struct {
 	ICCID      string   `yaml:"iccid"`
 	Name       string   `yaml:"name,omitempty"`
+	Number     string   `yaml:"number,omitempty"`
 	Recipients []string `yaml:"recipients"`
+}
+
+// Label names the SIM in messages: its name, else its phone number as the SIM
+// reports it (ownNumber) or as configured, else the last digits of its ICCID.
+func (r Route) Label(language, ownNumber string) string {
+	return telegram.SIMLabel(language, r.Name, cmp.Or(ownNumber, r.Number), r.ICCID)
 }
 
 type secrets struct {
@@ -157,6 +167,11 @@ func (c *Config) Calls() bool {
 	return c.Account != (telegram.Credentials{})
 }
 
+// ValidNumber reports whether number can be a route's phone number.
+func ValidNumber(number string) bool {
+	return numberPattern.MatchString(number)
+}
+
 // ValidBotToken reports whether token has the format BotFather issues.
 func ValidBotToken(token string) bool {
 	return botTokenPattern.MatchString(token)
@@ -220,6 +235,9 @@ func (c *Config) validate() error {
 		}
 		if strings.ContainsFunc(route.Name, lineBreakOrControl) {
 			return fmt.Errorf("route %d name must be a single line without control characters", i+1)
+		}
+		if route.Number != "" && !ValidNumber(route.Number) {
+			return fmt.Errorf("route %d number must be a phone number such as +6581234567", i+1)
 		}
 		if len(route.Recipients) == 0 {
 			return fmt.Errorf("route %d must have at least one recipient", i+1)

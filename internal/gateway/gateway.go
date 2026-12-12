@@ -368,7 +368,7 @@ func (g *Gateway) callBack(ctx context.Context, c Callback) {
 func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, path voice.Path,
 	route config.Route, number string) {
 	record := telegram.CallRecord{Language: g.cfg.Language, Outgoing: true, Number: number, Outcome: telegram.Failed,
-		Label: telegram.SIMLabel(g.cfg.Language, route.Name, device.OwnNumber, route.ICCID)}
+		Label: route.Label(g.cfg.Language, device.OwnNumber)}
 	defer func() { g.sendRecord(ctx, g.activeUser(), record) }()
 
 	callPath, err := g.modem.Dial(ctx, device.Path, number)

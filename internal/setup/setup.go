@@ -162,6 +162,9 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	routes, kept := compose(next.Routes, p, sims)
 	s.noteUnconfigured(next.Routes, p, sims)
 	next.Routes = routes
+	if err := s.askNumbers(next.Routes, sims); err != nil {
+		return err
+	}
 	if kept > 0 {
 		s.say(s.t.keptRoutes, kept)
 	}
@@ -723,7 +726,7 @@ func (s *session) listSIMs(sims []sim) {
 	}
 	s.say("%s", s.t.simsFound)
 	for _, item := range sims {
-		s.say("  %s", s.simLabel(item.Number, item.ICCID))
+		s.say("  %s", s.simLabel(s.numberOf(item), item.ICCID))
 	}
 }
 
@@ -803,7 +806,7 @@ func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []string
 	for {
 		// Show the SIM and its current recipients.
 		s.say("")
-		s.say("%s", s.simLabel(item.Number, item.ICCID))
+		s.say("%s", s.simLabel(s.numberOf(item), item.ICCID))
 		if cfgRoute != nil {
 			s.say(s.t.currentRecips, s.recipientNames(cfgRoute.Recipients, list))
 			s.say("%s", s.t.hintKeep)
@@ -834,6 +837,44 @@ func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []string
 			return ids, true, nil
 		}
 	}
+}
+
+// askNumbers asks for the phone number of each forwarded SIM that reports none and
+// has none configured, so notices can name it by number rather than by ICCID.
+func (s *session) askNumbers(routes []config.Route, sims []sim) error {
+	if s.opts.Yes {
+		return nil
+	}
+	for i, route := range routes {
+		if route.Number != "" || !slices.ContainsFunc(sims, func(item sim) bool { return item.ICCID == route.ICCID && item.Number == "" }) {
+			continue
+		}
+		for {
+			s.say(s.t.askNumber, s.simLabel("", route.ICCID))
+			line, err := s.readLine()
+			if err != nil {
+				return err
+			}
+			number := strings.NewReplacer(" ", "", "-", "").Replace(line)
+			if number == "" || config.ValidNumber(number) {
+				routes[i].Number = number
+				break
+			}
+			s.say("%s", s.t.badNumber)
+		}
+	}
+	return nil
+}
+
+// numberOf is a SIM's phone number as it reports it, else as configured.
+func (s *session) numberOf(item sim) string {
+	if item.Number != "" {
+		return item.Number
+	}
+	if route := s.currentRoute(item.ICCID); route != nil {
+		return route.Number
+	}
+	return ""
 }
 
 // currentRoute returns the saved route for iccid, if any.

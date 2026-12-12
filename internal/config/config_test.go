@@ -535,3 +535,29 @@ func TestBotOnlyAndGroupRecipients(t *testing.T) {
 		t.Fatalf("calls %v, %v", full != nil && full.Calls(), err)
 	}
 }
+
+func TestRouteNumberLabels(t *testing.T) {
+	route := baseRoute()
+	route.Name, route.Number = "", "+6581234567"
+	document := baseDocument()
+	document["routes"] = []Route{route}
+	cfg, err := Load(writeFixture(t, document, validSecrets(), 0600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := cfg.Route("89000000000000000001")
+	// The number the SIM reports wins; the configured one stands in; the ICCID is last.
+	for _, test := range []struct{ own, want string }{{"+6590000000", "+6590000000"}, {"", "+6581234567"}} {
+		if label := got.Label(LanguageEnglish, test.own); label != test.want {
+			t.Errorf("own %q: label %q", test.own, label)
+		}
+	}
+	if label := (Route{ICCID: "89000000000000000001"}).Label(LanguageEnglish, ""); label != "ICCID ending 0001" {
+		t.Errorf("label %q", label)
+	}
+	route.Number = "call me"
+	document["routes"] = []Route{route}
+	if _, err := Load(writeFixture(t, document, validSecrets(), 0600)); err == nil || strings.Contains(err.Error(), "call me") {
+		t.Fatalf("got %v", err)
+	}
+}

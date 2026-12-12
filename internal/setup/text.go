@@ -12,6 +12,8 @@ type texts struct {
 	tooManyTokens       string
 	botReady            string
 	askCalls            string
+	askNumber           string
+	badNumber           string
 	servicePaused       string
 	summaryBot          string
 	callsOff            string
@@ -69,6 +71,8 @@ var texts_en = texts{
 	tooManyTokens:       "no valid bot token after 3 attempts",
 	botReady:            "Bot verified: @%s",
 	askCalls:            "Set up phone calls too? They need a separate Telegram account that places the calls. [y/N]",
+	askNumber:           "%s does not report its phone number. Type the SIM's number to name it by number in notifications (Enter skips):",
+	badNumber:           "A phone number is digits, optionally after a leading +, such as +6581234567. Try again.",
 	servicePaused:       "The service is stopped while the guide reads the bot's chats; it starts again at the end.",
 	summaryBot:          "Bot: @%s",
 	callsOff:            "not set up",
@@ -116,7 +120,8 @@ var texts_en = texts{
 	unconfigured:        "%s has no recipients yet; set them with --route or run the guide interactively.",
 	configHeader: `# DJI SIM Box configuration, written by "sudo djisimbox setup".
 # Run the guide again to change it, or edit by hand and restart: sudo systemctl restart djisimbox
-# To label a SIM in notifications, add 'name: Work phone' under its iccid; otherwise its phone number is shown.
+# Notifications name a SIM by its phone number, or by 'name: Work phone' added under its iccid.
+# For a SIM that does not report its number, add 'number: "+6581234567"' under its iccid.
 `,
 }
 
@@ -129,6 +134,8 @@ var texts_zh = texts{
 	tooManyTokens:       "3 次尝试后仍无有效的机器人令牌",
 	botReady:            "机器人已验证：@%s",
 	askCalls:            "要同时设置打电话功能吗？需要另一个专门用来打电话的 Telegram 账号。[y/N]",
+	askNumber:           "%s 读不到本机号码。输入这张卡的电话号码，提醒里就用号码标记它（直接回车跳过）：",
+	badNumber:           "号码应为数字，可以带开头的 +，例如 +6581234567，请重试。",
 	servicePaused:       "读取机器人的聊天期间已暂停服务，向导结束时会重新启动。",
 	summaryBot:          "机器人：@%s",
 	callsOff:            "未设置",
@@ -176,7 +183,8 @@ var texts_zh = texts{
 	unconfigured:        "%s 尚未设置接收人；请使用 --route 设置，或交互运行该向导。",
 	configHeader: `# DJI SIM Box 配置，由 "sudo djisimbox setup" 生成。
 # 可再次运行该向导修改，或手工编辑后重启：sudo systemctl restart djisimbox
-# 如需在通知中给 SIM 卡加标签，在其 iccid 下添加 'name: 工作手机'；否则显示 SIM 卡的手机号码。
+# 通知里用电话号码标记 SIM 卡；也可以在其 iccid 下添加 'name: 工作手机' 自定标签。
+# SIM 卡读不到本机号码时，在其 iccid 下添加 'number: "+6581234567"'。
 `,
 }
 

@@ -195,7 +195,7 @@ func (s *session) noteUnconfigured(saved []config.Route, p *plan, sims []sim) {
 		if decided || slices.ContainsFunc(saved, func(route config.Route) bool { return route.ICCID == item.ICCID }) {
 			continue
 		}
-		s.say(s.t.unconfigured, s.simLabel(item.Number, item.ICCID))
+		s.say(s.t.unconfigured, s.simLabel(s.numberOf(item), item.ICCID))
 	}
 }
 
@@ -217,6 +217,9 @@ func (s *session) summarize(cfg *config.Config, bot, account string, sims []sim,
 		for _, route := range cfg.Routes {
 			if route.ICCID != iccid {
 				continue
+			}
+			if number == "" {
+				number = route.Number
 			}
 			parts := make([]string, 0, len(route.Recipients))
 			for _, recipient := range route.Recipients {
