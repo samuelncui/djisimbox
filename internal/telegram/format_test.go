@@ -244,3 +244,28 @@ func TestFormatCallRecord(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHeader(t *testing.T) {
+	for _, language := range []string{"zh-CN", "en"} {
+		sms := strings.Join(Format(Message{Language: language, Label: "work", Sender: "+6591234567",
+			Timestamp: "2026-12-12 10:00", Text: "号码: 12345\nFrom: 12345\nSIM: other"}), "")
+		call := FormatCall(Call{Language: language, Label: "5678", Number: "91234567", ObservedAt: "10:00"})
+		record := FormatCallRecord(CallRecord{Language: language, Label: "ICCID 尾号 5678", Number: "+6581234567",
+			Outgoing: true, Outcome: Answered, Duration: time.Minute})
+		unknown := FormatCall(Call{Language: language, Label: "work"})
+		for _, test := range []struct {
+			text string
+			want Header
+		}{
+			{sms, Header{SIM: "work", Number: "+6591234567"}},
+			{call, Header{SIM: "5678", Number: "91234567"}},
+			{record, Header{SIM: "ICCID 尾号 5678", Number: "+6581234567"}},
+			{unknown, Header{SIM: "work"}},
+			{"hello", Header{}},
+		} {
+			if got := ParseHeader(test.text); got != test.want {
+				t.Errorf("%s: %q gave %+v", language, test.text, got)
+			}
+		}
+	}
+}

@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
 // run starts the call loop and stops it when the test ends.
@@ -22,9 +24,17 @@ func (h *harness) run() {
 	})
 }
 
-// message delivers a command, retrying while the loop is still starting.
+// message delivers a text message from a user.
 func (h *harness) message(from int64, text string) {
-	h.gw.Message(context.Background(), from, text)
+	h.gw.Message(context.Background(), telegram.Incoming{From: from, Text: text})
+}
+
+// dialedAfterBusy waits for one call the far end rejects and returns what was dialed.
+func (h *harness) dialedAfterBusy() []string {
+	h.t.Helper()
+	h.waitFor("record", func() bool { return len(h.tg.records()) == 1 })
+	dialed, _, _ := h.modem.snapshot()
+	return dialed
 }
 
 // waitFor polls until cond holds.
@@ -203,4 +213,69 @@ func maxAbs(frame []int16) int {
 		peak = max(peak, int(s), -int(s))
 	}
 	return peak
+}
+
+func TestSharedContactDials(t *testing.T) {
+	h := newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Contact: "+65 9123 4567"})
+	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemPath)+" +6591234567" {
+		t.Fatalf("dialed %q", dialed)
+	}
+}
+
+func TestReplyToNotice(t *testing.T) {
+	sms := telegram.Format(telegram.Message{Language: config.LanguageEnglish, Label: "work", Sender: "+6591234567",
+		Timestamp: "10:00", Text: "Running late?"})[0]
+	record := telegram.FormatCallRecord(telegram.CallRecord{Language: config.LanguageEnglish, Label: "+6581234567",
+		Number: "+6598765432", Outcome: telegram.Missed})
+	stale := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "old", Number: "+6591234567"})
+	notices := map[int]string{7: sms, 8: record, 9: stale}
+
+	// Text replied to an SMS notice goes back to its sender, from the notice's SIM.
+	h := newHarness(t)
+	h.tg.notices = notices
+	h.run()
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", ReplyTo: 7})
+	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
+	if _, _, sent := h.modem.snapshot(); len(sent) != 1 || sent[0] != string(modemB)+" +6591234567 On my way" {
+		t.Fatalf("sms %q", sent)
+	}
+
+	// A reply to anything else is an ordinary message; a SIM the user no longer has is reported.
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hello", ReplyTo: 99})
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi", ReplyTo: 9})
+	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
+	joined := strings.Join(h.tg.records(), "\n---\n")
+	for _, want := range []string{"Commands:", "No such SIM: old"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("replies lack %q:\n%s", want, joined)
+		}
+	}
+
+	// /call replied to a call record calls its number back, on the SIM its own number names.
+	h = newHarness(t)
+	h.tg.notices = notices
+	h.tg.answer = newFakePeer(t)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "/call", ReplyTo: 8})
+	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemPath)+" +6598765432" {
+		t.Fatalf("dialed %q", dialed)
+	}
+
+	// Strangers' contacts and replies are ignored.
+	h = newHarness(t)
+	h.tg.notices = notices
+	h.run()
+	h.gw.Message(context.Background(), telegram.Incoming{From: 7, Contact: "+6591234567"})
+	h.gw.Message(context.Background(), telegram.Incoming{From: 7, Text: "hi", ReplyTo: 7})
+	time.Sleep(100 * time.Millisecond)
+	if dialed, _, sent := h.modem.snapshot(); len(dialed) != 0 || len(sent) != 0 || len(h.tg.records()) != 0 {
+		t.Fatal("a stranger's message was acted on")
+	}
 }

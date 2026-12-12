@@ -45,6 +45,9 @@ type Telegram interface {
 	// EndCall hangs up the current Telegram call.
 	EndCall(ctx context.Context) error
 	Send(ctx context.Context, chatID, text string) (int64, error)
+	// Replied reads the SIM and number of the account's notice or call record with
+	// this message ID; it is empty for any other message.
+	Replied(ctx context.Context, id int) (telegram.Header, error)
 }
 
 // Peer is a connected Telegram call carrying Opus audio.

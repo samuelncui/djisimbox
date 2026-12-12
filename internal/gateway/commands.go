@@ -16,6 +16,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
@@ -37,6 +38,8 @@ var replies = map[string]words{
 	config.LanguageChinese: {
 		help: "可用命令：\n" +
 			"/call 号码：先打给你，你接起后再拨出\n" +
+			"分享通讯录联系人：拨打这个号码\n" +
+			"回复短信提醒或通话记录：发文字即回短信，发 /call 即回拨\n" +
 			"/sms 号码 内容：发短信\n" +
 			"/hangup：挂断当前通话\n" +
 			"通话中发数字：按键音\n" +
@@ -54,6 +57,8 @@ var replies = map[string]words{
 	config.LanguageEnglish: {
 		help: "Commands:\n" +
 			"/call NUMBER: I call you first, then dial once you answer\n" +
+			"Share a contact: call its number\n" +
+			"Reply to an SMS notice or call log: text sends an SMS back, /call calls back\n" +
 			"/sms NUMBER TEXT: send an SMS\n" +
 			"/hangup: end the current call\n" +
 			"Digits during a call: keypad tones\n" +
@@ -77,13 +82,86 @@ func (g *Gateway) words() words {
 	return replies[config.LanguageChinese]
 }
 
-// Message handles text a user sent to the account. Only recipients of a route may
-// use it; everyone else is ignored. It returns quickly: replies and SMS run in the background.
-func (g *Gateway) Message(ctx context.Context, from int64, text string) {
-	routes := g.routesFor(from)
+// Message handles a message a user sent to the account. Only recipients of a route
+// may use it; everyone else is ignored. It returns quickly: replies and SMS run in
+// the background.
+func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
+	routes := g.routesFor(m.From)
 	if len(routes) == 0 {
 		return
 	}
+	switch {
+	case m.Contact != "":
+		g.requestDial(ctx, m.From, routes[0], m.Contact)
+	case m.ReplyTo != 0:
+		// Reading the replied message needs the network; the update loop must not wait.
+		g.tasks.Go(func() { g.reply(ctx, m, routes) })
+	default:
+		g.command(ctx, m.From, m.Text, routes)
+	}
+}
+
+// reply acts on a reply to a notice or call record: /call calls its number back and
+// other text goes to it as an SMS, from the notice's SIM. A reply to any other
+// message, and digits during the user's call, are handled as ordinary messages.
+func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []config.Route) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	text := strings.TrimSpace(m.Text)
+	if compact := normalize(text); tones.MatchString(compact) && g.sendTones(ctx, m.From, strings.ToUpper(compact)) {
+		return
+	}
+	call := strings.EqualFold(text, "/call")
+	if text == "" || (strings.HasPrefix(text, "/") && !call) {
+		g.command(ctx, m.From, m.Text, routes)
+		return
+	}
+	header, err := g.telegram.Replied(ctx, m.ReplyTo)
+	if err != nil {
+		g.log.Warn("read replied message failed", "error", err)
+	}
+	if header.Number == "" {
+		g.command(ctx, m.From, m.Text, routes)
+		return
+	}
+	route, ok := g.routeByLabel(ctx, routes, header.SIM)
+	if !ok {
+		g.send(ctx, m.From, fmt.Sprintf(g.words().unknownSIM, header.SIM))
+		return
+	}
+	if call {
+		g.requestDial(ctx, m.From, route, header.Number)
+		return
+	}
+	number := normalize(header.Number)
+	if !dialable.MatchString(number) {
+		g.send(ctx, m.From, fmt.Sprintf(g.words().badNumber, header.Number))
+		return
+	}
+	g.sendSMS(ctx, m.From, route, number, text)
+}
+
+// routeByLabel finds the user's route that a notice's SIM label names, by the rule
+// of telegram.SIMLabel; a user with one route needs no match.
+func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label string) (config.Route, bool) {
+	if len(routes) == 1 {
+		return routes[0], true
+	}
+	devices, _ := g.modem.Devices(ctx) // Without them, labels that are own numbers do not match.
+	for _, route := range routes {
+		ownNumber := ""
+		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
+			ownNumber = devices[i].OwnNumber
+		}
+		if telegram.SIMLabel(g.cfg.Language, route.Name, ownNumber, route.ICCID) == label {
+			return route, true
+		}
+	}
+	return config.Route{}, false
+}
+
+// command handles a text command or a bare number.
+func (g *Gateway) command(ctx context.Context, from int64, text string, routes []config.Route) {
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return

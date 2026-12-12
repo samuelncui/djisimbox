@@ -232,6 +232,50 @@ func formatHeader(w wording, title, label, number, timestamp string) string {
 	return header.String()
 }
 
+// Header is what a notice or call record says about its SIM and the other party.
+type Header struct {
+	// SIM is the SIM's label as SIMLabel wrote it.
+	SIM string
+	// Number is the other party; empty when the notice gave none.
+	Number string
+}
+
+// ParseHeader reads the SIM and number back from a notice or call record this
+// package formatted, in either language. Only the lines before the first blank
+// line are read, so an SMS body cannot pass for a header.
+func ParseHeader(text string) Header {
+	var header Header
+	for line := range strings.Lines(text) {
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		if value, ok := strings.CutPrefix(line, "SIM: "); ok && header.SIM == "" {
+			header.SIM = value
+			continue
+		}
+		for _, w := range wordings {
+			value, ok := strings.CutPrefix(line, w.from)
+			if !ok {
+				value, ok = strings.CutPrefix(line, w.number)
+			}
+			if ok && header.Number == "" && !isUnknownNumber(value) {
+				header.Number = value
+			}
+		}
+	}
+	return header
+}
+
+func isUnknownNumber(value string) bool {
+	for _, w := range wordings {
+		if value == w.unknownNumber {
+			return true
+		}
+	}
+	return false
+}
+
 func headerValue(value string) string {
 	// Keep metadata from injecting lines while accepting arbitrary Unicode names.
 	value = strings.Map(func(value rune) rune {

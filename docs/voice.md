@@ -27,6 +27,8 @@ After every call a call log message follows: answered (with duration), missed, d
 | Digits during a call | Keypad tones, for menus |
 | `/hangup` | Ends the current call |
 | `/sms NUMBER TEXT` | Sends an SMS and replies with the result |
+| Share a contact from your address book | Same as `/call` with its number |
+| Reply to an SMS notice, call notice or call log | Reply `/call` to call that number back, or any other text to send it to that number as an SMS, from the same SIM |
 
 With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last digits of its ICCID right after the command, for example `/call @5678 +6591234567` or `/sms @5678 +6591234567 On my way`. Any other message gets the list of commands.
 

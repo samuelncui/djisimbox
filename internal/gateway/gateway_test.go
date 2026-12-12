@@ -17,6 +17,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
@@ -121,6 +122,12 @@ type fakeTelegram struct {
 	rang    chan time.Time
 	ends    int
 	sent    []string
+	// notices are the account's messages by ID, for replies to them.
+	notices map[int]string
+}
+
+func (t *fakeTelegram) Replied(_ context.Context, id int) (telegram.Header, error) {
+	return telegram.ParseHeader(t.notices[id]), nil
 }
 
 func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {

@@ -107,21 +107,29 @@ func TestDisplayName(t *testing.T) {
 	}
 }
 
-func TestIncomingText(t *testing.T) {
+func TestIncomingMessage(t *testing.T) {
+	bob := &tg.PeerUser{UserID: 700000001}
+	reply := &tg.MessageReplyHeader{}
+	reply.SetReplyToMsgID(42)
 	for _, test := range []struct {
 		name    string
 		message tg.MessageClass
-		from    int64
+		want    Incoming
 		ok      bool
 	}{
-		{"private message", &tg.Message{PeerID: &tg.PeerUser{UserID: 700000001}, Message: "/call +6591234567"}, 700000001, true},
-		{"our own message", &tg.Message{Out: true, PeerID: &tg.PeerUser{UserID: 700000001}, Message: "hi"}, 0, false},
-		{"group message", &tg.Message{PeerID: &tg.PeerChat{ChatID: 5}, Message: "hi"}, 0, false},
-		{"service message", &tg.MessageService{PeerID: &tg.PeerUser{UserID: 700000001}}, 0, false},
+		{"private message", &tg.Message{PeerID: bob, Message: "/call +6591234567"},
+			Incoming{From: 700000001, Text: "/call +6591234567"}, true},
+		{"shared contact", &tg.Message{PeerID: bob, Media: &tg.MessageMediaContact{PhoneNumber: "+65 9123 4567"}},
+			Incoming{From: 700000001, Contact: "+65 9123 4567"}, true},
+		{"reply", &tg.Message{PeerID: bob, Message: "ok", ReplyTo: reply},
+			Incoming{From: 700000001, Text: "ok", ReplyTo: 42}, true},
+		{"our own message", &tg.Message{Out: true, PeerID: bob, Message: "hi"}, Incoming{}, false},
+		{"group message", &tg.Message{PeerID: &tg.PeerChat{ChatID: 5}, Message: "hi"}, Incoming{}, false},
+		{"service message", &tg.MessageService{PeerID: bob}, Incoming{}, false},
 	} {
-		from, _, ok := incomingText(test.message)
-		if from != test.from || ok != test.ok {
-			t.Errorf("%s: got %d %v", test.name, from, ok)
+		got, ok := incomingMessage(test.message)
+		if got != test.want || ok != test.ok {
+			t.Errorf("%s: got %+v %v", test.name, got, ok)
 		}
 	}
 }

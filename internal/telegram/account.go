@@ -164,15 +164,47 @@ func (a *Account) Run(ctx context.Context) error {
 	return wrapRun(err)
 }
 
-// OnMessage registers fn for text that users send to the account in private chats.
+// Incoming is a message a user sent to the account in a private chat.
+type Incoming struct {
+	From int64
+	Text string
+	// Contact is the phone number of a shared contact card; empty for other messages.
+	Contact string
+	// ReplyTo is the ID of the message this one replies to; 0 when it replies to none.
+	ReplyTo int
+}
+
+// OnMessage registers fn for messages that users send to the account in private chats.
 // fn runs on the update loop and must return quickly. Register before Run.
-func (a *Account) OnMessage(fn func(ctx context.Context, from int64, text string)) {
+func (a *Account) OnMessage(fn func(ctx context.Context, m Incoming)) {
 	a.dispatcher.OnNewMessage(func(ctx context.Context, _ tg.Entities, u *tg.UpdateNewMessage) error {
-		if from, text, ok := incomingText(u.Message); ok {
-			fn(ctx, from, text)
+		if m, ok := incomingMessage(u.Message); ok {
+			fn(ctx, m)
 		}
 		return nil
 	})
+}
+
+// Replied reads the notice or call record that the account sent as message id, so a
+// reply to it can act on its number. Any other message gives an empty Header.
+func (a *Account) Replied(ctx context.Context, id int) (Header, error) {
+	if err := a.waitReady(ctx); err != nil {
+		return Header{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	result, err := a.api().MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: id}})
+	if err != nil {
+		return Header{}, classify(err)
+	}
+	if messages, ok := result.AsModified(); ok {
+		for _, message := range messages.GetMessages() {
+			if msg, ok := message.(*tg.Message); ok && msg.ID == id && msg.Out {
+				return ParseHeader(msg.Message), nil
+			}
+		}
+	}
+	return Header{}, nil
 }
 
 // OnIncomingCall registers fn for Telegram calls to the account. fn must accept or
@@ -236,17 +268,24 @@ func (a *Account) waitReady(ctx context.Context) error {
 	}
 }
 
-// incomingText extracts the sender and text of a message another user sent in a private chat.
-func incomingText(message tg.MessageClass) (from int64, text string, ok bool) {
+// incomingMessage extracts a message another user sent in a private chat.
+func incomingMessage(message tg.MessageClass) (Incoming, bool) {
 	msg, isMessage := message.(*tg.Message)
 	if !isMessage || msg.Out {
-		return 0, "", false
+		return Incoming{}, false
 	}
 	peer, isUser := msg.PeerID.(*tg.PeerUser)
 	if !isUser {
-		return 0, "", false
+		return Incoming{}, false
 	}
-	return peer.UserID, msg.Message, true
+	m := Incoming{From: peer.UserID, Text: msg.Message}
+	if contact, ok := msg.Media.(*tg.MessageMediaContact); ok {
+		m.Contact = contact.PhoneNumber
+	}
+	if reply, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
+		m.ReplyTo, _ = reply.GetReplyToMsgID()
+	}
+	return m, true
 }
 
 func classifyOrNil(err error) error {
