@@ -287,7 +287,8 @@ func TestNoticeButtonsAndPrompts(t *testing.T) {
 
 	// The prompt and the in-call message name the SIM and number the way notices do.
 	for _, language := range []string{"zh-CN", "en"} {
-		for _, text := range []string{FormatSMSPrompt(language, "work", "+6591234567"), FormatInCall(language, "work", "+6591234567")} {
+		for _, text := range []string{FormatSMSPrompt(language, "work", "+6591234567", true),
+			FormatSMSPrompt(language, "work", "+6591234567", false), FormatInCall(language, "work", "+6591234567")} {
 			if got := ParseHeader(text); got != (Header{SIM: "work", Number: "+6591234567"}) {
 				t.Errorf("%q gave %+v", text, got)
 			}
@@ -296,5 +297,27 @@ func TestNoticeButtonsAndPrompts(t *testing.T) {
 	keypad := Keypad("en")
 	if len(keypad) != 5 || keypad[3][0].Data != ActionTone+"*" || keypad[4][0].Data != ActionHangup {
 		t.Fatalf("keypad %+v", keypad)
+	}
+}
+
+func TestNumberPrompts(t *testing.T) {
+	for _, language := range []string{"zh-CN", "en"} {
+		for _, ask := range []Ask{AskCallNumber, AskSMSNumber} {
+			if got := ParseHeader(FormatNumberPrompt(language, "work", ask)); got != (Header{SIM: "work", Ask: ask}) {
+				t.Errorf("%s %d: %+v", language, ask, got)
+			}
+		}
+	}
+	// Notices, records and other prompts ask for nothing.
+	for _, text := range []string{
+		FormatCallRecord(CallRecord{Language: "en", Number: "+6591234567"}),
+		FormatSMSPrompt("en", "work", "+6591234567", false),
+	} {
+		if got := ParseHeader(text); got.Ask != AskNothing {
+			t.Errorf("%q: %+v", text, got)
+		}
+	}
+	if got := ParseHeader("Call"); got.Ask != AskCallNumber {
+		t.Errorf("bare title: %+v", got)
 	}
 }

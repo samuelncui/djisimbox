@@ -355,3 +355,59 @@ func TestWithoutPhoneCalls(t *testing.T) {
 		t.Fatalf("menu %v", names)
 	}
 }
+
+func TestCommandsAskForWhatIsMissing(t *testing.T) {
+	// /call alone asks for the number; the reply, or a contact shared as the reply, is dialed.
+	h := newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.message(user, "/call")
+	h.waitFor("prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	_, prompts, _, _ := h.tg.shown()
+	if !strings.HasPrefix(prompts[0], "Call\nSIM: +6581234567\n\n") {
+		t.Fatalf("prompt %q", prompts[0])
+	}
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "+65 9123 4567", Replied: prompts[0]})
+	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemPath)+" +6591234567" {
+		t.Fatalf("dialed %q", dialed)
+	}
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Contact: "+6598765432", Replied: prompts[0]})
+	h.waitFor("second call", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 2 })
+	if dialed, _, _ := h.modem.snapshot(); dialed[1] != string(modemPath)+" +6598765432" {
+		t.Fatalf("dialed %q", dialed)
+	}
+
+	// /sms alone asks for the number, then for the text; /sms with a number asks for the text.
+	h = newHarness(t)
+	h.run()
+	h.message(user, "/sms")
+	h.waitFor("number prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	_, prompts, _, _ = h.tg.shown()
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "+6591234567", Replied: prompts[0]})
+	h.message(user, "/sms @work +6598765432")
+	h.waitFor("text prompts", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 3 })
+	_, prompts, _, _ = h.tg.shown()
+	for _, prompt := range prompts[1:] {
+		h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", Replied: prompt})
+	}
+	h.waitFor("sms", func() bool { _, _, sent := h.modem.snapshot(); return len(sent) == 2 })
+	_, _, sent := h.modem.snapshot()
+	slices.Sort(sent)
+	want := []string{string(modemPath) + " +6591234567 On my way", string(modemB) + " +6598765432 On my way"}
+	if strings.Join(sent, "|") != strings.Join(want, "|") {
+		t.Fatalf("sms %q", sent)
+	}
+
+	// Without phone calls, /call says so instead of asking.
+	h = newHarness(t)
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, func(int64) bool { return true },
+		slog.New(slog.NewTextHandler(&h.logs, nil)))
+	h.run()
+	h.message(user, "/call")
+	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
+	if _, prompts, _, _ := h.tg.shown(); len(prompts) != 0 || h.tg.records()[0] != "Phone calls are not set up." {
+		t.Fatalf("prompts %q, reply %q", prompts, h.tg.records())
+	}
+}

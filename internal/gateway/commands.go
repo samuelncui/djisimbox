@@ -41,9 +41,9 @@ type words struct {
 var replies = map[string]words{
 	config.LanguageChinese: {
 		helpTitle: "可用命令（输入框旁的菜单里也有）：",
-		helpSMS: "/sms 号码 内容：发短信\n" +
+		helpSMS: "/sms：发短信，会依次问你号码和内容；也可以一次写完 /sms 号码 内容\n" +
 			"短信提醒下点「回短信」，或直接回复提醒：给对方回短信",
-		helpCalls: "/call 号码，或直接发号码：先打给你，你接起后再拨出\n" +
+		helpCalls: "/call：打电话，会问你号码；也可以写 /call 号码，或直接发号码。先打给你，你接起后再拨出\n" +
 			"分享通讯录联系人：拨打这个号码\n" +
 			"提醒下点「回拨」，或回复提醒 /call：回拨\n" +
 			"通话中：用弹出的拨号盘按键或挂断，也可以直接发数字\n" +
@@ -60,16 +60,16 @@ var replies = map[string]words{
 		smsSent:     "短信已发送到 %s",
 		smsFailed:   "短信没有发出：%v",
 		calling:     "先打给你，接起后再拨出",
-		menuCall:    "打电话：/call 号码",
-		menuSMS:     "发短信：/sms 号码 内容",
+		menuCall:    "打电话",
+		menuSMS:     "发短信",
 		menuHangup:  "挂断当前通话",
 		menuHelp:    "使用说明",
 	},
 	config.LanguageEnglish: {
 		helpTitle: "Commands (also in the menu next to the input field):",
-		helpSMS: "/sms NUMBER TEXT: send an SMS\n" +
+		helpSMS: "/sms: send an SMS; I ask for the number, then the text. Or write it at once: /sms NUMBER TEXT\n" +
 			"Tap Reply by SMS under a notice, or reply to the notice: text the sender back",
-		helpCalls: "/call NUMBER, or just the number: I call you first, then dial once you answer\n" +
+		helpCalls: "/call: make a call; I ask for the number. Or write /call NUMBER, or just the number. I call you first, then dial once you answer\n" +
 			"Share a contact: call its number\n" +
 			"Tap Call back under a notice, or reply /call to it: call back\n" +
 			"During a call: tap the keypad that appears for tones or to hang up, or send digits\n" +
@@ -86,8 +86,8 @@ var replies = map[string]words{
 		smsSent:     "SMS sent to %s",
 		smsFailed:   "SMS not sent: %v",
 		calling:     "Calling you first; I dial once you answer",
-		menuCall:    "Call: /call NUMBER",
-		menuSMS:     "Send an SMS: /sms NUMBER TEXT",
+		menuCall:    "Make a call",
+		menuSMS:     "Send an SMS",
 		menuHangup:  "End the current call",
 		menuHelp:    "How to use",
 	},
@@ -133,34 +133,50 @@ func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
 		return
 	}
 	switch {
-	case m.Contact != "":
-		g.requestDial(ctx, m.From, routes[0], m.Contact)
 	case m.Replied != "":
 		g.tasks.Go(func() { g.reply(ctx, m, routes) })
+	case m.Contact != "":
+		g.requestDial(ctx, m.From, routes[0], m.Contact)
 	default:
 		g.command(ctx, m.From, m.Text, routes)
 	}
 }
 
-// reply acts on a reply to a notice, call record or SMS prompt: /call calls its
-// number back and other text goes to it as an SMS, from the notice's SIM. A reply to
-// any other message, and digits during the user's call, are ordinary messages.
+// reply acts on a reply to a notice, call record or prompt. To a message that names
+// a number, /call calls it back and other text goes to it as an SMS; to a prompt for a
+// number, the text or a shared contact is that number. Both use the message's SIM. A
+// reply to any other message, and digits during the user's call, are ordinary messages.
 func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []config.Route) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	text := strings.TrimSpace(m.Text)
+	if text == "" {
+		text = m.Contact
+	}
 	if compact := normalize(text); tones.MatchString(compact) && g.sendTones(ctx, m.From, strings.ToUpper(compact)) {
 		return
 	}
 	call := strings.EqualFold(text, "/call")
 	header := telegram.ParseHeader(m.Replied)
-	if text == "" || (strings.HasPrefix(text, "/") && !call) || header.Number == "" {
+	if text == "" || (strings.HasPrefix(text, "/") && !call) || (header.Number == "" && header.Ask == telegram.AskNothing) {
+		if m.Contact != "" && m.Text == "" {
+			g.requestDial(ctx, m.From, routes[0], m.Contact)
+			return
+		}
 		g.command(ctx, m.From, m.Text, routes)
 		return
 	}
 	route, ok := g.routeByLabel(ctx, routes, header.SIM)
 	if !ok {
 		g.send(ctx, m.From, fmt.Sprintf(g.words().unknownSIM, header.SIM))
+		return
+	}
+	switch header.Ask {
+	case telegram.AskCallNumber:
+		g.requestDial(ctx, m.From, route, text)
+		return
+	case telegram.AskSMSNumber:
+		g.askSMSText(ctx, m.From, header.SIM, text)
 		return
 	}
 	if call {
@@ -223,12 +239,38 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 		}
 		return g.words().calling
 	case telegram.ActionSMS:
-		prompt := telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, header.Number)
-		if _, err := g.chat.Prompt(ctx, strconv.FormatInt(p.From, 10), prompt); err != nil {
-			g.log.Warn("SMS prompt not sent", "error", err)
-		}
+		g.prompt(ctx, p.From, telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, header.Number, true))
 	}
 	return ""
+}
+
+// prompt asks the user for text that comes back as a reply.
+func (g *Gateway) prompt(ctx context.Context, user int64, text string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := g.chat.Prompt(ctx, strconv.FormatInt(user, 10), text); err != nil {
+		g.log.Warn("prompt not sent", "error", err)
+	}
+}
+
+// askSMSText asks for the text of an SMS to number, from the SIM label names.
+func (g *Gateway) askSMSText(ctx context.Context, user int64, label, number string) {
+	if number = normalize(number); !dialable.MatchString(number) {
+		g.send(ctx, user, fmt.Sprintf(g.words().badNumber, number))
+		return
+	}
+	g.prompt(ctx, user, telegram.FormatSMSPrompt(g.cfg.Language, label, number, false))
+}
+
+// labelFor names a route's SIM the way notices do.
+func (g *Gateway) labelFor(ctx context.Context, route config.Route) string {
+	ownNumber := ""
+	if devices, err := g.modem.Devices(ctx); err == nil {
+		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
+			ownNumber = devices[i].OwnNumber
+		}
+	}
+	return telegram.SIMLabel(g.cfg.Language, route.Name, ownNumber, route.ICCID)
 }
 
 // routeByLabel finds the user's route that a notice's SIM label names, by the rule
@@ -269,21 +311,30 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			g.later(ctx, from, fmt.Sprintf(g.words().unknownSIM, selector))
 			return
 		}
-		if len(args) == 0 {
-			g.later(ctx, from, g.help())
-			return
-		}
-		if command == "/call" {
+		switch {
+		case command == "/call" && g.phone == nil:
+			g.later(ctx, from, g.words().noPhone)
+		case command == "/call" && len(args) == 0:
+			// Ask for the number, so the command menu's /call works on its own.
+			g.tasks.Go(func() {
+				g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskCallNumber))
+			})
+		case command == "/call":
 			g.requestDial(ctx, from, route, strings.Join(args, ""))
-			return
+		case len(args) == 0:
+			g.tasks.Go(func() {
+				g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskSMSNumber))
+			})
+		case textAfter(text, args[0]) == "":
+			g.tasks.Go(func() { g.askSMSText(ctx, from, g.labelFor(ctx, route), args[0]) })
+		default:
+			number, body := normalize(args[0]), textAfter(text, args[0])
+			if !dialable.MatchString(number) {
+				g.later(ctx, from, fmt.Sprintf(g.words().badNumber, number))
+				return
+			}
+			g.tasks.Go(func() { g.sendSMS(ctx, from, route, number, body) })
 		}
-		number := normalize(args[0])
-		body := textAfter(text, args[0])
-		if !dialable.MatchString(number) || body == "" {
-			g.later(ctx, from, g.help())
-			return
-		}
-		g.tasks.Go(func() { g.sendSMS(ctx, from, route, number, body) })
 	case "/hangup":
 		if !g.hangUp(from) {
 			g.later(ctx, from, g.words().noCall)

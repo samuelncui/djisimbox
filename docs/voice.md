@@ -24,13 +24,13 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 
 | Command | What happens |
 | --- | --- |
-| `/call NUMBER`, or just the number | The phone-call account calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up |
+| `/call`, `/call NUMBER`, or just the number | The phone-call account calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up. `/call` alone, as the menu sends it, asks for the number: reply with it or share a contact |
 | Share a contact from your address book | Same as `/call` with its number |
 | Reply to a notice or call log | Reply `/call` to call that number back, or any other text to send it to that number as an SMS, from the same SIM |
 | Call the phone-call account on Telegram | It calls back your last caller |
 | Digits during a call | Keypad tones, like the keypad's buttons |
 | `/hangup` | Ends the current call |
-| `/sms NUMBER TEXT` | Sends an SMS and replies with the result; works without phone calls too |
+| `/sms`, `/sms NUMBER`, `/sms NUMBER TEXT` | Sends an SMS and replies with the result; whatever is missing is asked for, the number first, then the text. Works without phone calls too |
 
 With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last digits of its ICCID right after the command, for example `/call @5678 +6591234567` or `/sms @5678 +6591234567 On my way`. Any other message gets the list of commands.
 

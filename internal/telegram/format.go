@@ -21,6 +21,8 @@ type wording struct {
 	record, incoming, outgoing, number, result, answered, missed, declined, failed string
 	// Buttons and the messages that carry them.
 	callBack, replySMS, hangUp, inCall, keypadHint, smsPrompt, smsAsk string
+	// Prompts that ask for a number: to call, or to send an SMS to.
+	callPrompt, callAsk, newSMS, smsNumberAsk string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -31,7 +33,9 @@ var wordings = map[string]wording{
 		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
 		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通",
 		callBack: "回拨", replySMS: "回短信", hangUp: "挂断", inCall: "通话中", keypadHint: "点按键发送按键音。",
-		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。"},
+		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
+		callPrompt: "打电话", callAsk: "直接回复这条消息，写下要拨的号码，或分享一个联系人。",
+		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。"},
 	"en": {sms: "SMS", call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
@@ -39,7 +43,9 @@ var wordings = map[string]wording{
 		record:        "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
 		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect",
 		callBack: "Call back", replySMS: "Reply by SMS", hangUp: "Hang up", inCall: "On a call",
-		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text."},
+		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text.",
+		callPrompt: "Call", callAsk: "Reply to this message with the number to call, or share a contact.",
+		newSMS: "Send an SMS", smsNumberAsk: "Reply to this message with the recipient's number, or share a contact; the text comes next."},
 }
 
 func wordingFor(language string) wording {
@@ -286,11 +292,39 @@ func Keypad(language string) Keyboard {
 }
 
 // FormatSMSPrompt renders the request for the text of an SMS to number; a reply to
-// it is sent there, from the SIM label names.
-func FormatSMSPrompt(language, label, number string) string {
+// it is sent there, from the SIM label names. reply titles it as an answer to a notice.
+func FormatSMSPrompt(language, label, number string, reply bool) string {
 	w := wordingFor(language)
-	return formatParty(w, w.smsPrompt, label, number) + "\n\n" + w.smsAsk
+	title := w.newSMS
+	if reply {
+		title = w.smsPrompt
+	}
+	return formatParty(w, title, label, number) + "\n\n" + w.smsAsk
 }
+
+// FormatNumberPrompt renders the request for a number, from the SIM label names:
+// the number to call, or the number to send an SMS to. ParseHeader reads back which.
+func FormatNumberPrompt(language, label string, ask Ask) string {
+	w := wordingFor(language)
+	title, question := w.callPrompt, w.callAsk
+	if ask == AskSMSNumber {
+		title, question = w.newSMS, w.smsNumberAsk
+	}
+	if label = headerValue(label); label != "" {
+		title += "\nSIM: " + label
+	}
+	return title + "\n\n" + question
+}
+
+// Ask is what a prompt without a number asks for.
+type Ask uint8
+
+// What a prompt asks for.
+const (
+	AskNothing Ask = iota
+	AskCallNumber
+	AskSMSNumber
+)
 
 // formatParty renders a title with the SIM and number lines ParseHeader reads back.
 func formatParty(w wording, title, label, number string) string {
@@ -307,17 +341,25 @@ type Header struct {
 	SIM string
 	// Number is the other party; empty when the notice gave none.
 	Number string
+	// Ask is what a prompt without a number asks for; AskNothing for anything else.
+	Ask Ask
 }
 
-// ParseHeader reads the SIM and number back from a notice or call record this
-// package formatted, in either language. Only the lines before the first blank
+// ParseHeader reads the SIM and number back from a notice, call record or prompt
+// this package formatted, in either language. Only the lines before the first blank
 // line are read, so an SMS body cannot pass for a header.
 func ParseHeader(text string) Header {
 	var header Header
+	first := true
 	for line := range strings.Lines(text) {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			break
+		}
+		if first {
+			first = false
+			header.Ask = asks(line)
+			continue
 		}
 		if value, ok := strings.CutPrefix(line, "SIM: "); ok && header.SIM == "" {
 			header.SIM = value
@@ -333,7 +375,23 @@ func ParseHeader(text string) Header {
 			}
 		}
 	}
+	if header.Number != "" {
+		header.Ask = AskNothing // A prompt that names its number asks for the text.
+	}
 	return header
+}
+
+// asks tells a number prompt by its title line.
+func asks(title string) Ask {
+	for _, w := range wordings {
+		switch title {
+		case w.callPrompt:
+			return AskCallNumber
+		case w.newSMS:
+			return AskSMSNumber
+		}
+	}
+	return AskNothing
 }
 
 func isUnknownNumber(value string) bool {
