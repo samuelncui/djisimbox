@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"io"
 	"math/big"
-	"sync"
 
 	"github.com/go-faster/errors"
 
@@ -27,9 +26,14 @@ var (
 	// (dhValueMargin, p - dhValueMargin).
 	dhValueMargin = new(big.Int).Lsh(bigOne, keySize*8-64)
 
-	// checkedGroups caches groups that passed validate, keyed by
-	// SHA256(p) and g, so the primality test runs once per group.
-	checkedGroups sync.Map
+	// knownPrime is the prime Telegram uses, which TDLib has built in as well. Testing a
+	// prime takes a small board several seconds, while the user waits for the call.
+	knownPrime, _ = new(big.Int).SetString("c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f"+
+		"48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13ab"+
+		"dc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4"+
+		"a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d"+
+		"169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f"+
+		"0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b", 16)
 )
 
 // dhConfig holds the Diffie-Hellman group used for a call, as returned by
@@ -63,23 +67,18 @@ func getDHConfig(ctx context.Context, api *tg.Client) (*dhConfig, []byte, error)
 
 // validate checks the group like the official clients: p is a 2048-bit safe
 // prime (p and (p-1)/2 are prime) and g is 2..7 and generates the subgroup of
-// order (p-1)/2 (the p mod 4g condition).
+// order (p-1)/2 (the p mod 4g condition). CheckDH remembers a prime that passed.
 func (dh *dhConfig) validate() error {
 	if dh.p.Sign() <= 0 {
 		return errors.New("dh prime is not positive")
 	}
-	type groupKey struct {
-		p [sha256.Size]byte
-		g int
+	check := crypto.CheckDH
+	if dh.p.Cmp(knownPrime) == 0 {
+		check = crypto.CheckGP
 	}
-	key := groupKey{p: sha256.Sum256(dh.p.Bytes()), g: dh.g}
-	if _, ok := checkedGroups.Load(key); ok {
-		return nil
-	}
-	if err := crypto.CheckDH(dh.g, dh.p); err != nil {
+	if err := check(dh.g, dh.p); err != nil {
 		return errors.Wrap(err, "check dh group")
 	}
-	checkedGroups.Store(key, struct{}{})
 	return nil
 }
 

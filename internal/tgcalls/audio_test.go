@@ -30,9 +30,10 @@ func TestOnlyAudioIsProposed(t *testing.T) {
 	}
 }
 
-// TestCallConnectsWithAPeerThatOffersVideo runs both ends over a virtual network:
-// the callee's offers also carry video, at first and again during the call.
-func TestCallConnectsWithAPeerThatOffersVideo(t *testing.T) {
+// virtualCall returns both ends of a call on a virtual network, and a function that delivers
+// one end's signaling to the other, in order, after edit has changed it.
+func virtualCall(t *testing.T) (caller, callee *Conn, link func(from, to *Conn, edit func([]byte) []byte)) {
+	t.Helper()
 	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "192.0.2.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
 	if err != nil {
 		t.Fatal(err)
@@ -49,16 +50,15 @@ func TestCallConnectsWithAPeerThatOffersVideo(t *testing.T) {
 		c.net = net
 		return c
 	}
-	caller, callee := newPeer(true, "192.0.2.1"), newPeer(false, "192.0.2.2")
+	caller, callee = newPeer(true, "192.0.2.1"), newPeer(false, "192.0.2.2")
 	if err := router.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = router.Stop() })
 
-	// Signaling is delivered in order on one goroutine per direction.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	link := func(from, to *Conn, edit func([]byte) []byte) {
+	return caller, callee, func(from, to *Conn, edit func([]byte) []byte) {
 		queue := make(chan []byte, maxSignalingMessages)
 		from.emit = func(payload []byte) { queue <- edit(payload) }
 		go func() {
@@ -74,6 +74,12 @@ func TestCallConnectsWithAPeerThatOffersVideo(t *testing.T) {
 			}
 		}()
 	}
+}
+
+// TestCallConnectsWithAPeerThatOffersVideo runs both ends over a virtual network:
+// the callee's offers also carry video, at first and again during the call.
+func TestCallConnectsWithAPeerThatOffersVideo(t *testing.T) {
+	caller, callee, link := virtualCall(t)
 	video := mediaContent{Type: "video", Ssrc: "2000", PayloadTypes: []sigPayloadType{{ID: 100, Name: "VP8", Clockrate: 90000}}}
 	addVideo := func(payload []byte) []byte {
 		var msg negotiateChannelsMessage

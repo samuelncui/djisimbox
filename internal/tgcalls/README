@@ -8,6 +8,13 @@ Local changes, following the behaviour of the official clients:
 - At most 200 signaling messages are sent per call.
 - Only audio is negotiated: video is never offered, and a peer's video offer
   is answered with its audio alone. Group calls are removed.
+- Telegram's own DH prime is built in, as in TDLib, instead of being tested on
+  the first call.
+- Peer-reflexive ICE paths are used after 200 ms instead of pion's second.
+- A peer's offer is answered only once its audio can be received, candidates are
+  added without holding the connection's lock, and closing waits neither for
+  Telegram nor for a stuck media transport: each used to block a call for good.
+- An answer to an offer dropped in a race is ignored instead of answered.
 - One call is active at a time. Updates reach it only by its call ID; rejecting
   another call touches nothing else.
 - A call that fails to connect is discarded on the server, and Conn.Discard ends

@@ -56,7 +56,7 @@ func TestNegotiationFollowsTgcalls(t *testing.T) {
 }
 
 // TestNegotiationOfferRace: the initiator ignores a crossing offer; the callee
-// drops its own, answers, and may offer again.
+// drops its own, answers, and may offer again. An answer to the dropped offer is late.
 func TestNegotiationOfferRace(t *testing.T) {
 	caller := newContentNegotiation(true)
 	caller.proposeChannels(10)
@@ -65,12 +65,19 @@ func TestNegotiationOfferRace(t *testing.T) {
 	}
 
 	callee := newContentNegotiation(false)
-	callee.proposeChannels(10)
+	dropped := callee.proposeChannels(10)
 	if reply := callee.applyRemoteChannels(remoteOffer("6")); reply == nil || reply.ExchangeID != "6" {
 		t.Fatalf("callee must answer the initiator's offer, got %+v", reply)
 	}
-	if again := callee.proposeChannels(10); again == nil {
+	again := callee.proposeChannels(10)
+	if again == nil {
 		t.Fatal("callee must be able to offer again after dropping its offer")
+	}
+	if reply := callee.applyRemoteChannels(dropped); reply != nil || callee.pendingExchangeID != again.ExchangeID {
+		t.Fatalf("a late answer to the dropped offer was taken for a new offer: %+v", reply)
+	}
+	if callee.applyRemoteChannels(again); !callee.answered {
+		t.Fatal("the answer to the second offer was not taken")
 	}
 }
 

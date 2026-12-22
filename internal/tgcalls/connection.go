@@ -50,6 +50,12 @@ type Conn struct {
 	audioTrack *webrtc.TrackLocalStaticRTP
 	audioSSRC  uint32
 
+	// closeTimeout bounds stopping DTLS and SRTP; tests shorten it.
+	closeTimeout time.Duration
+	// signaling ends when the connection closes, and with it the requests emit makes.
+	signaling     context.Context
+	stopSignaling context.CancelFunc
+
 	mu              sync.Mutex
 	neg             *contentNegotiation
 	remoteReady     bool
@@ -58,6 +64,7 @@ type Conn struct {
 	recvCreated     bool
 	emitted         int
 	pendingRemote   []candidateDescription
+	pendingOffers   []*negotiateChannelsMessage
 	iceConnected    bool
 	dtlsConnected   bool
 	firedConnect    bool
@@ -72,7 +79,9 @@ type Conn struct {
 }
 
 func newConn(isOutgoing bool, logger log.Helper) *Conn {
-	return &Conn{isOutgoing: isOutgoing, log: logger}
+	c := &Conn{isOutgoing: isOutgoing, log: logger, closeTimeout: 5 * time.Second}
+	c.signaling, c.stopSignaling = context.WithCancel(context.Background())
+	return c
 }
 
 // AudioTrack returns the local audio track; write Opus RTP packets to it.
@@ -320,11 +329,12 @@ func (c *Conn) handleInitialSetup(data []byte) error {
 		return nil
 	}
 	c.remoteReady = true
-	for _, ic := range c.pendingRemote {
-		c.addRemoteCandidate(ic)
-	}
+	pending := c.pendingRemote
 	c.pendingRemote = nil
 	c.mu.Unlock()
+	for _, ic := range pending {
+		c.addRemoteCandidate(ic)
+	}
 
 	// pion's DTLSTransport.Start takes the remote peer's parameters and derives
 	// our own role as the inverse, so we pass the peer's role here.
@@ -361,14 +371,23 @@ func (c *Conn) handleInitialSetup(data []byte) error {
 }
 
 func (c *Conn) onDTLSStarted() {
+	// Take the offers that came before the transport was up.
 	c.mu.Lock()
 	c.dtlsStarted = true
+	offers := c.pendingOffers
+	c.pendingOffers = nil
+	c.mu.Unlock()
+	for _, msg := range offers {
+		c.negotiate(msg)
+	}
+
+	// Offer our own audio, unless that went out with an answer.
+	c.mu.Lock()
 	offer := c.neg.proposeChannels(c.audioSSRC)
 	c.mu.Unlock()
 	if offer != nil {
 		c.emitJSON(offer)
 	}
-	c.maybeCreateChannels()
 }
 
 func (c *Conn) handleCandidates(data []byte) error {
@@ -377,18 +396,22 @@ func (c *Conn) handleCandidates(data []byte) error {
 		return errors.Wrap(err, "decode Candidates")
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	ready := c.remoteReady
+	if !ready {
+		c.pendingRemote = append(c.pendingRemote, msg.Candidates...)
+	}
+	c.mu.Unlock()
+	if !ready {
+		return nil
+	}
 	for _, ic := range msg.Candidates {
-		if !c.remoteReady {
-			c.pendingRemote = append(c.pendingRemote, ic)
-			continue
-		}
 		c.addRemoteCandidate(ic)
 	}
 	return nil
 }
 
-// addRemoteCandidate parses and adds an SDP candidate line. Caller holds c.mu.
+// addRemoteCandidate parses and adds an SDP candidate line. The caller must not hold c.mu:
+// pion waits here for a transport being closed, whose state callback takes c.mu.
 func (c *Conn) addRemoteCandidate(ic candidateDescription) {
 	// Telegram advertises relay candidates as "reflector-<id>-<tag>.reflector"
 	// hostnames served by its custom reflector protocol (tgcalls ReflectorPort),
@@ -426,40 +449,52 @@ func (c *Conn) handleNegotiate(data []byte) error {
 		return errors.Wrap(err, "decode NegotiateChannels")
 	}
 	c.mu.Lock()
-	answer := c.neg.applyRemoteChannels(&msg)
-	var offer *negotiateChannelsMessage
-	if c.dtlsStarted {
-		// A callee that dropped its offer in a race offers again after answering.
-		offer = c.neg.proposeChannels(c.audioSSRC)
+	ready := c.dtlsStarted
+	if !ready {
+		c.pendingOffers = append(c.pendingOffers, &msg)
 	}
 	c.mu.Unlock()
+	if ready {
+		c.negotiate(&msg)
+	}
+	return nil
+}
+
+// negotiate applies a peer's offer or answer; the transport must be up. The peer sends audio
+// as soon as it has our answer, so the receiver comes first: a packet of a stream without
+// one stops pion from reading any more audio, and from closing the transport.
+func (c *Conn) negotiate(msg *negotiateChannelsMessage) {
+	c.mu.Lock()
+	answer := c.neg.applyRemoteChannels(msg)
+	// A callee that dropped its offer in a race offers again after answering.
+	offer := c.neg.proposeChannels(c.audioSSRC)
+	c.mu.Unlock()
+	c.createChannels()
 	if answer != nil {
 		c.emitJSON(answer)
 	}
 	if offer != nil {
 		c.emitJSON(offer)
 	}
-	c.maybeCreateChannels()
-	return nil
 }
 
-// maybeCreateChannels wires up RTP senders once the peer answered our offer, and
-// receivers once we answered the peer's, both after DTLS is up.
-func (c *Conn) maybeCreateChannels() {
+// createChannels wires up the RTP receiver once we accepted the peer's offer, and the
+// sender once the peer answered ours.
+func (c *Conn) createChannels() {
 	c.mu.Lock()
-	send := c.dtlsStarted && c.neg.answered && !c.sendCreated
-	recv := c.dtlsStarted && c.neg.incoming && !c.recvCreated
+	send := c.neg.answered && !c.sendCreated
+	recv := c.neg.incoming && !c.recvCreated
 	c.sendCreated = c.sendCreated || send
 	c.recvCreated = c.recvCreated || recv
 	peerAudio := c.neg.peerAudioSSRC()
 	c.mu.Unlock()
 
+	if recv {
+		c.recvTrack(webrtc.RTPCodecTypeAudio, peerAudio)
+	}
 	if send {
 		c.sendTrack(c.audioTrack, c.audioSSRC, 111)
 		c.sendMediaState()
-	}
-	if recv {
-		c.recvTrack(webrtc.RTPCodecTypeAudio, peerAudio)
 	}
 }
 
@@ -591,13 +626,33 @@ func (c *Conn) fireDisconnected() {
 // asynchronous state-change notifier goroutines have drained. Otherwise the
 // queued "closed" callback could fire (and log) after the caller — e.g. a test
 // — has already returned.
+//
+// Stopping SRTP is bounded: pion's session never stops after a packet of a stream that was
+// not announced, because only PeerConnection, which calls do not use, takes such streams
+// (srtp SessionSRTP.AcceptStream). The bound can go when pion's ORTC API takes or drops them.
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	dtls, ice, gatherer := c.dtls, c.ice, c.gatherer
 	c.mu.Unlock()
+
+	// pion's candidate callback sends to Telegram, and closing waits for the callback.
+	c.stopSignaling()
+
+	// Stop DTLS and SRTP while the network path still carries the goodbye.
 	if dtls != nil {
-		_ = dtls.Stop()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			_ = dtls.Stop()
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(c.closeTimeout):
+			c.log.Warn(context.Background(), "Media transport did not stop; closing its network path")
+		}
 	}
+
+	// Close the network path.
 	if ice != nil {
 		_ = ice.GracefulStop()
 	}

@@ -129,8 +129,8 @@ type contentNegotiation struct {
 	answered bool
 	// incoming: we answered the peer's offer, so its SSRCs are known.
 	incoming bool
-	// settled holds exchanges already completed in either direction. tgcalls
-	// treats an unsolicited answer as a new offer, so handling one twice would
+	// settled holds exchanges already completed in either direction, and offers we
+	// dropped, which the peer may still answer. tgcalls treats an unsolicited answer as a new offer, so handling one twice would
 	// make both sides answer each other forever.
 	settled map[string]bool
 
@@ -174,6 +174,7 @@ func (n *contentNegotiation) applyRemoteChannels(msg *negotiateChannelsMessage) 
 		if n.isOutgoing {
 			return nil // Offer race: the initiator wins and the peer offers again.
 		}
+		n.settled[n.pendingExchangeID] = true
 		n.pendingExchangeID = ""
 	}
 	answer := &negotiateChannelsMessage{Type: typeNegotiateChannels, ExchangeID: msg.ExchangeID}

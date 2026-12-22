@@ -293,10 +293,10 @@ func (c *Client) startCall(cl *call, key []byte, conns []tg.PhoneConnectionClass
 		c.mu.Lock()
 		input := cl.input
 		c.mu.Unlock()
-		if _, err := c.api.PhoneSendSignalingData(context.Background(), &tg.PhoneSendSignalingDataRequest{
+		if _, err := c.api.PhoneSendSignalingData(conn.signaling, &tg.PhoneSendSignalingDataRequest{
 			Peer: input,
 			Data: ct,
-		}); err != nil {
+		}); err != nil && conn.signaling.Err() == nil {
 			c.log.Warn(ctx, "Send signaling", log.Error(err))
 		}
 	}

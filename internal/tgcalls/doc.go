@@ -22,8 +22,8 @@
 // The transport uses direct ICE candidates (host and STUN/server-reflexive) and
 // the standard TURN servers Telegram lists for the call. Telegram also offers
 // relays served by its custom "reflector" protocol (tgcalls ReflectorPort), which
-// is not RFC TURN; those are skipped. A peer behind carrier NAT is reached through
-// Telegram's TURN servers.
+// is not RFC TURN; those are skipped. A peer behind carrier NAT is reached directly
+// where the NAT allows it, and otherwise through Telegram's TURN servers.
 //
 // # Signaling protocol
 //

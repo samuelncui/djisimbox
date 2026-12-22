@@ -47,6 +47,10 @@ func buildSettingEngine() webrtc.SettingEngine {
 	se := webrtc.SettingEngine{}
 	se.SetICETimeouts(30*time.Second, 60*time.Second, 2*time.Second)
 	se.SetSrflxAcceptanceMinWait(0)
+	// A phone behind a carrier's NAT often shows up only as a peer-reflexive candidate, which
+	// pion holds back for a second. Until signaling names it, a relay looks the same; the
+	// shorter wait leaves time for that, since the path chosen first is kept.
+	se.SetPrflxAcceptanceMinWait(200 * time.Millisecond)
 	se.SetNetworkTypes([]webrtc.NetworkType{
 		webrtc.NetworkTypeUDP4,
 		webrtc.NetworkTypeUDP6,
