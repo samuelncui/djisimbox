@@ -473,31 +473,31 @@ func TestBrokenConfigDeclined(t *testing.T) {
 
 func TestBrokenConfigStartOver(t *testing.T) {
 	h := newHarness(t)
-	// A bot-era file is replaced the same way as any unusable one.
+	// A file of an earlier format is replaced the same way as any unusable one.
 	if err := os.WriteFile(h.configPath(), []byte("version: 1\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	h.mustRun("y\n"+token+"\ny\n"+apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
 	assertRecipients(t, h.load(), iccidA, "700000001")
 	if !strings.Contains(h.out.String(), "djisimbox setup") {
-		t.Errorf("bot-era explanation missing:\n%s", h.out.String())
+		t.Errorf("explanation missing:\n%s", h.out.String())
 	}
 }
 
-func TestBrokenConfigKeepsSavedAPISettings(t *testing.T) {
+func TestBrokenConfigKeepsSavedSecrets(t *testing.T) {
 	h := newHarness(t).signedIn()
 	if err := os.WriteFile(h.configPath(), []byte("version: 7\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	secrets := "telegram:\n  api_id: 654321\n  api_hash: " + apiHash + "\n"
+	secrets := "telegram:\n  bot_token: " + token + "\n  api_id: 654321\n  api_hash: " + apiHash + "\n"
 	if err := os.WriteFile(h.secretsPath(), []byte(secrets), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Start over without being asked for the API settings again; only the bot token is new.
-	h.mustRun("y\n"+token+"\n1\n\n", Options{Language: "en"})
-	if cfg := h.load(); cfg.Account.APIID != 654321 || h.creds[0].APIID != 654321 {
-		t.Errorf("saved API settings not reused: %+v", h.creds)
+	// Start over without being asked for the bot token or the API settings again.
+	h.mustRun("y\n1\n\n", Options{Language: "en"})
+	if cfg := h.load(); cfg.BotToken != token || cfg.Account.APIID != 654321 || h.creds[0].APIID != 654321 {
+		t.Errorf("saved secrets not reused: %+v", h.creds)
 	}
 }
 

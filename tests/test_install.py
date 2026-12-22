@@ -267,9 +267,11 @@ printf '%s\\n' "$SETUP_MODE" "$OPT_LANG"; printf '[%s]\\n' "${{SETUP_ARGS[@]}}"
         self.assertEqual((self.fixture / "inner-args").read_text().splitlines(),
                          ["--setup", "--route=all=-", "--api-file", "/a b"])
 
-    def setup_step(self, args, config_exists, lang="zh-CN", setup_status=0, asked=0):
+    def setup_step(self, args, config_exists, lang="zh-CN", setup_status=0, asked=0, config="version: 2\n"):
+        (self.fixture / "examples").mkdir(exist_ok=True)
+        (self.fixture / "examples" / "config.yaml").write_text("# comment\nversion: 2 # format\n")
         if config_exists:
-            (self.config / "config.yaml").write_text("language: en\n")
+            (self.config / "config.yaml").write_text(config)
         (self.fixture / "djisimbox").write_text(
             '#!/bin/sh\nprintf "%s\\n" "$@" >"$FIXTURE/setup-args"\n'
             f'if [ {setup_status} = 0 ]; then echo x >"$FIXTURE/config/config.yaml"; echo x >"$FIXTURE/config/secrets.yaml"; fi\n'
@@ -279,6 +281,7 @@ printf '%s\\n' "$SETUP_MODE" "$OPT_LANG"; printf '[%s]\\n' "${{SETUP_ARGS[@]}}"
         return self.bash(f"""CONF_DIR="$FIXTURE/config" BIN="$FIXTURE/djisimbox" lang={lang} ASKED={asked}
 chown() {{ :; }}
 parse_args {quoted}
+check_config_format "$FIXTURE"
 setup_step
 printf 'START=%s\\n' "$START"
 """)
@@ -320,7 +323,19 @@ printf 'START=%s\\n' "$START"
         result = self.setup_step(["--setup"], True, setup_status=3)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("START=1", result.stdout)
-        self.assertEqual((self.config / "config.yaml").read_text(), "language: en\n")
+        self.assertEqual((self.config / "config.yaml").read_text(), "version: 2\n")
+
+    def test_configuration_of_another_format_needs_setup(self):
+        result = self.setup_step([], True, config="version: 1\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("START=1", result.stdout)
+        self.assertEqual(self.setup_args(), ["setup"])
+
+        # Without setup the service must not start on a configuration it cannot read.
+        self.assertIn("START=0", self.setup_step(["--no-setup"], True, config="version: 1\n").stdout)
+        result = self.setup_step([], True, config="version: 1\n", setup_status=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("START=", result.stdout)
 
     def test_language_option_skips_prompt(self):
         result = self.bash('parse_args --language en\nchoose_language "$FIXTURE/none.yaml"\nprintf "%s" "$lang"\n', input="1\n")

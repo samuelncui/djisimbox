@@ -193,11 +193,8 @@ func (c *Config) Route(iccid string) (Route, bool) {
 
 func (c *Config) validate() error {
 	// Validate process-wide limits before building any routing state.
-	if c.Version == 1 {
-		return errors.New("version 1 is the old format; run djisimbox setup to convert it")
-	}
 	if c.Version != Version {
-		return fmt.Errorf("version must be %d", Version)
+		return fmt.Errorf("version must be %d; run djisimbox setup to write a new configuration", Version)
 	}
 	if c.Language != LanguageChinese && c.Language != LanguageEnglish {
 		return errors.New("language must be zh-CN or en")

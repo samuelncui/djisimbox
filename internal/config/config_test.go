@@ -148,7 +148,7 @@ func TestParseValidatesDocumentsInMemory(t *testing.T) {
 	}
 	_, err = Parse([]byte("version: 1\n"), []byte(validSecrets()))
 	if err == nil || !strings.Contains(err.Error(), "djisimbox setup") {
-		t.Fatalf("a bot-era configuration must point to setup: %v", err)
+		t.Fatalf("a configuration of an earlier format must point to setup: %v", err)
 	}
 }
 
@@ -218,7 +218,7 @@ func TestLoadConfigurationValidation(t *testing.T) {
 		change func(map[string]any)
 	}{
 		{"missing version", func(doc map[string]any) { delete(doc, "version") }},
-		{"bot-era version", func(doc map[string]any) { doc["version"] = 1 }},
+		{"earlier version", func(doc map[string]any) { doc["version"] = 1 }},
 		{"unsupported version", func(doc map[string]any) { doc["version"] = 3 }},
 		{"relative session", func(doc map[string]any) { doc["session_file"] = "session.json" }},
 		{"unclean session", func(doc map[string]any) { doc["session_file"] = "/var/lib/../session.json" }},

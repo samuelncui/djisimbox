@@ -85,14 +85,12 @@ OPT_LANG=''
 CONF_DIR=/etc/djisimbox
 BIN=/usr/local/bin/djisimbox
 START=1
+KEEP=0
 YES=0
 ASKED=0
 VOICE=0
 VOICE_DIR=/usr/local/lib/djisimbox/voice
 VOICE_UNIT=/etc/systemd/system/djisimbox-adb.service
-# Earlier releases loaded the runtime with a udev-triggered script.
-LEGACY_VOICE_FILES=(/etc/systemd/system/djisimbox-voice-load.service /etc/udev/rules.d/95-djisimbox-voice.rules
-  /usr/local/sbin/djisimbox-voice-load)
 
 # Validate the command line; fill SETUP_MODE, SETUP_ARGS (forwarded verbatim) and OPT_LANG.
 parse_args() {
@@ -212,7 +210,7 @@ fetch_voice_runtime() {
   install -m 0644 "$manifest" "$dir/runtime.manifest"
 }
 
-# Install call-audio provisioning: the runtime files, the loader and its udev trigger.
+# Install call-audio provisioning: the runtime files and the ADB server djisimbox loads them through.
 voice_step() {
   local package=$1
   say '正在安装通话音频运行时...' 'Installing the call-audio runtime...'
@@ -220,11 +218,6 @@ voice_step() {
     DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends adb >/dev/null
   fi
   fetch_voice_runtime "$package/deploy/voice/runtime.manifest" "$VOICE_DIR"
-  if [[ -f ${LEGACY_VOICE_FILES[0]} ]]; then
-    systemctl disable --quiet djisimbox-voice-load 2>/dev/null || true
-  fi
-  rm -f "${LEGACY_VOICE_FILES[@]}"
-  udevadm control --reload
   install -m 0644 "$package/deploy/systemd/djisimbox-adb.service" "$VOICE_UNIT"
   systemctl daemon-reload
   # The service owns the ADB server from now on; djisimbox loads the runtime through it.
@@ -261,12 +254,27 @@ choose_language() {
   esac
 }
 
+# Print the format version a configuration file declares.
+config_format() { sed -n 's/^version:[[:space:]]*\([0-9]*\).*/\1/p' "$1"; }
+
+# Set KEEP=1 when the installed configuration has the format this package reads; the
+# packaged example shows which one that is. Any other format needs setup again.
+check_config_format() {
+  KEEP=0
+  [[ -f $CONF_DIR/config.yaml ]] || return 0
+  if [[ $(config_format "$CONF_DIR/config.yaml") == "$(config_format "$1/examples/config.yaml")" ]]; then
+    KEEP=1
+  else
+    say '现有配置是其他版本的格式，这个版本不能直接使用，需要重新设置。' \
+      'The existing configuration has another format, which this version cannot use; setup is needed again.'
+  fi
+}
+
 # Decide whether to run `djisimbox setup`; set START=0 when the service must not start yet.
 setup_step() {
-  local have=0 run=0
+  local have=$KEEP run=0
   local -a extra=()
   START=1
-  if [[ -f $CONF_DIR/config.yaml ]]; then have=1; fi
   if [[ $SETUP_MODE == force || ( $SETUP_MODE == auto && $have == 0 ) ]]; then run=1; fi
   if (( ! run )); then
     if (( have )); then
@@ -334,15 +342,16 @@ main() {
   install -m 0644 "$package/deploy/systemd/journald-djisimbox-volatile.conf" \
     /etc/systemd/system/systemd-journald@djisimbox.service.d/50-volatile.conf
   systemctl daemon-reload
-  if (( VOICE )) || [[ -f $VOICE_UNIT || -f ${LEGACY_VOICE_FILES[0]} ]]; then voice_step "$package"; fi
+  if (( VOICE )) || [[ -f $VOICE_UNIT ]]; then voice_step "$package"; fi
 
-  if [[ -f $CONF_DIR/config.yaml ]]; then
+  check_config_format "$package"
+  if (( KEEP )); then
     "$binary" check >/dev/null ||
       fail '新版本未通过配置或调制解调器检查，已保留正在运行的服务。' \
         'The new version failed the configuration or modem check; the running service is untouched.'
   fi
   if systemctl is-active --quiet djisimbox; then
-    trap 'if (( $? != 0 )); then systemctl start djisimbox || true; fi' EXIT
+    if (( KEEP )); then trap 'if (( $? != 0 )); then systemctl start djisimbox || true; fi' EXIT; fi
     systemctl stop djisimbox
   fi
   install -m 0755 "$binary" /usr/local/bin/djisimbox

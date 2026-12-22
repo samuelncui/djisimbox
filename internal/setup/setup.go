@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"go.yaml.in/yaml/v3"
-
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
@@ -346,37 +344,22 @@ func (s *session) startingPoint(existing *config.Config, loadErr error) (*config
 		fresh.SessionFile = s.opts.SessionFile
 	}
 
-	// Keep the bot token and API settings when the old secrets file still has them.
+	// Keep the bot token and API settings when the old secrets file is still valid.
 	fresh.BotToken, fresh.Account = savedSecrets(fresh.SecretsFile)
 	return fresh, nil
 }
 
-// savedSecrets returns the bot token and API settings of a secrets file, each only
-// when valid. A secrets file of the earlier account-only format still gives its API settings.
+// savedSecrets returns the bot token and API settings of a valid secrets file, or none.
 func savedSecrets(path string) (string, telegram.Credentials) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) > 1<<20 {
 		return "", telegram.Credentials{}
 	}
-	var parsed struct {
-		Telegram struct {
-			BotToken string `yaml:"bot_token"`
-			APIID    int    `yaml:"api_id"`
-			APIHash  string `yaml:"api_hash"`
-		} `yaml:"telegram"`
-	}
-	if yaml.Unmarshal(data, &parsed) != nil {
+	parsed, err := config.Parse([]byte(fmt.Sprintf("version: %d\n", config.Version)), data)
+	if err != nil {
 		return "", telegram.Credentials{}
 	}
-	token := parsed.Telegram.BotToken
-	if !config.ValidBotToken(token) {
-		token = ""
-	}
-	account := telegram.Credentials{APIID: parsed.Telegram.APIID, APIHash: parsed.Telegram.APIHash}
-	if !config.ValidCredentials(account) {
-		account = telegram.Credentials{}
-	}
-	return token, account
+	return parsed.BotToken, parsed.Account
 }
 
 // chooseBot settles the bot token: from --token-file, else the saved one, else a prompt.
