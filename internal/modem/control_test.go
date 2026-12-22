@@ -267,6 +267,7 @@ func TestRefused(t *testing.T) {
 		"org.freedesktop.ModemManager1.Error.Core.WrongState":            true,
 		"org.freedesktop.DBus.Error.AccessDenied":                        true,
 		"org.freedesktop.ModemManager1.Error.Message.NetworkTimeout":     false,
+		"org.freedesktop.ModemManager1.Error.Message.MeFailure":          false,
 		"org.freedesktop.ModemManager1.Error.Serial.ResponseTimeout":     false,
 		"org.freedesktop.ModemManager1.Error.Core.Aborted":               false,
 		"org.freedesktop.ModemManager1.Error.Core.Timeout":               false,

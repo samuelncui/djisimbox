@@ -253,7 +253,8 @@ func (c *Config) validate() error {
 		}
 		route.ICCID = strings.ToUpper(route.ICCID)
 		c.Routes[i].ICCID = route.ICCID
-		c.Routes[i].Name = strings.TrimSpace(route.Name)
+		// Messages show every space in a label as a plain one, and replies are matched by it.
+		c.Routes[i].Name = strings.Join(strings.Fields(route.Name), " ")
 		names[strings.ToLower(c.Routes[i].Name)]++
 		if _, ok := c.routeIndexes[route.ICCID]; ok {
 			return fmt.Errorf("route %d has a duplicate ICCID", i+1)

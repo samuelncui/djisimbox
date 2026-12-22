@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,8 +135,8 @@ var refusals = map[string]bool{
 }
 
 // refused reports an answer to Send that says the SMS was not sent. The modem and the network name
-// their refusals in the Message and MobileEquipment errors; a timeout there, like every other error,
-// leaves open whether the message is on its way.
+// their refusals in the Message and MobileEquipment errors; a timeout or an unspecific failure there,
+// like every other error, leaves open whether the message is on its way.
 func refused(err error) bool {
 	var failure dbus.Error
 	if !errors.As(err, &failure) {
@@ -146,7 +147,7 @@ func refused(err error) bool {
 		kind, named = strings.CutPrefix(failure.Name, service+".Error.MobileEquipment.")
 	}
 	if named {
-		return kind != "NetworkTimeout" && kind != "Unknown"
+		return !slices.Contains([]string{"NetworkTimeout", "Unknown", "MeFailure", "PhoneFailure"}, kind)
 	}
 	return refusals[failure.Name]
 }

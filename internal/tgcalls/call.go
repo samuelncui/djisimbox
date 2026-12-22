@@ -2,6 +2,7 @@ package tgcalls
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math/big"
 	"sync"
@@ -51,6 +52,9 @@ type call struct {
 
 // ErrEnded means Client.Discard ended the call while it was still being set up.
 var ErrEnded = errors.New("call ended during its setup")
+
+// ErrNotPlaced marks a failure before the server had taken an outgoing call, so nobody was rung.
+var ErrNotPlaced = errors.New("call not placed")
 
 // NewClient returns a Client bound to the given invoker.
 func NewClient(api *tg.Client, opts Options) *Client {
@@ -197,7 +201,7 @@ func (c *Client) inputOf(cl *call) tg.InputPhoneCall {
 func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (_ *Conn, err error) {
 	dh, serverRandom, err := getDHConfig(ctx, c.api)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrNotPlaced, err)
 	}
 	a, gAInt, err := dh.randomExp(c.rand, serverRandom)
 	if err != nil {
@@ -220,7 +224,7 @@ func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (_ *Conn, 
 	})
 	if err != nil {
 		c.clearActive(cl)
-		return nil, errors.Wrap(err, "request call")
+		return nil, fmt.Errorf("%w: %w", ErrNotPlaced, err)
 	}
 	waiting, ok := res.PhoneCall.(*tg.PhoneCallWaiting)
 	if !ok {

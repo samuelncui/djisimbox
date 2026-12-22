@@ -354,11 +354,18 @@ func TestShutdownEndsAPendingSMS(t *testing.T) {
 func TestSharedNameSelectsNoSIMByItself(t *testing.T) {
 	// Two of the user's SIMs have the same name: a command must not pick one of them silently.
 	routes := []config.Route{{ICCID: "89000000000000001111", Name: "Work"}, {ICCID: "89000000000000002222", Name: "work"}}
-	if _, typed, ok := pickRoute(routes, "@work +6591234567"); ok || !strings.EqualFold(typed, "work") {
-		t.Fatalf("ok=%v, typed %q", ok, typed)
+	if _, typed, err := pickRoute(routes, "@work +6591234567"); !errors.Is(err, errSharedName) || !strings.EqualFold(typed, "work") {
+		t.Fatalf("err=%v, typed %q", err, typed)
 	}
-	route, rest, ok := pickRoute(routes, "@2222 +6591234567")
-	if !ok || route.ICCID != routes[1].ICCID || rest != "+6591234567" {
-		t.Fatalf("route %v, rest %q, ok %v", route, rest, ok)
+	route, rest, err := pickRoute(routes, "@2222 +6591234567")
+	if err != nil || route.ICCID != routes[1].ICCID || rest != "+6591234567" {
+		t.Fatalf("route %v, rest %q, err %v", route, rest, err)
+	}
+
+	// A label that fits both, as two unnamed SIMs with one configured number, picks neither.
+	h := newHarness(t)
+	same := []config.Route{{ICCID: "89000000000000001111", Number: "+6591234567"}, {ICCID: "89000000000000002222", Number: "+6591234567"}}
+	if _, err := h.gw.routeByLabel(context.Background(), same, "+6591234567"); !errors.Is(err, errSharedName) {
+		t.Fatalf("err = %v", err)
 	}
 }

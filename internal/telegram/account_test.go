@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -282,6 +283,8 @@ func TestCallError(t *testing.T) {
 		want Reason
 	}{
 		{tgcalls.ErrEnded, ReasonOffline},
+		{fmt.Errorf("%w: %w", tgcalls.ErrNotPlaced, context.DeadlineExceeded), ReasonOffline},
+		{fmt.Errorf("%w: %w", tgcalls.ErrNotPlaced, tgerr.New(403, "USER_PRIVACY_RESTRICTED")), ReasonPrivacy},
 		{tgerr.New(400, "CALL_ALREADY_DECLINED"), ReasonWithdrawn},
 		{tgerr.New(403, "USER_PRIVACY_RESTRICTED"), ReasonPrivacy},
 		{errors.New("other"), ReasonOther},

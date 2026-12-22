@@ -336,6 +336,9 @@ func (a *Account) Call(ctx context.Context, userID int64) (*tgcalls.Conn, error)
 		return nil, err
 	}
 	peer, err := a.peer(ctx, live.api, userID)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, errNoAnswer
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +351,9 @@ func (a *Account) Call(ctx context.Context, userID int64) (*tgcalls.Conn, error)
 	return conn, nil
 }
 
+// errNoAnswer is a request Telegram did not answer in time: the connection is dead and not yet known to be.
+var errNoAnswer = &Error{kind: "no answer from Telegram", reason: ReasonOffline}
+
 // CallError classifies the failure to place or answer a call. What the other side did, such
 // as declining, stays a *tgcalls.DiscardedError; ReasonOf explains the rest.
 func CallError(err error) error {
@@ -355,6 +361,8 @@ func CallError(err error) error {
 	switch {
 	case errors.As(err, &discarded):
 		return discarded
+	case errors.Is(err, tgcalls.ErrNotPlaced) && errors.Is(err, context.DeadlineExceeded):
+		return errNoAnswer
 	case errors.Is(err, tgcalls.ErrEnded):
 		return &Error{kind: "connection lost while the call was set up", reason: ReasonOffline}
 	}

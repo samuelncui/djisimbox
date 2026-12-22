@@ -33,7 +33,7 @@ var (
 
 // words holds the gateway's replies for one language.
 type words struct {
-	busy, noCall, noPhone, unknownSIM, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
+	busy, noCall, noPhone, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
 	// Why an SMS or a SIM is not usable now.
 	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
@@ -61,6 +61,7 @@ var replies = map[string]words{
 		noCall:        "当前没有进行中的通话。",
 		noPhone:       "没有设置电话功能。",
 		unknownSIM:    "找不到这张卡：%s",
+		sharedName:    "有几张卡都叫 %s，分不清是哪张。请重新发命令，在后面加 @ 和 ICCID 末尾至少四位。",
 		badNumber:     "号码无效：%s",
 		unavailable:   "这张卡现在不能通话：%s",
 		noCallback:    "没有可以回拨的来电。",
@@ -103,6 +104,7 @@ var replies = map[string]words{
 		noCall:        "No call is in progress.",
 		noPhone:       "Phone calls are not set up.",
 		unknownSIM:    "No such SIM: %s",
+		sharedName:    "Several SIMs are named %s. Send the command again with @ and the last four or more characters of the ICCID.",
 		badNumber:     "Not a phone number: %s",
 		unavailable:   "This SIM cannot make calls now: %s",
 		noCallback:    "There is no incoming call to call back.",
@@ -209,9 +211,9 @@ func (g *Gateway) reply(service context.Context, m telegram.Incoming, routes []c
 		g.command(service, m.From, m.Text, routes)
 		return
 	}
-	route, ok := g.routeByLabel(ctx, routes, header.SIM)
-	if !ok {
-		g.send(ctx, m.From, fmt.Sprintf(g.words().unknownSIM, header.SIM))
+	route, err := g.routeByLabel(ctx, routes, header.SIM)
+	if err != nil {
+		g.send(ctx, m.From, g.simProblem(err, header.SIM))
 		return
 	}
 	switch header.Ask {
@@ -271,9 +273,9 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 	if header.Number == "" {
 		return ""
 	}
-	route, ok := g.routeByLabel(ctx, routes, header.SIM)
-	if !ok {
-		return fmt.Sprintf(g.words().unknownSIM, header.SIM)
+	route, err := g.routeByLabel(ctx, routes, header.SIM)
+	if err != nil {
+		return g.simProblem(err, header.SIM)
 	}
 	switch p.Data {
 	case telegram.ActionCall:
@@ -318,21 +320,38 @@ func (g *Gateway) labelFor(ctx context.Context, route config.Route) string {
 
 // routeByLabel finds the user's route that a notice's SIM label names, by the rule
 // of config.Route.Label; a user with one route needs no match.
-func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label string) (config.Route, bool) {
+func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label string) (config.Route, error) {
 	if len(routes) == 1 {
-		return routes[0], true
+		return routes[0], nil
 	}
+
+	// Compare with every route: a label that fits two of them must not pick either.
 	devices, _ := g.modem.Devices(ctx) // Without them, labels that are own numbers do not match.
+	var found []config.Route
 	for _, route := range routes {
 		ownNumber := ""
 		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
 			ownNumber = devices[i].OwnNumber
 		}
 		if route.Label(g.cfg.Language, ownNumber) == label {
-			return route, true
+			found = append(found, route)
 		}
 	}
-	return config.Route{}, false
+	switch len(found) {
+	case 0:
+		return config.Route{}, errNoSIM
+	case 1:
+		return found[0], nil
+	}
+	return config.Route{}, errSharedName
+}
+
+// simProblem tells why name selects no SIM.
+func (g *Gateway) simProblem(err error, name string) string {
+	if errors.Is(err, errSharedName) {
+		return fmt.Sprintf(g.words().sharedName, name)
+	}
+	return fmt.Sprintf(g.words().unknownSIM, name)
 }
 
 // command handles a text command or a bare number.
@@ -345,10 +364,10 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 	command := strings.ToLower(fields[0])
 	switch command {
 	case "/call", "/sms":
-		route, args, ok := pickRoute(routes, strings.TrimSpace(text[len(fields[0]):]))
+		route, args, err := pickRoute(routes, text[len(fields[0]):])
 		switch {
-		case !ok:
-			g.later(ctx, from, fmt.Sprintf(g.words().unknownSIM, args))
+		case err != nil:
+			g.later(ctx, from, g.simProblem(err, args))
 		case command == "/sms":
 			g.smsCommand(ctx, from, route, args)
 		case g.phone == nil:
@@ -506,15 +525,22 @@ func (g *Gateway) routesFor(user int64) []config.Route {
 	return routes
 }
 
+// Why "@name" selects no SIM.
+var (
+	errNoSIM      = errors.New("no such SIM")
+	errSharedName = errors.New("several SIMs have this name")
+)
+
 // pickRoute reads the optional "@name" before a command's arguments and returns the
 // SIM it selects and what follows. A name may contain spaces, so the longest name the
 // text starts with wins; otherwise the word ends the SIM's ICCID. Without a selector
-// the first SIM is used. When none matches, or a name fits several SIMs, ok is false and
+// the first SIM is used. When it selects none, the error is errNoSIM or errSharedName and
 // rest is what was typed.
-func pickRoute(routes []config.Route, args string) (_ config.Route, rest string, ok bool) {
+func pickRoute(routes []config.Route, args string) (_ config.Route, rest string, err error) {
+	args = strings.Join(strings.Fields(args), " ") // As in configured names, any space is a plain one.
 	selector, found := strings.CutPrefix(args, "@")
 	if !found {
-		return routes[0], args, true
+		return routes[0], args, nil
 	}
 	var named config.Route
 	same := 0
@@ -528,10 +554,10 @@ func pickRoute(routes []config.Route, args string) (_ config.Route, rest string,
 		same++
 	}
 	if same > 1 {
-		return config.Route{}, named.Name, false
+		return config.Route{}, named.Name, errSharedName
 	}
 	if named.Name != "" {
-		return named, strings.TrimSpace(selector[len(named.Name):]), true
+		return named, strings.TrimSpace(selector[len(named.Name):]), nil
 	}
 
 	// At least four characters of the ICCID, which may hold the letters A-F.
@@ -541,14 +567,14 @@ func pickRoute(routes []config.Route, args string) (_ config.Route, rest string,
 	}
 	rest = strings.TrimSpace(selector[len(word):])
 	if word == "" {
-		return routes[0], rest, true
+		return routes[0], rest, nil
 	}
 	for _, route := range routes {
 		if len(word) >= 4 && strings.HasSuffix(strings.ToUpper(route.ICCID), strings.ToUpper(word)) {
-			return route, rest, true
+			return route, rest, nil
 		}
 	}
-	return config.Route{}, word, false
+	return config.Route{}, word, errNoSIM
 }
 
 // startsWithName reports whether text begins with name, in any case, as whole words.

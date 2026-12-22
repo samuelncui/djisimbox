@@ -204,9 +204,9 @@ func TestSIMSelectorAndHelp(t *testing.T) {
 		}
 	}
 	// The ICCID's last digits select the second SIM.
-	route, rest, ok := pickRoute(h.gw.routesFor(user), "@9999 +6591234567")
-	if !ok || route.ICCID != iccidB || rest != "+6591234567" {
-		t.Fatalf("route %+v, rest %q, %v", route, rest, ok)
+	route, rest, err := pickRoute(h.gw.routesFor(user), "@9999 +6591234567")
+	if err != nil || route.ICCID != iccidB || rest != "+6591234567" {
+		t.Fatalf("route %+v, rest %q, %v", route, rest, err)
 	}
 }
 
