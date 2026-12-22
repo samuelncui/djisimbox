@@ -42,6 +42,8 @@ type call struct {
 	accepted  chan *tg.PhoneCallAccepted
 	confirmed chan *tg.PhoneCall
 	discarded chan *tg.PhoneCallDiscarded
+	// early holds the updates that arrived while the call's ID was still unknown.
+	early []tg.PhoneCallClass
 }
 
 // NewClient returns a Client bound to the given invoker.
@@ -74,12 +76,8 @@ func (c *Client) Handle(ctx context.Context, u *tg.UpdatePhoneCall) error {
 		if c.onIncoming != nil {
 			c.onIncoming(&IncomingCall{client: c, req: p})
 		}
-	case *tg.PhoneCallAccepted:
-		c.deliver(func(cl *call) { trySend(cl.accepted, p) })
-	case *tg.PhoneCall:
-		c.deliver(func(cl *call) { trySend(cl.confirmed, p) })
-	case *tg.PhoneCallDiscarded:
-		c.onDiscarded(p)
+	case *tg.PhoneCallAccepted, *tg.PhoneCall, *tg.PhoneCallDiscarded:
+		c.route(u.PhoneCall)
 	case *tg.PhoneCallWaiting:
 		c.log.Debug(ctx, "Call waiting", log.Int64("id", p.ID))
 	default:
@@ -112,27 +110,46 @@ func (c *Client) HandleSignalingData(ctx context.Context, u *tg.UpdatePhoneCallS
 	return nil
 }
 
-func (c *Client) onDiscarded(d *tg.PhoneCallDiscarded) {
+// route hands an update to the active call when it is about that call. An outgoing
+// call learns its ID only from phone.requestCall's result, so what arrives before
+// that is kept until setInput names the call.
+func (c *Client) route(update tg.PhoneCallClass) {
+	// Deliver under lock, so startCall sees either the hang-up or no connection yet.
 	c.mu.Lock()
-	cl := c.call
-	c.mu.Unlock()
-	if cl == nil {
-		return
+	var conn *Conn
+	var ended error
+	switch cl := c.call; {
+	case cl == nil:
+	case cl.input.ID == 0:
+		cl.early = append(cl.early, update)
+	default:
+		conn, ended = cl.take(update)
 	}
-	trySend(cl.discarded, d)
-	if cl.conn != nil {
-		_ = cl.conn.Close()
+	c.mu.Unlock()
+
+	// Closing blocks until the transport stops, so it happens outside the lock.
+	if conn != nil {
+		conn.endByPeer(ended)
 	}
 }
 
-// deliver runs fn against the active call under lock.
-func (c *Client) deliver(fn func(*call)) {
-	c.mu.Lock()
-	cl := c.call
-	c.mu.Unlock()
-	if cl != nil {
-		fn(cl)
+// take delivers an update about this call, ignoring other calls'. When the update
+// ends a call that has a connection, it returns the connection and why. The caller
+// holds Client.mu.
+func (cl *call) take(update tg.PhoneCallClass) (*Conn, error) {
+	if update.GetID() != cl.input.ID {
+		return nil, nil
 	}
+	switch p := update.(type) {
+	case *tg.PhoneCallAccepted:
+		trySend(cl.accepted, p)
+	case *tg.PhoneCall:
+		trySend(cl.confirmed, p)
+	case *tg.PhoneCallDiscarded:
+		trySend(cl.discarded, p)
+		return cl.conn, discardedError(p)
+	}
+	return nil, nil
 }
 
 func (c *Client) flushAcks(ctx context.Context, cl *call) {
@@ -162,7 +179,7 @@ func (c *Client) inputOf(cl *call) tg.InputPhoneCall {
 // Request places an outgoing call to user. It performs the DH exchange and
 // returns the media connection once the signaling handshake completes; the
 // connection becomes usable when its OnConnected callback fires.
-func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (*Conn, error) {
+func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (_ *Conn, err error) {
 	dh, serverRandom, err := getDHConfig(ctx, c.api)
 	if err != nil {
 		return nil, err
@@ -197,27 +214,27 @@ func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (*Conn, er
 	}
 	c.setInput(cl, tg.InputPhoneCall{ID: waiting.ID, AccessHash: waiting.AccessHash})
 
+	// From here on the call exists on the server: every failure ends it there.
+	reason := DiscardDisconnect
+	defer func() {
+		if err != nil {
+			c.abandon(ctx, cl, reason, err)
+		}
+	}()
+
 	var accepted *tg.PhoneCallAccepted
 	select {
 	case accepted = <-cl.accepted:
 	case d := <-cl.discarded:
-		c.clearActive(cl)
 		return nil, discardedError(d)
 	case <-ctx.Done():
 		// Withdraw the ringing call; otherwise the callee keeps ringing until the server times out.
-		discardCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_, _ = c.api.PhoneDiscardCall(discardCtx, &tg.PhoneDiscardCallRequest{
-			Peer:   tg.InputPhoneCall{ID: waiting.ID, AccessHash: waiting.AccessHash},
-			Reason: DiscardMissed.tl(),
-		})
-		cancel()
-		c.clearActive(cl)
+		reason = DiscardMissed
 		return nil, ctx.Err()
 	}
 
 	key, fingerprint, err := dh.computeKey(accepted.GB, a)
 	if err != nil {
-		c.clearActive(cl)
 		return nil, err
 	}
 	c.setInput(cl, tg.InputPhoneCall{ID: accepted.ID, AccessHash: accepted.AccessHash})
@@ -229,12 +246,10 @@ func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (*Conn, er
 		Protocol:       callProtocol(),
 	})
 	if err != nil {
-		c.clearActive(cl)
 		return nil, errors.Wrap(err, "confirm call")
 	}
 	obj, ok := confirm.PhoneCall.(*tg.PhoneCall)
 	if !ok {
-		c.clearActive(cl)
 		return nil, errors.Errorf("unexpected confirm-call response %T", confirm.PhoneCall)
 	}
 
@@ -265,17 +280,24 @@ func (c *Client) startCall(cl *call, key []byte, conns []tg.PhoneConnectionClass
 		}
 	}
 
+	conn.discard = func(ctx context.Context, reason DiscardReason) error { return c.end(ctx, cl, reason) }
+
 	c.mu.Lock()
 	cl.conn = conn
 	cl.sig = sig
 	c.mu.Unlock()
 
+	// A hang-up that arrived before there was a connection to close ends the call here.
+	select {
+	case d := <-cl.discarded:
+		return nil, discardedError(d)
+	default:
+	}
+
 	if err := conn.open(conns); err != nil {
-		c.clearActive(cl)
 		return nil, errors.Wrap(err, "open transport")
 	}
 	if err := conn.start(); err != nil {
-		c.clearActive(cl)
 		return nil, errors.Wrap(err, "start transport")
 	}
 	return conn, nil
@@ -285,27 +307,60 @@ func (c *Client) startCall(cl *call, key []byte, conns []tg.PhoneConnectionClass
 func (c *Client) Discard(ctx context.Context, reason DiscardReason) error {
 	c.mu.Lock()
 	cl := c.call
-	c.call = nil
 	c.mu.Unlock()
 	if cl == nil {
 		return nil
 	}
+	return c.end(ctx, cl, reason)
+}
+
+// end discards cl on the server and releases it. It touches no other call.
+func (c *Client) end(ctx context.Context, cl *call, reason DiscardReason) error {
+	// Free the active slot first, so no further update reaches the call.
+	c.mu.Lock()
+	if c.call == cl {
+		c.call = nil
+	}
+	input, conn := cl.input, cl.conn
+	c.mu.Unlock()
 
 	var firstErr error
-	if cl.input.ID != 0 {
-		if _, err := c.api.PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{
-			Peer:   cl.input,
-			Reason: reason.tl(),
-		}); err != nil {
-			firstErr = errors.Wrap(err, "discard call")
-		}
+	if input.ID != 0 {
+		firstErr = c.discard(ctx, input, reason)
 	}
-	if cl.conn != nil {
-		if err := cl.conn.Close(); err != nil && firstErr == nil {
+	if conn != nil {
+		if err := conn.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+// discardTimeout bounds ending a call on the server.
+const discardTimeout = 10 * time.Second
+
+// discard ends a call on the server. The context is detached from the caller's,
+// because a call is often ended exactly when that one is canceled.
+func (c *Client) discard(ctx context.Context, input tg.InputPhoneCall, reason DiscardReason) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	defer cancel()
+	if _, err := c.api.PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{Peer: input, Reason: reason.tl()}); err != nil {
+		return errors.Wrap(err, "discard call")
+	}
+	return nil
+}
+
+// abandon releases a call that failed to connect and ends it on the server, unless
+// the failure says the server has already ended it.
+func (c *Client) abandon(ctx context.Context, cl *call, reason DiscardReason, cause error) {
+	var ended *DiscardedError
+	if errors.As(cause, &ended) {
+		c.clearActive(cl)
+		return
+	}
+	if err := c.end(ctx, cl, reason); err != nil {
+		c.log.Warn(ctx, "Discard failed call", log.Error(err))
+	}
 }
 
 func (c *Client) setActive(cl *call) {
@@ -326,10 +381,15 @@ func (c *Client) clearActive(cl *call) {
 	}
 }
 
+// setInput names the call and delivers the updates that were waiting for its ID.
 func (c *Client) setInput(cl *call, in tg.InputPhoneCall) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	cl.input = in
-	c.mu.Unlock()
+	for _, update := range cl.early {
+		cl.take(update) // There is no connection to close before the ID is known.
+	}
+	cl.early = nil
 }
 
 func newCallState(isCaller bool) *call {

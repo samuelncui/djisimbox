@@ -42,6 +42,8 @@ type fakeModem struct {
 	dialed   []string
 	tones    []string
 	sms      []string
+	// sendSMS, when set, decides how a send ends.
+	sendSMS func(context.Context) error
 }
 
 func (m *fakeModem) Devices(context.Context) ([]modem.Device, error) {
@@ -66,10 +68,14 @@ func (m *fakeModem) SendDTMF(_ context.Context, call dbus.ObjectPath, digits str
 	return nil
 }
 
-func (m *fakeModem) SendSMS(_ context.Context, device dbus.ObjectPath, number, text string) error {
+func (m *fakeModem) SendSMS(ctx context.Context, device dbus.ObjectPath, number, text string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.sms = append(m.sms, string(device)+" "+number+" "+text)
+	send := m.sendSMS
+	m.mu.Unlock()
+	if send != nil {
+		return send(ctx)
+	}
 	return nil
 }
 
@@ -122,6 +128,11 @@ type fakeTelegram struct {
 	decline bool
 	rang    chan time.Time
 	ends    int
+	// ringErr fails every Telegram call; unreachable is a chat the bot cannot send to.
+	ringErr     error
+	unreachable string
+	// to is the chat of each message in sent.
+	to []string
 	// sent and keyboards are the messages other than the in-call keypad, which goes to keypads.
 	sent      []string
 	keyboards []telegram.Keyboard
@@ -134,6 +145,8 @@ type fakeTelegram struct {
 func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {
 	t.rang <- time.Now()
 	switch {
+	case t.ringErr != nil:
+		return nil, t.ringErr
 	case t.answer != nil:
 		return t.answer, nil
 	case t.decline:
@@ -150,14 +163,17 @@ func (t *fakeTelegram) EndCall(context.Context) error {
 	return nil
 }
 
-func (t *fakeTelegram) Send(_ context.Context, _ string, text string, keyboard telegram.Keyboard) (int64, error) {
+func (t *fakeTelegram) Send(_ context.Context, chat string, text string, keyboard telegram.Keyboard) (int64, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if n := len(keyboard); n > 0 && keyboard[n-1][0].Data == telegram.ActionHangup {
 		t.keypads = append(t.keypads, text)
 		return int64(100 + len(t.keypads)), nil
 	}
-	t.sent, t.keyboards = append(t.sent, text), append(t.keyboards, keyboard)
+	if chat == t.unreachable {
+		return 0, errors.New("chat not reachable")
+	}
+	t.sent, t.keyboards, t.to = append(t.sent, text), append(t.keyboards, keyboard), append(t.to, chat)
 	return int64(len(t.sent)), nil
 }
 
@@ -322,9 +338,12 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
+// ring hands over an incoming SIM call and handles it on the test's goroutine.
 func (h *harness) ring() {
-	h.gw.incoming(context.Background(), Ring{User: user, Label: "SIM 5678", Notice: 1,
-		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}})
+	ring := Ring{User: user, Label: "SIM 5678", Notice: 1,
+		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}}
+	h.gw.Incoming(ring) // No call loop takes it here; the hand-over records the caller.
+	h.gw.incoming(context.Background(), ring)
 }
 
 func (h *harness) record() string {

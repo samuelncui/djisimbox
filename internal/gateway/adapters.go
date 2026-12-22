@@ -24,6 +24,9 @@ type Account interface {
 // connectTimeout bounds media setup after the user answered.
 const connectTimeout = 20 * time.Second
 
+// errNoMedia means the user answered on Telegram but the sound never connected.
+var errNoMedia = errors.New("Telegram call media did not connect")
+
 // TelegramAccount adapts the account's call client to Phone.
 type TelegramAccount struct{ Account Account }
 
@@ -51,18 +54,37 @@ func IncomingCallback(in *tgcalls.IncomingCall) Callback {
 	}
 }
 
+// waitConnected waits for an answered call's media. A call that does not get there
+// is ended on Telegram, that call and no other.
 func waitConnected(ctx context.Context, p *peer) (Peer, error) {
-	timer := time.NewTimer(connectTimeout)
+	err := p.awaitMedia(ctx)
+	if err == nil {
+		return p, nil
+	}
+	return nil, errors.Join(err, p.end(ctx, tgcalls.DiscardDisconnect))
+}
+
+// awaitMedia returns nil once the media is connected, and otherwise why it is not.
+func (p *peer) awaitMedia(ctx context.Context) error {
+	timer := time.NewTimer(p.timeout)
 	defer timer.Stop()
 	select {
 	case <-p.connected:
-		return p, nil
+		return nil
 	case <-p.done:
-		return nil, errors.New("Telegram call ended before its media connected")
+		// A hang-up keeps its own reason; otherwise the transport failed.
+		if err := p.ended(); err != nil {
+			return err
+		}
+		return errNoMedia
 	case <-timer.C:
-		return nil, errors.New("Telegram call media did not connect")
+		return errNoMedia
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		// The ring time running out here leaves an answered call that never connected.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errNoMedia
+		}
+		return ctx.Err()
 	}
 }
 
@@ -78,10 +100,16 @@ type peer struct {
 	done      chan struct{}
 	incoming  chan []byte
 	packet    rtp.Packet
+	// end discards this call, ended tells why the other side ended it, and timeout
+	// bounds media setup.
+	end     func(context.Context, tgcalls.DiscardReason) error
+	ended   func() error
+	timeout time.Duration
 }
 
 func newPeer(conn *tgcalls.Conn) *peer {
 	p := &peer{conn: conn, connected: make(chan struct{}), done: make(chan struct{}),
+		end: conn.Discard, ended: conn.PeerDiscarded, timeout: connectTimeout,
 		incoming: make(chan []byte, 64),
 		packet:   rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 111, SSRC: conn.AudioSSRC()}}}
 	var connectOnce, doneOnce sync.Once

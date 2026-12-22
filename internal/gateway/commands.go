@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
@@ -32,6 +34,11 @@ var (
 // words holds the gateway's replies for one language.
 type words struct {
 	busy, noCall, noPhone, unknownSIM, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
+	// Why an SMS or a SIM is not usable now.
+	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
+	// What to say when a Telegram call fails, and when phone calls stop altogether.
+	noMedia, phoneStopped string
+	callReasons           map[telegram.Reason]string
 	// help is the command list: its SMS part, the part that needs phone calls, and the SIM selector.
 	helpTitle, helpSMS, helpCalls, helpSIMs string
 	// menu describes the commands in the bot's command menu.
@@ -41,7 +48,7 @@ type words struct {
 var replies = map[string]words{
 	config.LanguageChinese: {
 		helpTitle: "可用命令（输入框旁的菜单里也有）：",
-		helpSMS: "/sms：发短信，会依次问你号码和内容；也可以一次写完 /sms 号码 内容\n" +
+		helpSMS: "/sms 号码：发短信，内容在下一条消息里写；只发 /sms 会先问号码\n" +
 			"短信提醒下点「回短信」，或直接回复提醒：给对方回短信",
 		helpCalls: "/call：打电话，会问你号码；也可以写 /call 号码，或直接发号码。先打给你，你接起后再拨出\n" +
 			"分享通讯录联系人：拨打这个号码\n" +
@@ -49,25 +56,41 @@ var replies = map[string]words{
 			"通话中：用弹出的拨号盘按键或挂断，也可以直接发数字\n" +
 			"/hangup：挂断当前通话\n" +
 			"用 Telegram 打给通话账号：回拨最近一个来电",
-		helpSIMs:    "有多张卡时，在命令后加 @卡名或 ICCID 尾号，例如 /sms @5678 +6591234567 马上到",
-		busy:        "正在通话中，请稍后再试。",
-		noCall:      "当前没有进行中的通话。",
-		noPhone:     "没有设置电话功能。",
-		unknownSIM:  "找不到这张卡：%s",
-		badNumber:   "号码无效：%s",
-		unavailable: "这张卡现在不能通话：%v",
-		noCallback:  "没有可以回拨的来电。",
-		smsSent:     "短信已发送到 %s",
-		smsFailed:   "短信没有发出：%v",
-		calling:     "先打给你，接起后再拨出",
-		menuCall:    "打电话",
-		menuSMS:     "发短信",
-		menuHangup:  "挂断当前通话",
-		menuHelp:    "使用说明",
+		helpSIMs:      "有多张卡时，在命令后加 @卡名或 ICCID 尾号，例如 /sms @5678 +6591234567",
+		busy:          "正在通话中，请稍后再试。",
+		noCall:        "当前没有进行中的通话。",
+		noPhone:       "没有设置电话功能。",
+		unknownSIM:    "找不到这张卡：%s",
+		badNumber:     "号码无效：%s",
+		unavailable:   "这张卡现在不能通话：%s",
+		noCallback:    "没有可以回拨的来电。",
+		smsSent:       "短信已发送到 %s",
+		smsFailed:     "短信没有发出：%s",
+		smsNumberOnly: "/sms 后面只写号码，短信内容在下一条消息里发。",
+		smsPending:    "发给 %s 的短信还没有结果。请先不要重发，有结果我会告诉你。",
+		smsUnknown:    "无法确定发给 %s 的短信是否已经发出。",
+		smsRefused:    "模块拒绝发送这条短信，详情见日志",
+		noModem:       "SIM 卡不在任何已连接的模块上",
+		noAudio:       "这个模块的通话音频还没有就绪",
+		seeLog:        "详情见日志",
+		noMedia:       "Telegram 电话已接起，但声音没有接通。请检查设备所在的网络是否允许 UDP。",
+		phoneStopped:  "电话功能已停用：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。短信照常收发。",
+		callReasons: map[telegram.Reason]string{
+			telegram.ReasonOther:      "Telegram 电话没有打通，详情见日志。",
+			telegram.ReasonNotContact: "Telegram 电话没有打通：通话账号和你还没有互加联系人。",
+			telegram.ReasonPrivacy:    "Telegram 电话没有打通：你的隐私设置或黑名单不允许通话账号呼叫你。",
+			telegram.ReasonLoggedOut:  "Telegram 电话没有打通：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。",
+			telegram.ReasonOffline:    "Telegram 电话没有打通：通话账号暂时连不上 Telegram，请稍后再试。",
+		},
+		calling:    "先打给你，接起后再拨出",
+		menuCall:   "打电话",
+		menuSMS:    "发短信",
+		menuHangup: "挂断当前通话",
+		menuHelp:   "使用说明",
 	},
 	config.LanguageEnglish: {
 		helpTitle: "Commands (also in the menu next to the input field):",
-		helpSMS: "/sms: send an SMS; I ask for the number, then the text. Or write it at once: /sms NUMBER TEXT\n" +
+		helpSMS: "/sms NUMBER: send an SMS; you write the text in the next message. /sms alone asks for the number first\n" +
 			"Tap Reply by SMS under a notice, or reply to the notice: text the sender back",
 		helpCalls: "/call: make a call; I ask for the number. Or write /call NUMBER, or just the number. I call you first, then dial once you answer\n" +
 			"Share a contact: call its number\n" +
@@ -75,21 +98,41 @@ var replies = map[string]words{
 			"During a call: tap the keypad that appears for tones or to hang up, or send digits\n" +
 			"/hangup: end the current call\n" +
 			"Call the phone-call account on Telegram: call back the last caller",
-		helpSIMs:    "With several SIMs, add @name or the ICCID's last digits after the command, such as /sms @5678 +6591234567 On my way",
-		busy:        "A call is in progress. Try again later.",
-		noCall:      "No call is in progress.",
-		noPhone:     "Phone calls are not set up.",
-		unknownSIM:  "No such SIM: %s",
-		badNumber:   "Not a phone number: %s",
-		unavailable: "This SIM cannot make calls now: %v",
-		noCallback:  "There is no incoming call to call back.",
-		smsSent:     "SMS sent to %s",
-		smsFailed:   "SMS not sent: %v",
-		calling:     "Calling you first; I dial once you answer",
-		menuCall:    "Make a call",
-		menuSMS:     "Send an SMS",
-		menuHangup:  "End the current call",
-		menuHelp:    "How to use",
+		helpSIMs:      "With several SIMs, add @name or the ICCID's last digits after the command, such as /sms @5678 +6591234567",
+		busy:          "A call is in progress. Try again later.",
+		noCall:        "No call is in progress.",
+		noPhone:       "Phone calls are not set up.",
+		unknownSIM:    "No such SIM: %s",
+		badNumber:     "Not a phone number: %s",
+		unavailable:   "This SIM cannot make calls now: %s",
+		noCallback:    "There is no incoming call to call back.",
+		smsSent:       "SMS sent to %s",
+		smsFailed:     "SMS not sent: %s",
+		smsNumberOnly: "Put only the number after /sms; send the SMS text in the next message.",
+		smsPending:    "No result yet for the SMS to %s. Do not send it again; I will tell you the result.",
+		smsUnknown:    "It is unknown whether the SMS to %s was sent.",
+		smsRefused:    "the modem refused this SMS; details in the log",
+		noModem:       "the SIM is not in a connected modem",
+		noAudio:       "call audio is not ready for this modem",
+		seeLog:        "details in the log",
+		noMedia:       "You answered the Telegram call, but the sound did not connect. Check that the device's network allows UDP.",
+		phoneStopped: "Phone calls are off: the phone-call account has to sign in again. Run sudo djisimbox setup " +
+			"on the device. SMS keep working.",
+		callReasons: map[telegram.Reason]string{
+			telegram.ReasonOther:      "The Telegram call did not go through; details in the log.",
+			telegram.ReasonNotContact: "The Telegram call did not go through: you and the phone-call account are not contacts yet.",
+			telegram.ReasonPrivacy: "The Telegram call did not go through: your privacy settings or block list " +
+				"do not allow calls from the phone-call account.",
+			telegram.ReasonLoggedOut: "The Telegram call did not go through: the phone-call account has to sign in again. " +
+				"Run sudo djisimbox setup on the device.",
+			telegram.ReasonOffline: "The Telegram call did not go through: the phone-call account cannot reach Telegram " +
+				"at the moment. Try again later.",
+		},
+		calling:    "Calling you first; I dial once you answer",
+		menuCall:   "Make a call",
+		menuSMS:    "Send an SMS",
+		menuHangup: "End the current call",
+		menuHelp:   "How to use",
 	},
 }
 
@@ -146,8 +189,8 @@ func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
 // a number, /call calls it back and other text goes to it as an SMS; to a prompt for a
 // number, the text or a shared contact is that number. Both use the message's SIM. A
 // reply to any other message, and digits during the user's call, are ordinary messages.
-func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []config.Route) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+func (g *Gateway) reply(service context.Context, m telegram.Incoming, routes []config.Route) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(service), 30*time.Second)
 	defer cancel()
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
@@ -163,7 +206,7 @@ func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []confi
 			g.requestDial(ctx, m.From, routes[0], m.Contact)
 			return
 		}
-		g.command(ctx, m.From, m.Text, routes)
+		g.command(service, m.From, m.Text, routes)
 		return
 	}
 	route, ok := g.routeByLabel(ctx, routes, header.SIM)
@@ -188,7 +231,7 @@ func (g *Gateway) reply(ctx context.Context, m telegram.Incoming, routes []confi
 		g.send(ctx, m.From, fmt.Sprintf(g.words().badNumber, header.Number))
 		return
 	}
-	g.sendSMS(ctx, m.From, route, number, text)
+	g.sendSMS(service, m.From, route, number, text)
 }
 
 // Press handles a tap on a button under the bot's messages. Only recipients' taps
@@ -294,6 +337,7 @@ func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label
 
 // command handles a text command or a bare number.
 func (g *Gateway) command(ctx context.Context, from int64, text string, routes []config.Route) {
+	text = strings.TrimSpace(text)
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return
@@ -301,39 +345,21 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 	command := strings.ToLower(fields[0])
 	switch command {
 	case "/call", "/sms":
-		args := fields[1:]
-		selector := ""
-		if len(args) > 0 && strings.HasPrefix(args[0], "@") {
-			selector, args = args[0][1:], args[1:]
-		}
-		route, err := pickRoute(routes, selector)
-		if err != nil {
-			g.later(ctx, from, fmt.Sprintf(g.words().unknownSIM, selector))
-			return
-		}
+		route, args, ok := pickRoute(routes, strings.TrimSpace(text[len(fields[0]):]))
 		switch {
-		case command == "/call" && g.phone == nil:
+		case !ok:
+			g.later(ctx, from, fmt.Sprintf(g.words().unknownSIM, args))
+		case command == "/sms":
+			g.smsCommand(ctx, from, route, args)
+		case g.phone == nil:
 			g.later(ctx, from, g.words().noPhone)
-		case command == "/call" && len(args) == 0:
+		case args == "":
 			// Ask for the number, so the command menu's /call works on its own.
 			g.tasks.Go(func() {
 				g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskCallNumber))
 			})
-		case command == "/call":
-			g.requestDial(ctx, from, route, strings.Join(args, ""))
-		case len(args) == 0:
-			g.tasks.Go(func() {
-				g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskSMSNumber))
-			})
-		case textAfter(text, args[0]) == "":
-			g.tasks.Go(func() { g.askSMSText(ctx, from, g.labelFor(ctx, route), args[0]) })
 		default:
-			number, body := normalize(args[0]), textAfter(text, args[0])
-			if !dialable.MatchString(number) {
-				g.later(ctx, from, fmt.Sprintf(g.words().badNumber, number))
-				return
-			}
-			g.tasks.Go(func() { g.sendSMS(ctx, from, route, number, body) })
+			g.requestDial(ctx, from, route, strings.Join(strings.Fields(args), ""))
 		}
 	case "/hangup":
 		if !g.hangUp(from) {
@@ -351,6 +377,23 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 		}
 		g.later(ctx, from, g.help())
 	}
+}
+
+// smsCommand asks for what /sms still lacks. Only a number follows the command: a
+// text on the same line could not be told from a number typed with spaces.
+func (g *Gateway) smsCommand(ctx context.Context, from int64, route config.Route, args string) {
+	if args == "" {
+		g.tasks.Go(func() {
+			g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskSMSNumber))
+		})
+		return
+	}
+	number := normalize(args)
+	if !dialable.MatchString(number) {
+		g.later(ctx, from, g.words().smsNumberOnly)
+		return
+	}
+	g.tasks.Go(func() { g.askSMSText(ctx, from, g.labelFor(ctx, route), number) })
 }
 
 // requestDial queues a call to number for user, or tells them why it cannot.
@@ -405,25 +448,45 @@ func (g *Gateway) hangUp(user int64) bool {
 	return true
 }
 
+// sendSMS sends one SMS and tells the user how it went. ctx is the service's: a send
+// takes as long as the modem needs, and only the service stopping cuts it short.
 func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, number, body string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer cancel()
+	// Find the modem that holds the SIM.
 	devices, err := g.modem.Devices(ctx)
 	if err != nil {
-		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, err))
+		g.log.Warn("SMS not sent: modems not listed", "error", err)
+		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().seeLog))
 		return
 	}
 	i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID })
 	if i < 0 {
-		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, errors.New("the SIM is not in a connected modem")))
+		g.log.Warn("SMS not sent", "error", errNoModem)
+		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().noModem))
 		return
 	}
-	if err := g.modem.SendSMS(ctx, devices[i].Path, number, body); err != nil {
-		g.log.Warn("SMS not sent", "modem", devices[i].Path, "error", err)
-		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, err))
-		return
+
+	// Wait for the modem's report, saying once that it is still pending.
+	result := make(chan error, 1)
+	go func() { result <- g.modem.SendSMS(ctx, devices[i].Path, number, body) }()
+	select {
+	case err = <-result:
+	case <-time.After(g.smsWait):
+		g.send(ctx, user, fmt.Sprintf(g.words().smsPending, number))
+		err = <-result
 	}
-	g.send(ctx, user, fmt.Sprintf(g.words().smsSent, number))
+
+	// An unreported send may have left the modem, so it is not called a failure.
+	if err != nil {
+		g.log.Warn("SMS not confirmed sent", "modem", devices[i].Path, "error", err)
+	}
+	switch {
+	case errors.Is(err, modem.ErrOutcomeUnknown):
+		g.send(ctx, user, fmt.Sprintf(g.words().smsUnknown, number))
+	case err != nil:
+		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().smsRefused))
+	default:
+		g.send(ctx, user, fmt.Sprintf(g.words().smsSent, number))
+	}
 }
 
 // later sends a reply without holding up the caller.
@@ -443,31 +506,53 @@ func (g *Gateway) routesFor(user int64) []config.Route {
 	return routes
 }
 
-// pickRoute selects by name (any case) or by the last digits of the ICCID; empty picks the first.
-func pickRoute(routes []config.Route, selector string) (config.Route, error) {
-	if selector == "" {
-		return routes[0], nil
+// pickRoute reads the optional "@name" before a command's arguments and returns the
+// SIM it selects and what follows. A name may contain spaces, so the longest name the
+// text starts with wins; otherwise the word ends the SIM's ICCID. Without a selector
+// the first SIM is used. When none matches, ok is false and rest is the word typed.
+func pickRoute(routes []config.Route, args string) (_ config.Route, rest string, ok bool) {
+	selector, found := strings.CutPrefix(args, "@")
+	if !found {
+		return routes[0], args, true
 	}
+	var named config.Route
 	for _, route := range routes {
-		if strings.EqualFold(route.Name, selector) ||
-			(len(selector) >= 4 && strings.HasSuffix(route.ICCID, selector)) {
-			return route, nil
+		if len(route.Name) > len(named.Name) && startsWithName(selector, route.Name) {
+			named = route
 		}
 	}
-	return config.Route{}, errors.New("no matching SIM")
+	if named.Name != "" {
+		return named, strings.TrimSpace(selector[len(named.Name):]), true
+	}
+
+	// At least four characters of the ICCID, which may hold the letters A-F.
+	word := selector
+	if end := strings.IndexFunc(selector, unicode.IsSpace); end >= 0 {
+		word = selector[:end]
+	}
+	rest = strings.TrimSpace(selector[len(word):])
+	if word == "" {
+		return routes[0], rest, true
+	}
+	for _, route := range routes {
+		if len(word) >= 4 && strings.HasSuffix(strings.ToUpper(route.ICCID), strings.ToUpper(word)) {
+			return route, rest, true
+		}
+	}
+	return config.Route{}, word, false
+}
+
+// startsWithName reports whether text begins with name, in any case, as whole words.
+func startsWithName(text, name string) bool {
+	if len(text) < len(name) || !strings.EqualFold(text[:len(name)], name) {
+		return false
+	}
+	next, size := utf8.DecodeRuneInString(text[len(name):])
+	return size == 0 || unicode.IsSpace(next)
 }
 
 func normalize(number string) string {
 	return numberSeparators.Replace(strings.TrimSpace(number))
-}
-
-// textAfter returns the message text after the first occurrence of token, keeping its line breaks.
-func textAfter(text, token string) string {
-	i := strings.Index(text, token)
-	if i < 0 {
-		return ""
-	}
-	return strings.TrimSpace(text[i+len(token):])
 }
 
 // ringback plays a ringback tone on the Telegram call until the dialed call is

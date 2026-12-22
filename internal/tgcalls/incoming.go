@@ -26,17 +26,25 @@ func (ic *IncomingCall) Video() bool { return ic.req.Video }
 
 // Reject declines the call as busy.
 func (ic *IncomingCall) Reject(ctx context.Context) error {
-	c := ic.client
-	cl := newCallState(false)
-	cl.input = tg.InputPhoneCall{ID: ic.req.ID, AccessHash: ic.req.AccessHash}
-	c.setActive(cl)
-	return c.Discard(ctx, DiscardBusy)
+	// Only this call is named to the server; the one in progress keeps the client.
+	return ic.client.discard(ctx, ic.input(), DiscardBusy)
 }
 
 // Accept answers the call, performing the DH exchange and returning the media
 // connection once the signaling handshake completes.
-func (ic *IncomingCall) Accept(ctx context.Context) (*Conn, error) {
+func (ic *IncomingCall) Accept(ctx context.Context) (_ *Conn, err error) {
 	c := ic.client
+
+	// The call already exists on the server: every failure ends it there.
+	cl := newCallState(false)
+	cl.gAHash = ic.req.GAHash
+	cl.input = ic.input()
+	c.setActive(cl)
+	defer func() {
+		if err != nil {
+			c.abandon(ctx, cl, DiscardDisconnect, err)
+		}
+	}()
 
 	dh, serverRandom, err := getDHConfig(ctx, c.api)
 	if err != nil {
@@ -48,19 +56,14 @@ func (ic *IncomingCall) Accept(ctx context.Context) (*Conn, error) {
 	}
 	gB := pad(gBInt)
 
-	cl := newCallState(false)
 	cl.dh = dh
 	cl.secret = b
-	cl.gAHash = ic.req.GAHash
-	cl.input = tg.InputPhoneCall{ID: ic.req.ID, AccessHash: ic.req.AccessHash}
-	c.setActive(cl)
 
 	if _, err := c.api.PhoneAcceptCall(ctx, &tg.PhoneAcceptCallRequest{
 		Peer:     cl.input,
 		GB:       gB,
 		Protocol: acceptProtocol(ic.req.Protocol),
 	}); err != nil {
-		c.clearActive(cl)
 		return nil, errors.Wrap(err, "accept call")
 	}
 
@@ -68,35 +71,32 @@ func (ic *IncomingCall) Accept(ctx context.Context) (*Conn, error) {
 	select {
 	case obj = <-cl.confirmed:
 	case d := <-cl.discarded:
-		c.clearActive(cl)
 		return nil, discardedError(d)
 	case <-ctx.Done():
-		c.clearActive(cl)
 		return nil, ctx.Err()
 	}
 
 	// Verify the caller's g_a matches the commitment hash sent in the request.
 	if !bytes.Equal(gAHash(obj.GAOrB), ic.req.GAHash) {
-		c.clearActive(cl)
 		return nil, errors.New("g_a hash commitment mismatch")
 	}
 	key, fingerprint, err := dh.computeKey(obj.GAOrB, b)
 	if err != nil {
-		c.clearActive(cl)
 		return nil, err
 	}
 	// The caller sends the fingerprint of the key it derived; both sides
 	// must have the same key (TDLib CallActor: "Key fingerprints mismatch").
 	if obj.KeyFingerprint != fingerprint {
-		err := errors.New("key fingerprint mismatch")
-		if dErr := c.Discard(ctx, DiscardHangup); dErr != nil {
-			err = errors.Wrapf(err, "discard: %v", dErr)
-		}
-		return nil, err
+		return nil, errors.New("key fingerprint mismatch")
 	}
 	c.setInput(cl, tg.InputPhoneCall{ID: obj.ID, AccessHash: obj.AccessHash})
 
 	return c.startCall(cl, key, obj.Connections)
+}
+
+// input names this call to the server.
+func (ic *IncomingCall) input() tg.InputPhoneCall {
+	return tg.InputPhoneCall{ID: ic.req.ID, AccessHash: ic.req.AccessHash}
 }
 
 func randInt32() int32 {

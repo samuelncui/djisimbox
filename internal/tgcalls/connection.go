@@ -25,14 +25,17 @@ import (
 // Conn is the media transport of an established call. It bridges the Telegram
 // signaling channel to a pion/webrtc ICE/DTLS/SRTP connection.
 //
-// Outgoing media is written to the tracks returned by AudioTrack/VideoTrack;
-// incoming media is delivered to the OnTrack callback.
+// Calls carry audio only: outgoing Opus is written to AudioTrack and incoming
+// media is delivered to the OnTrack callback.
 type Conn struct {
 	log        log.Helper
 	isOutgoing bool
 
 	// emit sends an encoded JSON signaling message to the peer.
 	emit func(payload []byte)
+
+	// discard ends the call this connection belongs to.
+	discard func(context.Context, DiscardReason) error
 
 	// net, when set, routes ICE/DTLS over a custom transport instead of the
 	// host network and disables the public STUN fallback. Used by tests to run
@@ -45,9 +48,7 @@ type Conn struct {
 	dtls     *webrtc.DTLSTransport
 
 	audioTrack *webrtc.TrackLocalStaticRTP
-	videoTrack *webrtc.TrackLocalStaticRTP
 	audioSSRC  uint32
-	videoSSRC  uint32
 
 	mu              sync.Mutex
 	neg             *contentNegotiation
@@ -61,6 +62,7 @@ type Conn struct {
 	dtlsConnected   bool
 	firedConnect    bool
 	firedDisconnect bool
+	peerDiscarded   error
 	state           string
 
 	onConnected    func()
@@ -76,14 +78,8 @@ func newConn(isOutgoing bool, logger log.Helper) *Conn {
 // AudioTrack returns the local audio track; write Opus RTP packets to it.
 func (c *Conn) AudioTrack() *webrtc.TrackLocalStaticRTP { return c.audioTrack }
 
-// VideoTrack returns the local video track; write VP8 RTP packets to it.
-func (c *Conn) VideoTrack() *webrtc.TrackLocalStaticRTP { return c.videoTrack }
-
 // AudioSSRC returns the SSRC chosen for the local audio track.
 func (c *Conn) AudioSSRC() uint32 { return c.audioSSRC }
-
-// VideoSSRC returns the SSRC chosen for the local video track.
-func (c *Conn) VideoSSRC() uint32 { return c.videoSSRC }
 
 // OnTrack registers a callback invoked for each remote media track.
 func (c *Conn) OnTrack(fn func(*webrtc.TrackRemote, *webrtc.RTPReceiver)) { c.onTrack = fn }
@@ -100,11 +96,39 @@ func (c *Conn) OnConnected(fn func()) {
 	}
 }
 
-// OnDisconnected registers a callback invoked when the transport is lost.
+// OnDisconnected registers a callback invoked when the transport is lost. If it
+// is already lost, fn is called immediately.
 func (c *Conn) OnDisconnected(fn func()) {
 	c.mu.Lock()
 	c.onDisconnected = fn
+	already := c.firedDisconnect
 	c.mu.Unlock()
+	if already && fn != nil {
+		fn()
+	}
+}
+
+// Discard ends this connection's call on the server and closes it. It touches no
+// other call.
+func (c *Conn) Discard(ctx context.Context, reason DiscardReason) error {
+	return c.discard(ctx, reason)
+}
+
+// PeerDiscarded reports, as a *DiscardedError, why the other side or the server
+// ended the call; nil while neither has.
+func (c *Conn) PeerDiscarded() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peerDiscarded
+}
+
+// endByPeer closes a connection whose call the other side or the server ended.
+func (c *Conn) endByPeer(reason error) {
+	c.mu.Lock()
+	c.peerDiscarded = reason
+	c.mu.Unlock()
+	c.fireDisconnected()
+	_ = c.Close()
 }
 
 // OnStateChange registers a callback invoked on aggregate state changes.
@@ -214,7 +238,7 @@ func (c *Conn) open(conns []tg.PhoneConnectionClass) error {
 	})
 
 	c.neg = newContentNegotiation(c.isOutgoing)
-	c.addTracks()
+	c.addTrack()
 
 	if err := c.gatherer.Gather(); err != nil {
 		return errors.Wrap(err, "gather")
@@ -222,11 +246,9 @@ func (c *Conn) open(conns []tg.PhoneConnectionClass) error {
 	return nil
 }
 
-func (c *Conn) addTracks() {
+func (c *Conn) addTrack() {
 	c.audioSSRC = randomSSRC()
-	c.videoSSRC = c.audioSSRC + 1
 	c.audioTrack, _ = webrtc.NewTrackLocalStaticRTP(audioCodec(), "audio", "gotd-audio")
-	c.videoTrack, _ = webrtc.NewTrackLocalStaticRTP(videoCodec(), "video", "gotd-video")
 }
 
 // start begins the handshake. The caller (offerer) sends the first
@@ -341,7 +363,7 @@ func (c *Conn) handleInitialSetup(data []byte) error {
 func (c *Conn) onDTLSStarted() {
 	c.mu.Lock()
 	c.dtlsStarted = true
-	offer := c.neg.proposeChannels(c.audioSSRC, c.videoSSRC)
+	offer := c.neg.proposeChannels(c.audioSSRC)
 	c.mu.Unlock()
 	if offer != nil {
 		c.emitJSON(offer)
@@ -408,7 +430,7 @@ func (c *Conn) handleNegotiate(data []byte) error {
 	var offer *negotiateChannelsMessage
 	if c.dtlsStarted {
 		// A callee that dropped its offer in a race offers again after answering.
-		offer = c.neg.proposeChannels(c.audioSSRC, c.videoSSRC)
+		offer = c.neg.proposeChannels(c.audioSSRC)
 	}
 	c.mu.Unlock()
 	if answer != nil {
@@ -430,17 +452,14 @@ func (c *Conn) maybeCreateChannels() {
 	c.sendCreated = c.sendCreated || send
 	c.recvCreated = c.recvCreated || recv
 	peerAudio := c.neg.peerAudioSSRC()
-	peerVideo := c.neg.peerVideoSSRC()
 	c.mu.Unlock()
 
 	if send {
 		c.sendTrack(c.audioTrack, c.audioSSRC, 111)
-		c.sendTrack(c.videoTrack, c.videoSSRC, 100)
 		c.sendMediaState()
 	}
 	if recv {
 		c.recvTrack(webrtc.RTPCodecTypeAudio, peerAudio)
-		c.recvTrack(webrtc.RTPCodecTypeVideo, peerVideo)
 	}
 }
 
@@ -487,7 +506,7 @@ func (c *Conn) recvTrack(kind webrtc.RTPCodecType, ssrc uint32) {
 func (c *Conn) sendMediaState() {
 	c.emitJSON(mediaStateMessage{
 		Type:            typeMediaState,
-		VideoState:      "active",
+		VideoState:      "inactive",
 		ScreencastState: "inactive",
 	})
 }

@@ -135,7 +135,6 @@ type contentNegotiation struct {
 	settled map[string]bool
 
 	peerAudio uint32
-	peerVideo uint32
 }
 
 func newContentNegotiation(isOutgoing bool) *contentNegotiation {
@@ -143,11 +142,10 @@ func newContentNegotiation(isOutgoing bool) *contentNegotiation {
 }
 
 func (n *contentNegotiation) peerAudioSSRC() uint32 { return n.peerAudio }
-func (n *contentNegotiation) peerVideoSSRC() uint32 { return n.peerVideo }
 
 // proposeChannels builds our NegotiateChannels offer unless one is pending or
 // already answered.
-func (n *contentNegotiation) proposeChannels(audioSSRC, videoSSRC uint32) *negotiateChannelsMessage {
+func (n *contentNegotiation) proposeChannels(audioSSRC uint32) *negotiateChannelsMessage {
 	if n.pendingExchangeID != "" || n.answered {
 		return nil
 	}
@@ -155,7 +153,7 @@ func (n *contentNegotiation) proposeChannels(audioSSRC, videoSSRC uint32) *negot
 	return &negotiateChannelsMessage{
 		Type:       typeNegotiateChannels,
 		ExchangeID: n.pendingExchangeID,
-		Contents:   []mediaContent{audioContent(audioSSRC), videoContent(videoSSRC)},
+		Contents:   []mediaContent{audioContent(audioSSRC)},
 	}
 }
 
@@ -185,12 +183,7 @@ func (n *contentNegotiation) applyRemoteChannels(msg *negotiateChannelsMessage) 
 			continue
 		}
 		answer.Contents = append(answer.Contents, accepted)
-		switch c.Type {
-		case "audio":
-			n.peerAudio = parseSSRC(c.Ssrc)
-		case "video":
-			n.peerVideo = parseSSRC(c.Ssrc)
-		}
+		n.peerAudio = parseSSRC(c.Ssrc) // Only audio is accepted.
 	}
 	n.incoming = true
 	n.settled[msg.ExchangeID] = true
@@ -201,13 +194,12 @@ func (n *contentNegotiation) applyRemoteChannels(msg *negotiateChannelsMessage) 
 // Only audio is accepted, so the peer never starts video and no unexpected SSRC
 // reaches the transport.
 func acceptContent(c mediaContent) (mediaContent, bool) {
-	codec := map[string]string{"audio": "opus"}[c.Type]
-	if codec == "" || parseSSRC(c.Ssrc) == 0 {
+	if c.Type != "audio" || parseSSRC(c.Ssrc) == 0 {
 		return mediaContent{}, false
 	}
 	var types []sigPayloadType
 	for _, pt := range c.PayloadTypes {
-		if strings.EqualFold(pt.Name, codec) {
+		if strings.EqualFold(pt.Name, "opus") {
 			types = append(types, pt)
 		}
 	}
@@ -241,26 +233,6 @@ func audioContent(ssrc uint32) mediaContent {
 			ID: 111, Name: "opus", Clockrate: 48000, Channels: 2,
 			FeedbackTypes: []sigFeedback{{Type: "transport-cc"}},
 			Parameters:    map[string]string{"minptime": "10", "useinbandfec": "1"},
-		}},
-		RtpExtensions: rtpExtensions(),
-	}
-}
-
-func videoContent(ssrc uint32) mediaContent {
-	return mediaContent{
-		Type: "video",
-		Ssrc: ssrcString(ssrc),
-		SsrcGroups: []sigSsrcGroup{{
-			Semantics: "FID",
-			Ssrcs:     []string{ssrcString(ssrc), ssrcString(ssrc + 1)},
-		}},
-		PayloadTypes: []sigPayloadType{{
-			ID: 100, Name: "VP8", Clockrate: 90000,
-			FeedbackTypes: []sigFeedback{
-				{Type: "goog-remb"}, {Type: "transport-cc"},
-				{Type: "ccm", Subtype: "fir"},
-				{Type: "nack"}, {Type: "nack", Subtype: "pli"},
-			},
 		}},
 		RtpExtensions: rtpExtensions(),
 	}

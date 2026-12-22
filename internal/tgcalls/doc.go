@@ -11,10 +11,10 @@
 //     negotiated through the signaling channel.
 //
 // This package owns all of the signaling half and drives a
-// [github.com/pion/webrtc/v4] transport for the media half. The media engine
-// (audio/video encoding) is intentionally left to the caller: outgoing media
-// is written as RTP to the local tracks exposed by [Conn.AudioTrack] and
-// [Conn.VideoTrack], and incoming media is delivered as
+// [github.com/pion/webrtc/v4] transport for the media half. Only audio is
+// negotiated, and encoding it is left to the caller: outgoing media is written
+// as RTP to the local track exposed by [Conn.AudioTrack], and incoming media is
+// delivered as
 // [github.com/pion/webrtc/v4.TrackRemote] values through [Conn.OnTrack].
 //
 // # Connectivity
@@ -47,7 +47,7 @@
 //	conn, err := calls.Request(ctx, inputUser)
 //
 // The returned [Conn] reports connectivity through OnConnected/OnDisconnected
-// and exposes the negotiated media tracks.
+// and exposes the negotiated audio track.
 //
 // White-box note: the wire formats (DH key derivation, the signaling
 // EncryptedConnection AES-CTR scheme and the JSON control messages) are

@@ -18,22 +18,8 @@ func audioCodec() webrtc.RTPCodecCapability {
 	}
 }
 
-func videoCodec() webrtc.RTPCodecCapability {
-	return webrtc.RTPCodecCapability{
-		MimeType:  webrtc.MimeTypeVP8,
-		ClockRate: 90000,
-		RTCPFeedback: []webrtc.RTCPFeedback{
-			{Type: "goog-remb"},
-			{Type: "transport-cc"},
-			{Type: "ccm", Parameter: "fir"},
-			{Type: "nack"},
-			{Type: "nack", Parameter: "pli"},
-		},
-	}
-}
-
-// buildMediaEngine registers the Opus and VP8 codecs and the RTP header
-// extensions used by Telegram calls.
+// buildMediaEngine registers the Opus codec and the RTP header extensions used by
+// Telegram calls; video is not negotiated.
 func buildMediaEngine() (*webrtc.MediaEngine, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
@@ -42,27 +28,15 @@ func buildMediaEngine() (*webrtc.MediaEngine, error) {
 	}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, errors.Wrap(err, "register opus")
 	}
-	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
-		RTPCodecCapability: videoCodec(),
-		PayloadType:        100,
-	}, webrtc.RTPCodecTypeVideo); err != nil {
-		return nil, errors.Wrap(err, "register vp8")
-	}
 
-	exts := []struct {
-		uri  string
-		kind webrtc.RTPCodecType
-	}{
-		{"http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time", webrtc.RTPCodecTypeAudio},
-		{"http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01", webrtc.RTPCodecTypeAudio},
-		{"http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time", webrtc.RTPCodecTypeVideo},
-		{"http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01", webrtc.RTPCodecTypeVideo},
-	}
-	for _, e := range exts {
+	for _, uri := range []string{
+		"http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+		"http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+	} {
 		if err := m.RegisterHeaderExtension(
-			webrtc.RTPHeaderExtensionCapability{URI: e.uri}, e.kind,
+			webrtc.RTPHeaderExtensionCapability{URI: uri}, webrtc.RTPCodecTypeAudio,
 		); err != nil {
-			return nil, errors.Wrapf(err, "register header extension %s", e.uri)
+			return nil, errors.Wrapf(err, "register header extension %s", uri)
 		}
 	}
 	return m, nil

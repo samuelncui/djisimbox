@@ -6,4 +6,9 @@ Local changes, verified against the official Telegram iOS app:
   is answered only once.
 - Incoming signaling is deduplicated per message and resends are acknowledged.
 - At most 200 signaling messages are sent per call.
-- Only audio is negotiated; group calls are removed.
+- Only audio is negotiated: video is never offered, and a peer's video offer
+  is answered with its audio alone. Group calls are removed.
+- One call is active at a time. Updates reach it only by its call ID; rejecting
+  another call touches nothing else.
+- A call that fails to connect is discarded on the server, and Conn.Discard ends
+  its own call only.

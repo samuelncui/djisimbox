@@ -165,7 +165,10 @@ func TestCallBackWithoutACaller(t *testing.T) {
 func TestSMSCommand(t *testing.T) {
 	h := newHarness(t)
 	h.run()
-	h.message(user, "/sms @work +6591234567 你好\n第二行")
+	h.message(user, "/sms @work +6591234567")
+	h.waitFor("prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	_, prompts, _, _ := h.tg.shown()
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "你好\n第二行", Replied: prompts[0]})
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
 	_, _, sms := h.modem.snapshot()
 	if len(sms) != 1 || sms[0] != string(modemB)+" +6591234567 你好\n第二行" {
@@ -179,7 +182,7 @@ func TestSMSCommand(t *testing.T) {
 func TestStrangersAreIgnored(t *testing.T) {
 	h := newHarness(t)
 	h.run()
-	h.message(7, "/sms +6591234567 hi")
+	h.message(7, "/sms +6591234567")
 	h.message(7, "/call +6591234567")
 	time.Sleep(100 * time.Millisecond)
 	if _, _, sms := h.modem.snapshot(); len(sms) != 0 || len(h.tg.records()) != 0 || len(h.tg.rang) != 0 {
@@ -190,7 +193,7 @@ func TestStrangersAreIgnored(t *testing.T) {
 func TestSIMSelectorAndHelp(t *testing.T) {
 	h := newHarness(t)
 	h.run()
-	h.message(user, "/sms @1234 +6591234567 hi")
+	h.message(user, "/sms @1234 +6591234567")
 	h.message(user, "hello")
 	h.message(user, "/hangup")
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
@@ -201,9 +204,9 @@ func TestSIMSelectorAndHelp(t *testing.T) {
 		}
 	}
 	// The ICCID's last digits select the second SIM.
-	route, err := pickRoute(h.gw.routesFor(user), "9999")
-	if err != nil || route.ICCID != iccidB {
-		t.Fatalf("route %+v, %v", route, err)
+	route, rest, ok := pickRoute(h.gw.routesFor(user), "@9999 +6591234567")
+	if !ok || route.ICCID != iccidB || rest != "+6591234567" {
+		t.Fatalf("route %+v, rest %q, %v", route, rest, ok)
 	}
 }
 
@@ -340,7 +343,8 @@ func TestWithoutPhoneCalls(t *testing.T) {
 	h.message(user, "/call +6591234567")
 	h.gw.Message(context.Background(), telegram.Incoming{From: user, Contact: "+6591234567"})
 	h.message(user, "hello")
-	h.message(user, "/sms +6591234567 hi")
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi",
+		Replied: telegram.FormatSMSPrompt(config.LanguageEnglish, "work", "+6591234567", false)})
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 4 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
 	if strings.Count(joined, "Phone calls are not set up.") != 2 || strings.Contains(joined, "/call") ||
