@@ -140,7 +140,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
 		return bot.Poll(ctx, logger, calls.Message, calls.Press)
-	})
+	}, calls.Run)
 	var forward app.Calls
 	if account != nil {
 		account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
@@ -154,7 +154,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 				_ = in.Reject(ctx)
 			}()
 		})
-		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger), calls.Run)
+		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger))
 		forward = calls
 	}
 	go func() { results <- app.Run(ctx, cfg, pending, inbox, bot, forward, logger, jobs...) }()

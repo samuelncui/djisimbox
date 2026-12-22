@@ -11,6 +11,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
@@ -21,8 +22,12 @@ type Account interface {
 	Hangup(ctx context.Context, reason tgcalls.DiscardReason) error
 }
 
-// connectTimeout bounds media setup after the user answered.
-const connectTimeout = 20 * time.Second
+const (
+	// connectTimeout bounds media setup after the user answered.
+	connectTimeout = 20 * time.Second
+	// answerTimeout bounds answering a user's call: their app confirms it by itself at once.
+	answerTimeout = 20 * time.Second
+)
 
 // errNoMedia means the user answered on Telegram but the sound never connected.
 var errNoMedia = errors.New("Telegram call media did not connect")
@@ -30,9 +35,12 @@ var errNoMedia = errors.New("Telegram call media did not connect")
 // TelegramAccount adapts the account's call client to Phone.
 type TelegramAccount struct{ Account Account }
 
-// Ring places the call and waits until its media is connected.
-func (t TelegramAccount) Ring(ctx context.Context, user int64) (Peer, error) {
-	conn, err := t.Account.Call(ctx, user)
+// Ring places the call and waits until its media is connected; only the ringing is
+// bound by wait.
+func (t TelegramAccount) Ring(ctx context.Context, user int64, wait time.Duration) (Peer, error) {
+	ringing, stop := context.WithTimeout(ctx, wait)
+	conn, err := t.Account.Call(ringing, user)
+	stop()
 	if err != nil {
 		return nil, err
 	}
@@ -44,9 +52,14 @@ func IncomingCallback(in *tgcalls.IncomingCall) Callback {
 	return Callback{
 		User: in.UserID(),
 		Answer: func(ctx context.Context) (Peer, error) {
-			conn, err := in.Accept(ctx)
-			if err != nil {
-				return nil, err
+			answering, stop := context.WithTimeout(ctx, answerTimeout)
+			conn, err := in.Accept(answering)
+			stop()
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				return nil, errors.New("the caller's app did not confirm the call")
+			case err != nil:
+				return nil, telegram.CallError(err)
 			}
 			return waitConnected(ctx, newPeer(conn))
 		},
@@ -80,10 +93,6 @@ func (p *peer) awaitMedia(ctx context.Context) error {
 	case <-timer.C:
 		return errNoMedia
 	case <-ctx.Done():
-		// The ring time running out here leaves an answered call that never connected.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errNoMedia
-		}
 		return ctx.Err()
 	}
 }

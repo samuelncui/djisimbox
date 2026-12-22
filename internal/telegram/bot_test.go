@@ -394,7 +394,7 @@ func TestRecentChats(t *testing.T) {
 	// Only private chats are recipients: groups, channels and membership changes are not listed.
 	const updates = `{"ok":true,"result":[
 		{"update_id":1,"message":{"chat":{"id":7,"type":"private","first_name":"Old","last_name":"Name"}}},
-		{"update_id":2,"edited_message":{"chat":{"id":9,"type":"private","username":"gaal"}}},
+		{"update_id":2,"edited_message":{"chat":{"id":9,"type":"private","username":"example_user"}}},
 		{"update_id":3,"message":{"chat":{"id":-100,"type":"group","title":"Family"}}},
 		{"update_id":4,"channel_post":{"chat":{"id":-200,"type":"channel","username":"news"}}},
 		{"update_id":5,"my_chat_member":{"chat":{"id":11,"type":"private","first_name":"Carol"}}},
@@ -421,7 +421,7 @@ func TestRecentChats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecentChats() error: %v", err)
 	}
-	want := []Chat{{7, "Alice Wu"}, {9, "@gaal"}}
+	want := []Chat{{7, "Alice Wu"}, {9, "@example_user"}}
 	if fmt.Sprint(chats) != fmt.Sprint(want) {
 		t.Errorf("RecentChats() = %v, want %v", chats, want)
 	}

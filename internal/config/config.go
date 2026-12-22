@@ -70,12 +70,20 @@ type Route struct {
 	Name       string   `yaml:"name,omitempty"`
 	Number     string   `yaml:"number,omitempty"`
 	Recipients []string `yaml:"recipients"`
+
+	// shared is set when another route has the same name.
+	shared bool
 }
 
 // Label names the SIM in messages: its name, else its phone number as the SIM
-// reports it (ownNumber) or as configured, else the last digits of its ICCID.
+// reports it (ownNumber) or as configured, else the last digits of its ICCID. Replies
+// find the SIM by this label, so a name that several routes have gets those digits too.
 func (r Route) Label(language, ownNumber string) string {
-	return telegram.SIMLabel(language, r.Name, cmp.Or(ownNumber, r.Number), r.ICCID)
+	label := telegram.SIMLabel(language, r.Name, cmp.Or(ownNumber, r.Number), r.ICCID)
+	if r.shared {
+		label += " · " + telegram.SIMLabel(language, "", "", r.ICCID)
+	}
+	return label
 }
 
 type secrets struct {
@@ -238,12 +246,15 @@ func (c *Config) validate() error {
 
 	// Each SIM owns one explicit recipient set; absent routes stay quarantined.
 	c.routeIndexes = make(map[string]int, len(c.Routes))
+	names := make(map[string]int, len(c.Routes))
 	for i, route := range c.Routes {
 		if !ValidICCID(route.ICCID) {
 			return fmt.Errorf("route %d has an invalid ICCID", i+1)
 		}
 		route.ICCID = strings.ToUpper(route.ICCID)
 		c.Routes[i].ICCID = route.ICCID
+		c.Routes[i].Name = strings.TrimSpace(route.Name)
+		names[strings.ToLower(c.Routes[i].Name)]++
 		if _, ok := c.routeIndexes[route.ICCID]; ok {
 			return fmt.Errorf("route %d has a duplicate ICCID", i+1)
 		}
@@ -263,6 +274,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("route %d: %w", i+1, err)
 		}
 		c.routeIndexes[route.ICCID] = i
+	}
+
+	// Mark the routes whose name alone does not tell them apart.
+	for i, route := range c.Routes {
+		c.Routes[i].shared = route.Name != "" && names[strings.ToLower(route.Name)] > 1
 	}
 	return nil
 }

@@ -72,6 +72,8 @@ func (ic *IncomingCall) Accept(ctx context.Context) (_ *Conn, err error) {
 	case obj = <-cl.confirmed:
 	case d := <-cl.discarded:
 		return nil, discardedError(d)
+	case <-cl.ended:
+		return nil, ErrEnded
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

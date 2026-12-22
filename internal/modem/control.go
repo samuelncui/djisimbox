@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -116,9 +117,43 @@ func (c *Client) callMethod(ctx context.Context, call dbus.ObjectPath, method st
 	return nil
 }
 
+// refusals are the errors that say an SMS was not taken: the bus could not deliver the request, or
+// ModemManager did not start on it.
+var refusals = map[string]bool{
+	"org.freedesktop.DBus.Error.AccessDenied":     true,
+	"org.freedesktop.DBus.Error.ServiceUnknown":   true,
+	"org.freedesktop.DBus.Error.UnknownObject":    true,
+	"org.freedesktop.DBus.Error.UnknownInterface": true,
+	"org.freedesktop.DBus.Error.UnknownMethod":    true,
+	service + ".Error.Core.Unsupported":           true,
+	service + ".Error.Core.Unauthorized":          true,
+	service + ".Error.Core.InvalidArgs":           true,
+	service + ".Error.Core.WrongState":            true,
+	service + ".Error.Core.WrongSimState":         true,
+	service + ".Error.Core.NotFound":              true,
+}
+
+// refused reports an answer to Send that says the SMS was not sent. The modem and the network name
+// their refusals in the Message and MobileEquipment errors; a timeout there, like every other error,
+// leaves open whether the message is on its way.
+func refused(err error) bool {
+	var failure dbus.Error
+	if !errors.As(err, &failure) {
+		return false
+	}
+	kind, named := strings.CutPrefix(failure.Name, service+".Error.Message.")
+	if !named {
+		kind, named = strings.CutPrefix(failure.Name, service+".Error.MobileEquipment.")
+	}
+	if named {
+		return kind != "NetworkTimeout" && kind != "Unknown"
+	}
+	return refusals[failure.Name]
+}
+
 // SendSMS sends a text from a modem's SIM and removes the sent message from the
 // modem's list afterwards; ModemManager splits long text into parts. When ctx ends
-// before ModemManager answers, the error matches ErrOutcomeUnknown.
+// before ModemManager answers, or its answer does not tell, the error matches ErrOutcomeUnknown.
 func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string) error {
 	if number == "" || text == "" {
 		return errors.New("send SMS: number and text are required")
@@ -145,6 +180,9 @@ func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, tex
 	}()
 	select {
 	case err := <-answer:
+		if err != nil && !refused(err) {
+			return fmt.Errorf("%w: %w", ErrOutcomeUnknown, safeError("send SMS", err))
+		}
 		if err != nil {
 			return safeError("send SMS", err)
 		}

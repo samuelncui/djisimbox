@@ -42,9 +42,15 @@ type call struct {
 	accepted  chan *tg.PhoneCallAccepted
 	confirmed chan *tg.PhoneCall
 	discarded chan *tg.PhoneCallDiscarded
+	// ended is closed when this side ends the call, so that nobody waits on it any longer.
+	ended   chan struct{}
+	endOnce sync.Once
 	// early holds the updates that arrived while the call's ID was still unknown.
 	early []tg.PhoneCallClass
 }
+
+// ErrEnded means Client.Discard ended the call while it was still being set up.
+var ErrEnded = errors.New("call ended during its setup")
 
 // NewClient returns a Client bound to the given invoker.
 func NewClient(api *tg.Client, opts Options) *Client {
@@ -236,6 +242,8 @@ func (c *Client) Request(ctx context.Context, user tg.InputUserClass) (_ *Conn, 
 	case accepted = <-cl.accepted:
 	case d := <-cl.discarded:
 		return nil, discardedError(d)
+	case <-cl.ended:
+		return nil, ErrEnded
 	case <-ctx.Done():
 		// Withdraw the ringing call; otherwise the callee keeps ringing until the server times out.
 		reason = DiscardMissed
@@ -291,6 +299,12 @@ func (c *Client) startCall(cl *call, key []byte, conns []tg.PhoneConnectionClass
 
 	conn.discard = func(ctx context.Context, reason DiscardReason) error { return c.end(ctx, cl, reason) }
 
+	// Build the transport before anyone else can see it. Signaling that arrives earlier is dropped without an
+	// acknowledgement, so the peer sends it again.
+	if err := conn.open(conns); err != nil {
+		_ = conn.Close()
+		return nil, errors.Wrap(err, "open transport")
+	}
 	c.mu.Lock()
 	cl.conn = conn
 	cl.sig = sig
@@ -300,12 +314,11 @@ func (c *Client) startCall(cl *call, key []byte, conns []tg.PhoneConnectionClass
 	select {
 	case d := <-cl.discarded:
 		return nil, discardedError(d)
+	case <-cl.ended:
+		return nil, ErrEnded
 	default:
 	}
 
-	if err := conn.open(conns); err != nil {
-		return nil, errors.Wrap(err, "open transport")
-	}
 	if err := conn.start(); err != nil {
 		return nil, errors.Wrap(err, "start transport")
 	}
@@ -325,7 +338,8 @@ func (c *Client) Discard(ctx context.Context, reason DiscardReason) error {
 
 // end discards cl on the server and releases it. It touches no other call.
 func (c *Client) end(ctx context.Context, cl *call, reason DiscardReason) error {
-	// Free the active slot first, so no further update reaches the call.
+	// Free the active slot first, so no further update reaches the call, and wake whoever waits on it.
+	cl.endOnce.Do(func() { close(cl.ended) })
 	c.mu.Lock()
 	if c.call == cl {
 		c.call = nil
@@ -407,6 +421,7 @@ func newCallState(isCaller bool) *call {
 		accepted:  make(chan *tg.PhoneCallAccepted, 1),
 		confirmed: make(chan *tg.PhoneCall, 1),
 		discarded: make(chan *tg.PhoneCallDiscarded, 1),
+		ended:     make(chan struct{}),
 	}
 }
 

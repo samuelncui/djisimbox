@@ -258,3 +258,25 @@ func TestSendSMSWithoutAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestRefused(t *testing.T) {
+	// Only an answer that says the SMS was not taken is a refusal; the rest may be on its way.
+	for name, want := range map[string]bool{
+		"org.freedesktop.ModemManager1.Error.Message.NoNetwork":          true,
+		"org.freedesktop.ModemManager1.Error.MobileEquipment.NotAllowed": true,
+		"org.freedesktop.ModemManager1.Error.Core.WrongState":            true,
+		"org.freedesktop.DBus.Error.AccessDenied":                        true,
+		"org.freedesktop.ModemManager1.Error.Message.NetworkTimeout":     false,
+		"org.freedesktop.ModemManager1.Error.Serial.ResponseTimeout":     false,
+		"org.freedesktop.ModemManager1.Error.Core.Aborted":               false,
+		"org.freedesktop.ModemManager1.Error.Core.Timeout":               false,
+		"org.freedesktop.DBus.Error.NoReply":                             false,
+	} {
+		if got := refused(dbus.Error{Name: name}); got != want {
+			t.Errorf("%s: refused = %v, want %v", name, got, want)
+		}
+	}
+	if refused(errors.New("connection closed")) {
+		t.Error("a broken bus connection does not say that the SMS was refused")
+	}
+}

@@ -14,7 +14,11 @@
 Linux does not recognize a DJI modem as shipped. Connect it and run `lsusb`:
 
 - `2c7c:0125`: the modem is already converted; go on to the installation.
-- `2ca3:4006`: the modem is in its factory state. Convert it once with the tool described in [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md); the page and the tool are in Chinese. The tool shows what it will change, saves the present settings to a file, rewrites the modem's settings and restarts it. It can leave the modem temporarily missing from the USB list. The change survives restarts.
+- `2ca3:4006`: the modem is in its factory state. Convert it once:
+
+  1. Run the install command below with ` -- --no-setup` added at its end. This comes first because a converted modem also acts as a network card: the installer sets the rule that keeps that card off, so that no SIM data is used.
+  2. Convert the modem with the tool described in [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md); the page and the tool are in Chinese. The tool shows what it will change, saves the present settings to a file, rewrites the modem's settings and restarts it. It can leave the modem temporarily missing from the USB list. The change survives restarts.
+  3. Run `sudo djisimbox setup`, which is the guide described below.
 
 ## Install
 
@@ -71,5 +75,6 @@ To undo it, remove `usb0-host` from the `user_overlays` line of `/boot/armbianEn
   ```
 
   `--route` can repeat, as `SIM=user IDs`: the SIM is an ICCID, a phone number as the guide shows it, or `all` (every SIM connected when the guide runs); separate user IDs with commas, or use `-` to stop forwarding that SIM. Without `--yes`, each option you give only skips its own question. To set up phone calls this way, add `--api-file` with a file of `TG_API_ID=...` and `TG_API_HASH=...` lines; the account must have signed in once interactively, because a login code has to be typed.
+- **Upgrading from v0.2.0**: groups can no longer be recipients. If the configuration lists one, a negative number under `recipients`, the installer stops and the running version stays; remove that number and run the command again.
 - **Upgrading from v0.1.0**: the configuration format changed, so the installer starts the guide. Have the bot token ready and choose the recipients again; the service starts once the guide is finished.
 - If a recipient is missing from the list, see [user ID help](operations.md#find-a-telegram-user-id); for status, logs and troubleshooting, see [everyday use](operations.md).

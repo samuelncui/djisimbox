@@ -4,6 +4,7 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gotd "github.com/gotd/td/telegram"
@@ -18,6 +20,7 @@ import (
 	"github.com/gotd/log/logslog"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -29,10 +32,10 @@ const (
 	requestTimeout = 30 * time.Second
 	// connectTimeout bounds how long a send waits for the connection before it is retried later.
 	connectTimeout = 30 * time.Second
-	// reconnectFirst and reconnectMax bound the wait between connections: a short fault is over within
-	// seconds, and a long one must not keep knocking on Telegram's door.
+	// reconnectFirst and reconnectMax bound the wait before a new client after one ended with a temporary
+	// error. Losing the network does not end a client: it reconnects by itself within seconds.
 	reconnectFirst = 5 * time.Second
-	reconnectMax   = 15 * time.Minute
+	reconnectMax   = time.Minute
 )
 
 // Credentials identify the API application the account signs in through (my.telegram.org).
@@ -66,6 +69,8 @@ const (
 	ReasonLoggedOut
 	// ReasonOffline means the account has no connection to Telegram at the moment.
 	ReasonOffline
+	// ReasonWithdrawn means the other side had already ended the call; there is nothing to tell.
+	ReasonWithdrawn
 )
 
 // ReasonOf classifies an error of Account.Call.
@@ -119,17 +124,22 @@ type Account struct {
 	sessionFile string
 	log         *slog.Logger
 
-	// connect serves one connection until it ends, handing it to ready once it can place
-	// calls. Tests replace it, and the waits, to run without a network.
-	connect     func(ctx context.Context, ready func(connection)) error
+	// connect serves one client until it ends. It hands its connection to up whenever it can
+	// place calls, and calls down when the network fails under it; the client then connects
+	// again by itself. Tests replace it, and the waits, to run without a network.
+	connect     func(ctx context.Context, up func(connection), down func()) error
+	resolver    dcs.Resolver // nil dials Telegram.
 	after       func(time.Duration) <-chan time.Time
 	connectWait time.Duration
 
 	mu sync.Mutex
-	// live is the connection calls go through; nil while there is none. refused is the
-	// permanent failure that ended Run. changed is closed whenever either changes.
-	live     *connection
-	refused  error
+	// live is the connection new calls go through; nil while there is none. last is the one
+	// a call in progress uses, which survives a short loss of the network. refused is the
+	// permanent failure that ended Run. changed is closed whenever live or refused changes.
+	live, last *connection
+	refused    error
+	// failing is set while the loss of the connection has been logged and not made good.
+	failing  bool
 	changed  chan struct{}
 	incoming func(*tgcalls.IncomingCall)
 	peers    map[int64]*tg.InputPeerUser
@@ -152,11 +162,26 @@ func NewAccount(creds Credentials, sessionFile string, logger *slog.Logger) *Acc
 	return a
 }
 
-// newClient builds a client; handler receives updates and is nil for short connections.
-func (a *Account) newClient(handler gotd.UpdateHandler) *gotd.Client {
+// sessionStorage is gotd's session file, with an unreadable one taken for none: a write cut short
+// by a power failure leaves nothing to sign in with.
+type sessionStorage struct{ session.FileStorage }
+
+func (s *sessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
+	data, err := s.FileStorage.LoadSession(ctx)
+	if err == nil && !json.Valid(data) {
+		return nil, session.ErrNotFound
+	}
+	return data, err
+}
+
+// newClient builds a client; handler receives updates and changed the state of the
+// connection. Both are nil for short connections.
+func (a *Account) newClient(handler gotd.UpdateHandler, changed func(gotd.ConnectionState)) *gotd.Client {
 	return gotd.NewClient(a.creds.APIID, a.creds.APIHash, gotd.Options{
-		SessionStorage: &session.FileStorage{Path: a.sessionFile},
-		UpdateHandler:  handler,
+		SessionStorage:    &sessionStorage{session.FileStorage{Path: a.sessionFile}},
+		UpdateHandler:     handler,
+		OnConnectionState: changed,
+		Resolver:          a.resolver,
 		// Stop as soon as any request shows that the login is gone, so that Run can say so.
 		OnAuthLost: func(_ context.Context, err error) error { return err },
 		Device: gotd.DeviceConfig{
@@ -172,15 +197,14 @@ func (a *Account) newClient(handler gotd.UpdateHandler) *gotd.Client {
 // when Telegram refuses the account, as when the session is not logged in; Call then
 // fails with that error.
 func (a *Account) Run(ctx context.Context) error {
-	wait, failing := reconnectFirst, false
+	wait := reconnectFirst
 	for {
-		// Serve one connection; nothing may use it once it has ended.
-		ready := false
+		// Serve one client, which reconnects by itself; nothing may use it once it has ended.
+		var ready atomic.Bool
 		err := a.connect(ctx, func(live connection) {
-			ready, failing = true, false
-			a.publish(live)
-			a.log.Info("phone-call account connected")
-		})
+			ready.Store(true)
+			a.up(live)
+		}, func() { a.down(nil) })
 		a.end(nil)
 		if ctx.Err() != nil {
 			return nil
@@ -192,14 +216,11 @@ func (a *Account) Run(ctx context.Context) error {
 			a.end(failure)
 			return failure
 		}
+		a.down(failure)
 
-		// Wait longer after each attempt that never became ready, and log only the first.
-		if ready {
+		// Wait longer after each client that never became ready.
+		if ready.Load() {
 			wait = reconnectFirst
-		}
-		if !failing {
-			a.log.Warn("phone-call account not connected; trying again", "error", failure)
-			failing = true
 		}
 		select {
 		case <-ctx.Done():
@@ -210,13 +231,27 @@ func (a *Account) Run(ctx context.Context) error {
 	}
 }
 
-// serve is one connection: it ends with the connection or its update loop.
-func (a *Account) serve(ctx context.Context, ready func(connection)) error {
+// serve runs one client: it ends when Telegram refuses the client or its update loop fails.
+func (a *Account) serve(ctx context.Context, up func(connection), down func()) error {
+	// The client reconnects by itself after a network failure, and says so only here. Its
+	// connection counts once the login has been checked.
+	var checked atomic.Pointer[connection]
+	changed := func(state gotd.ConnectionState) {
+		switch state {
+		case gotd.ConnectionStateDisconnected:
+			down()
+		case gotd.ConnectionStateReady:
+			if live := checked.Load(); live != nil {
+				up(*live)
+			}
+		}
+	}
+
 	// The update manager recovers gaps after reconnects before handing updates, call
 	// signaling among them, to the dispatcher.
 	dispatcher := tg.NewUpdateDispatcher()
 	manager := updates.New(updates.Config{Handler: dispatcher})
-	client := a.newClient(manager)
+	client := a.newClient(manager, changed)
 	return client.Run(ctx, func(ctx context.Context) error {
 		if err := requireLogin(ctx, client); err != nil {
 			return err
@@ -227,9 +262,11 @@ func (a *Account) serve(ctx context.Context, ready func(connection)) error {
 		}
 		calls := tgcalls.NewClient(client.API(), tgcalls.Options{Logger: logslog.New(a.log)})
 		calls.Register(dispatcher)
-		// A call cannot outlive the connection that carries its signaling.
+		// A call cannot outlive the client that carries its signaling.
 		defer func() { _ = calls.Discard(ctx, tgcalls.DiscardDisconnect) }()
-		ready(connection{api: client.API(), calls: calls})
+		live := connection{api: client.API(), calls: calls}
+		checked.Store(&live)
+		up(live)
 
 		// Track the update state: call signaling arrives as updates.
 		err = manager.Run(ctx, client.API(), self.ID, updates.AuthOptions{Forget: true})
@@ -240,22 +277,36 @@ func (a *Account) serve(ctx context.Context, ready func(connection)) error {
 	})
 }
 
-// publish makes live the connection calls go through.
-func (a *Account) publish(live connection) {
+// up makes live the connection calls go through.
+func (a *Account) up(live connection) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.incoming != nil {
 		live.calls.OnIncoming(a.incoming)
 	}
-	a.live = &live
+	a.live, a.last, a.failing = &live, &live, false
 	a.notify()
+	a.log.Info("phone-call account connected")
 }
 
-// end drops the connection and records the refusal that ended Run, if any.
+// down records that there is no connection at the moment, and logs it once. cause is nil
+// when the client only reports that the network failed.
+func (a *Account) down(cause error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.live = nil
+	a.notify()
+	if !a.failing {
+		a.failing = true
+		a.log.Warn("phone-call account not connected; trying again", "error", cause)
+	}
+}
+
+// end drops a client that has ended and records the refusal that ended Run, if any.
 func (a *Account) end(refused error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.live, a.refused = nil, refused
+	a.live, a.last, a.refused = nil, nil, refused
 	a.notify()
 }
 
@@ -271,8 +322,8 @@ func (a *Account) OnIncomingCall(fn func(*tgcalls.IncomingCall)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.incoming = fn
-	if a.live != nil {
-		a.live.calls.OnIncoming(fn)
+	if a.last != nil {
+		a.last.calls.OnIncoming(fn)
 	}
 }
 
@@ -291,25 +342,34 @@ func (a *Account) Call(ctx context.Context, userID int64) (*tgcalls.Conn, error)
 
 	// Ring until answered, declined or canceled.
 	conn, err := live.calls.Request(ctx, &tg.InputUser{UserID: peer.UserID, AccessHash: peer.AccessHash})
-	var discarded *tgcalls.DiscardedError
-	if errors.As(err, &discarded) {
-		return nil, discarded // The callee's answer, such as declining, is kept for the caller.
-	}
 	if err != nil {
-		return nil, classify(err)
+		return nil, CallError(err)
 	}
 	return conn, nil
+}
+
+// CallError classifies the failure to place or answer a call. What the other side did, such
+// as declining, stays a *tgcalls.DiscardedError; ReasonOf explains the rest.
+func CallError(err error) error {
+	var discarded *tgcalls.DiscardedError
+	switch {
+	case errors.As(err, &discarded):
+		return discarded
+	case errors.Is(err, tgcalls.ErrEnded):
+		return &Error{kind: "connection lost while the call was set up", reason: ReasonOffline}
+	}
+	return classify(err)
 }
 
 // Hangup ends the current Telegram call, if any.
 func (a *Account) Hangup(ctx context.Context, reason tgcalls.DiscardReason) error {
 	a.mu.Lock()
-	live := a.live
+	last := a.last
 	a.mu.Unlock()
-	if live == nil {
+	if last == nil {
 		return nil
 	}
-	return classifyOrNil(live.calls.Discard(ctx, reason))
+	return classifyOrNil(last.calls.Discard(ctx, reason))
 }
 
 // session returns the current connection, waiting for one; a call that cannot start
@@ -347,7 +407,7 @@ func classifyOrNil(err error) error {
 // Me returns the account's display name, or an error for which NotLoggedIn is true.
 func (a *Account) Me(ctx context.Context) (string, error) {
 	var name string
-	client := a.newClient(nil)
+	client := a.newClient(nil, nil)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		if err := requireLogin(ctx, client); err != nil {
 			return err
@@ -386,7 +446,7 @@ func signIn(login func() (string, error), forget func() error) (string, error) {
 // login is one sign-in over its own connection.
 func (a *Account) login(ctx context.Context, prompts Prompts) (string, error) {
 	var name string
-	client := a.newClient(nil)
+	client := a.newClient(nil, nil)
 	err := client.Run(ctx, func(ctx context.Context) error {
 		flow := auth.NewFlow(terminal{prompts}, auth.SendCodeOptions{})
 		if err := client.Auth().IfNecessary(ctx, flow); err != nil {
@@ -486,6 +546,8 @@ func classify(err error) *Error {
 		return &Error{Code: rpc.Code, Permanent: true, kind: kind, reason: ReasonLoggedOut}
 	case rpc.Type == "USER_PRIVACY_RESTRICTED" || rpc.Type == "USER_IS_BLOCKED":
 		return &Error{Code: rpc.Code, Permanent: true, kind: kind, reason: ReasonPrivacy}
+	case rpc.Type == "CALL_ALREADY_DECLINED":
+		return &Error{Code: rpc.Code, Permanent: true, kind: kind, reason: ReasonWithdrawn}
 	case rpc.Code == 400 || rpc.Code == 403:
 		return &Error{Code: rpc.Code, Permanent: true, kind: kind}
 	default:

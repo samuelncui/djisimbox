@@ -347,12 +347,9 @@ func (r *wspReader) encodedString() (text string, displayable, ok bool) {
 		narrow, ok = source.text()
 		raw = []byte(narrow)
 	}
-	if !ok {
-		return "", false, false
-	}
 	decoder, known := mmsCharsets[charset]
-	if !known {
-		return "", false, true
+	if !ok || !known {
+		return "", false, true // The value's length is known, so the notice itself stays readable.
 	}
 	decoded, err := decoder.NewDecoder().Bytes(raw)
 	if err != nil || !utf8.Valid(decoded) {

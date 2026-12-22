@@ -173,3 +173,12 @@ func TestParseMMSNotificationCharsets(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMMSNotificationKeepsANoticeWithABrokenSubject(t *testing.T) {
+	// UCS-2 text without its terminator: only the subject is lost.
+	subject := []byte{mmsSubject, 7, 2, 0x03, 0xe8, 0, 'o', 0, 'k'}
+	_, notice, ok := parseMMSNotification(mmsPush(textContentType, notificationType, subject, messageSize), mmsReceived)
+	if !ok || !notice.SubjectUndisplayable || notice.Subject != "" || notice.Size != 675840 {
+		t.Fatalf("ok=%t notice=%+v", ok, notice)
+	}
+}

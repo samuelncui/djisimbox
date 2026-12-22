@@ -42,7 +42,7 @@ With several SIMs, the first SIM you receive is used. Pick another by putting `@
 - Telegram calls cannot go through a proxy: the board needs direct access to Telegram, including UDP.
 - Audio is 8 kHz, like an ordinary phone call.
 - When a modem restarts or is plugged in, the service restarts to rebuild its queue, which ends a call in progress on any modem.
-- Telegram watches accounts that use unofficial clients; keep the phone-call account dedicated to the box. If Telegram signs it out, phone calls stop and the bot tells the recipients; SMS and notices go on. Run `sudo djisimbox setup` to sign in again or to turn phone calls off.
+- Telegram watches accounts that use unofficial clients; keep the phone-call account dedicated to the box. If Telegram signs it out, phone calls stop and the bot tells the recipients, again after each restart of the service; SMS and notices go on. Run `sudo djisimbox setup` to sign in again or to turn phone calls off.
 
 ## Prerequisite: unlock each modem once
 

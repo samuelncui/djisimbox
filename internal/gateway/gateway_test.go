@@ -142,7 +142,7 @@ type fakeTelegram struct {
 	answers   []string
 }
 
-func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {
+func (t *fakeTelegram) Ring(ctx context.Context, _ int64, wait time.Duration) (Peer, error) {
 	t.rang <- time.Now()
 	switch {
 	case t.ringErr != nil:
@@ -152,6 +152,8 @@ func (t *fakeTelegram) Ring(ctx context.Context, _ int64) (Peer, error) {
 	case t.decline:
 		return nil, &tgcalls.DiscardedError{Reason: tgcalls.DiscardBusy, Known: true}
 	}
+	ctx, stop := context.WithTimeout(ctx, wait)
+	defer stop()
 	<-ctx.Done()
 	return nil, ctx.Err()
 }

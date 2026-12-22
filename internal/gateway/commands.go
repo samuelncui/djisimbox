@@ -509,17 +509,26 @@ func (g *Gateway) routesFor(user int64) []config.Route {
 // pickRoute reads the optional "@name" before a command's arguments and returns the
 // SIM it selects and what follows. A name may contain spaces, so the longest name the
 // text starts with wins; otherwise the word ends the SIM's ICCID. Without a selector
-// the first SIM is used. When none matches, ok is false and rest is the word typed.
+// the first SIM is used. When none matches, or a name fits several SIMs, ok is false and
+// rest is what was typed.
 func pickRoute(routes []config.Route, args string) (_ config.Route, rest string, ok bool) {
 	selector, found := strings.CutPrefix(args, "@")
 	if !found {
 		return routes[0], args, true
 	}
 	var named config.Route
+	same := 0
 	for _, route := range routes {
-		if len(route.Name) > len(named.Name) && startsWithName(selector, route.Name) {
-			named = route
+		if route.Name == "" || len(route.Name) < len(named.Name) || !startsWithName(selector, route.Name) {
+			continue
 		}
+		if len(route.Name) > len(named.Name) {
+			named, same = route, 0
+		}
+		same++
+	}
+	if same > 1 {
+		return config.Route{}, named.Name, false
 	}
 	if named.Name != "" {
 		return named, strings.TrimSpace(selector[len(named.Name):]), true

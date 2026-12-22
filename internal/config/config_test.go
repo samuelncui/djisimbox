@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -598,5 +599,26 @@ func TestRecipientsAreUsers(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "user ID") || !strings.Contains(err.Error(), "groups") {
 			t.Errorf("recipient %q: error = %v", recipient, err)
 		}
+	}
+}
+
+func TestLabelTellsSIMsApart(t *testing.T) {
+	// Two routes share a name, one of them typed with spaces around it; a third has its own.
+	document := baseDocument()
+	document["routes"] = []Route{
+		{ICCID: "89000000000000001111", Name: "Work ", Recipients: []string{"123456789"}},
+		{ICCID: "89000000000000002222", Name: "work", Recipients: []string{"123456789"}},
+		{ICCID: "89000000000000003333", Name: "Home", Recipients: []string{"123456789"}},
+	}
+	cfg, err := Load(writeFixture(t, document, validSecrets(), 0600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var labels []string
+	for _, route := range cfg.Routes {
+		labels = append(labels, route.Label(LanguageEnglish, "+6591234567"))
+	}
+	if want := []string{"Work · ICCID ending 1111", "work · ICCID ending 2222", "Home"}; !slices.Equal(labels, want) {
+		t.Fatalf("labels = %q, want %q", labels, want)
 	}
 }

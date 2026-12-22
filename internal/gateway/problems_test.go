@@ -350,3 +350,15 @@ func TestShutdownEndsAPendingSMS(t *testing.T) {
 		t.Fatalf("reply %q", reply)
 	}
 }
+
+func TestSharedNameSelectsNoSIMByItself(t *testing.T) {
+	// Two of the user's SIMs have the same name: a command must not pick one of them silently.
+	routes := []config.Route{{ICCID: "89000000000000001111", Name: "Work"}, {ICCID: "89000000000000002222", Name: "work"}}
+	if _, typed, ok := pickRoute(routes, "@work +6591234567"); ok || !strings.EqualFold(typed, "work") {
+		t.Fatalf("ok=%v, typed %q", ok, typed)
+	}
+	route, rest, ok := pickRoute(routes, "@2222 +6591234567")
+	if !ok || route.ICCID != routes[1].ICCID || rest != "+6591234567" {
+		t.Fatalf("route %v, rest %q, ok %v", route, rest, ok)
+	}
+}

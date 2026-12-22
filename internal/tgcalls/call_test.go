@@ -303,3 +303,65 @@ func TestHangUpBeforeTheConnectionExists(t *testing.T) {
 		t.Fatalf("discarded %v, active %d", ids, c.inputID())
 	}
 }
+
+func TestDiscardWakesACallBeingSetUp(t *testing.T) {
+	// The other side's next step never comes, and the caller set no deadline.
+	hash := make([]byte, 32)
+	for name, start := range map[string]func(c *Client, server *fakeServer, waiting chan struct{}) error{
+		"answering": func(c *Client, server *fakeServer, waiting chan struct{}) error {
+			server.accept = func() error { close(waiting); return nil }
+			in := &IncomingCall{client: c, req: &tg.PhoneCallRequested{ID: 1, AccessHash: 10, GAHash: hash}}
+			_, err := in.Accept(context.Background())
+			return err
+		},
+		"calling": func(c *Client, server *fakeServer, waiting chan struct{}) error {
+			server.request = func() (tg.PhoneCallClass, error) {
+				close(waiting)
+				return &tg.PhoneCallWaiting{ID: 1, AccessHash: 10}, nil
+			}
+			_, err := c.Request(context.Background(), &tg.InputUser{UserID: 700000001})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &fakeServer{}
+			c := newTestClient(server)
+			waiting, done := make(chan struct{}), make(chan error, 1)
+			go func() { done <- start(c, server, waiting) }()
+			<-waiting
+			if err := c.Discard(context.Background(), DiscardDisconnect); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrEnded) {
+					t.Fatalf("err %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting for a call that has ended")
+			}
+		})
+	}
+}
+
+func TestSignalingBeforeTheTransportIsLeftToAResend(t *testing.T) {
+	// The peer's first message overtakes the setup of the transport.
+	server := &fakeServer{}
+	c := newTestClient(server)
+	key := bytes.Repeat([]byte{7}, keySize)
+	cl := newCallState(false)
+	cl.input = tg.InputPhoneCall{ID: 1}
+	c.setActive(cl)
+	packet, err := newSignalingEncryption(key, true).encryptMessage([]byte(`{"@type":"InitialSetup"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// It is dropped without an acknowledgement, which would keep the peer from sending it again.
+	if err := c.HandleSignalingData(context.Background(), &tg.UpdatePhoneCallSignalingData{PhoneCallID: 1, Data: packet}); err != nil {
+		t.Fatal(err)
+	}
+	if len(server.signaled) != 0 {
+		t.Fatal("a message nobody handled was acknowledged")
+	}
+}

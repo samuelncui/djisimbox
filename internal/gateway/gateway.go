@@ -45,10 +45,10 @@ type Modem interface {
 
 // Phone is the Telegram user account that places and takes calls.
 type Phone interface {
-	// Ring calls a user and returns once the call is answered and connected. When the
-	// user declines, the error is a *tgcalls.DiscardedError. Canceling ctx withdraws the call.
-	// A call that fails after ringing started is ended before Ring returns.
-	Ring(ctx context.Context, user int64) (Peer, error)
+	// Ring calls a user, for at most wait, and returns once the call is answered and connected.
+	// When the user declines, the error is a *tgcalls.DiscardedError. Canceling ctx withdraws the
+	// call. A call that fails after ringing started is ended before Ring returns.
+	Ring(ctx context.Context, user int64, wait time.Duration) (Peer, error)
 	// EndCall hangs up the current Telegram call.
 	EndCall(ctx context.Context) error
 }
@@ -357,9 +357,7 @@ func (g *Gateway) outgoing(ctx context.Context, d dial) {
 		return
 	}
 	g.log.Info("outgoing call: ringing the recipient on Telegram", "modem", device.Path)
-	ringCtx, stop := context.WithTimeout(ctx, g.ringTimeout)
-	peer, err := g.phone.Ring(ringCtx, d.user)
-	stop()
+	peer, err := g.phone.Ring(ctx, d.user, g.ringTimeout)
 	if err != nil {
 		g.log.Info("outgoing call canceled: Telegram call not connected", "error", err)
 		if problem := g.callProblem(err); problem != "" {
@@ -489,7 +487,7 @@ func (g *Gateway) waitNotice(ctx context.Context, id int64) {
 // ring calls the user on Telegram while the SIM call rings. It returns the connected
 // peer, or nil, how the call ended and, when Telegram failed, what to tell the user.
 func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Peer, telegram.Outcome, string) {
-	ringCtx, stop := context.WithTimeout(ctx, g.ringTimeout)
+	ringCtx, stop := context.WithCancel(ctx)
 	defer stop()
 
 	// Withdraw the Telegram call if the caller hangs up first.
@@ -510,7 +508,7 @@ func (g *Gateway) ring(ctx context.Context, call modem.Message, user int64) (Pee
 			}
 		}
 	}()
-	peer, err := g.phone.Ring(ringCtx, user)
+	peer, err := g.phone.Ring(ringCtx, user, g.ringTimeout)
 	stop()
 	<-watching
 
@@ -552,6 +550,8 @@ func (g *Gateway) callProblem(err error) string {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return ""
 	case errors.As(err, &discarded) && discarded.Known && discarded.Reason != tgcalls.DiscardDisconnect:
+		return ""
+	case telegram.ReasonOf(err) == telegram.ReasonWithdrawn:
 		return ""
 	}
 	return g.reasonText(telegram.ReasonOf(err))
