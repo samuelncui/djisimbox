@@ -91,6 +91,8 @@ type Client struct {
 	// Ambiguous deletes stay in RAM until a same-owner snapshot confirms their outcome.
 	deletions map[string]Message
 	calls     map[string]callNotice
+	// incomplete records when each multipart SMS was first seen incomplete; only reconciliation uses it.
+	incomplete map[incompleteKey]time.Time
 	// waitingSIM holds modems already reported as having no SIM, so the report is not repeated.
 	waitingSIM map[dbus.ObjectPath]bool
 }

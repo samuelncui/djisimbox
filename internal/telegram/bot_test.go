@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,7 +43,7 @@ func TestSendPlainText(t *testing.T) {
 		if err := json.Unmarshal(body["chat_id"], &gotChat); err != nil {
 			t.Fatalf("decode outgoing recipient: %v", err)
 		}
-		if gotText != text || gotChat != "-1001234567890" {
+		if gotText != text || gotChat != "1234567890" {
 			t.Errorf("message changed: chat=%q, text=%q", gotChat, gotText)
 		}
 		if _, exists := body["parse_mode"]; exists {
@@ -63,7 +64,7 @@ func TestSendPlainText(t *testing.T) {
 	}
 
 	// Return the Telegram identifier to the delivery caller.
-	messageID, err := client.Send(context.Background(), "-1001234567890", text, nil)
+	messageID, err := client.Send(context.Background(), "1234567890", text, nil)
 	if err != nil || messageID != 42 {
 		t.Fatalf("Send() = (%d, %v), want (42, nil)", messageID, err)
 	}
@@ -134,6 +135,7 @@ func TestSendValidation(t *testing.T) {
 	// Cover empty, malformed, and Unicode-sized inputs independently.
 	for _, test := range []struct{ chat, text string }{
 		{"", "body"}, {"0", "body"}, {"+123", "body"}, {"recipient@example.org", "body"}, {"@bad", "body"},
+		{"@valid_channel", "body"}, {"-100123", "body"}, {"9223372036854775808", "body"},
 		{"123", ""}, {"123", string([]byte{0xff})}, {"123", strings.Repeat("a", 4097)},
 		{"123", strings.Repeat("😀", 2049)},
 	} {
@@ -150,8 +152,8 @@ func TestSendValidation(t *testing.T) {
 	// Allow exactly the advertised limit, including surrogate-pair characters.
 	for _, test := range []struct{ chat, text string }{
 		{"123", strings.Repeat("a", 4096)},
-		{"-100123", strings.Repeat("😀", 2048)},
-		{"@valid_channel", "a"},
+		{"700000001", strings.Repeat("😀", 2048)},
+		{"9223372036854775807", "a"},
 	} {
 		if _, err := client.Send(context.Background(), test.chat, test.text, nil); err != nil {
 			t.Errorf("valid boundary input rejected: %v", err)
@@ -389,14 +391,15 @@ func TestMe(t *testing.T) {
 }
 
 func TestRecentChats(t *testing.T) {
-	// Provide updates from every supported source, with a repeated chat and nameless entries.
+	// Only private chats are recipients: groups, channels and membership changes are not listed.
 	const updates = `{"ok":true,"result":[
-		{"update_id":1,"message":{"chat":{"id":7,"first_name":"Old","last_name":"Name"}}},
-		{"update_id":2,"edited_message":{"chat":{"id":-100,"title":"Family"}}},
-		{"update_id":3,"channel_post":{"chat":{"id":-200,"username":"news"}}},
-		{"update_id":4,"my_chat_member":{"chat":{"id":9,"first_name":"Alice","last_name":"Chen"}}},
-		{"update_id":5,"message":{"chat":{"id":7,"first_name":"Alice","last_name":"Wu"}}},
-		{"update_id":6,"callback_query":{}}
+		{"update_id":1,"message":{"chat":{"id":7,"type":"private","first_name":"Old","last_name":"Name"}}},
+		{"update_id":2,"edited_message":{"chat":{"id":9,"type":"private","username":"gaal"}}},
+		{"update_id":3,"message":{"chat":{"id":-100,"type":"group","title":"Family"}}},
+		{"update_id":4,"channel_post":{"chat":{"id":-200,"type":"channel","username":"news"}}},
+		{"update_id":5,"my_chat_member":{"chat":{"id":11,"type":"private","first_name":"Carol"}}},
+		{"update_id":6,"message":{"chat":{"id":7,"type":"private","first_name":"Alice","last_name":"Wu"}}},
+		{"update_id":7,"callback_query":{}}
 	]}`
 	client, err := NewBot("1234:FAKE_TOKEN", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		// The poll must not confirm updates, so it may not carry an offset.
@@ -418,7 +421,7 @@ func TestRecentChats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecentChats() error: %v", err)
 	}
-	want := []Chat{{7, "Alice Wu"}, {9, "Alice Chen"}, {-200, "@news"}, {-100, "Family"}}
+	want := []Chat{{7, "Alice Wu"}, {9, "@gaal"}}
 	if fmt.Sprint(chats) != fmt.Sprint(want) {
 		t.Errorf("RecentChats() = %v, want %v", chats, want)
 	}
@@ -574,7 +577,7 @@ func TestPoll(t *testing.T) {
 	bot := api.bot(t)
 	bot.now = func() time.Time { return now }
 	var got []string
-	err := bot.Poll(ctx, func(_ context.Context, m Incoming) {
+	err := bot.Poll(ctx, slog.New(slog.DiscardHandler), func(_ context.Context, m Incoming) {
 		got = append(got, fmt.Sprintf("message %d %q %q %q", m.From, m.Text, m.Contact, m.Replied))
 	}, func(_ context.Context, p Press) {
 		got = append(got, fmt.Sprintf("press %d %s %s %d %q", p.From, p.ID, p.Data, p.MessageID, p.Message))
@@ -605,9 +608,44 @@ func TestPollStopsOnRejectedToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = bot.Poll(context.Background(), func(context.Context, Incoming) {}, func(context.Context, Press) {})
+	err = bot.Poll(context.Background(), slog.New(slog.DiscardHandler), func(context.Context, Incoming) {}, func(context.Context, Press) {})
 	var failure *Error
 	if !errors.As(err, &failure) || failure.Code != http.StatusUnauthorized {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPollReportsFailuresOncePerChange(t *testing.T) {
+	// Another consumer of the bot's updates answers 409 until it goes away, then comes back.
+	const conflict = `{"ok":false,"error_code":409,"description":"Conflict"}`
+	const ok = `{"ok":true,"result":[]}`
+	replies := []string{conflict, conflict, ok, ok, conflict}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api := &fakeAPI{handlers: map[string]func(map[string]json.RawMessage) string{
+		"getUpdates": func(map[string]json.RawMessage) string {
+			if len(replies) == 0 {
+				cancel()
+				return ok
+			}
+			reply := replies[0]
+			replies = replies[1:]
+			return reply
+		},
+	}}
+	bot := api.bot(t)
+	bot.retry = time.Millisecond
+	var logs strings.Builder
+	err := bot.Poll(ctx, slog.New(slog.NewTextHandler(&logs, nil)), func(context.Context, Incoming) {},
+		func(context.Context, Press) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Each change of state is one line: failing, working, failing again.
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], "webhook") || !strings.Contains(lines[0], "code=409") ||
+		!strings.Contains(lines[1], "working again") || !strings.Contains(lines[2], "webhook") {
+		t.Fatalf("logs:\n%s", logs.String())
 	}
 }

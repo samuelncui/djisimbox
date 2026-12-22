@@ -47,8 +47,9 @@ type worker struct {
 
 // Run keeps receiving notifications while the single delivery loop waits on Internet
 // requests, and runs jobs alongside, such as the bot and the phone gateway; the
-// first to end stops the rest. calls is nil without phone calls, leaving incoming
-// calls to their text notices.
+// first to end stops the rest, so a job returns early only when the service cannot
+// go on. calls is nil without phone calls, leaving incoming calls to their text
+// notices.
 func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, sender Sender,
 	calls Calls, logger *slog.Logger, jobs ...func(context.Context) error) error {
 	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: sender, calls: calls, log: logger,
@@ -174,10 +175,7 @@ func (w *worker) deliver(ctx context.Context) error {
 			}
 
 			// Pace subsequent requests from the completed attempt, including failed sends.
-			keyboard := telegram.Keyboard(nil)
-			if isUser(delivery.ChatID) {
-				keyboard = telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil)
-			}
+			keyboard := telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil)
 			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text, keyboard)
 			if ctx.Err() != nil {
 				return nil
@@ -235,23 +233,16 @@ func (w *worker) deliver(ctx context.Context) error {
 }
 
 // forwardCall hands a new incoming call to the gateway, which rings the route's first
-// user; groups and channels cannot take calls.
+// recipient.
 func (w *worker) forwardCall(message modem.Message, route config.Route, label string, notice int64) {
 	if w.calls == nil || message.Kind != modem.IncomingCall {
 		return
 	}
-	for _, recipient := range route.Recipients {
-		if user, err := strconv.ParseInt(recipient, 10, 64); err == nil && user > 0 {
-			w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
-			return
-		}
+	user, err := strconv.ParseInt(route.Recipients[0], 10, 64)
+	if err != nil {
+		return
 	}
-}
-
-// isUser reports whether a chat ID is a person's private chat, where buttons work for them.
-func isUser(chatID string) bool {
-	id, err := strconv.ParseInt(chatID, 10, 64)
-	return err == nil && id > 0
+	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
 }
 
 // NoticeSent reports whether a queued notice was delivered: complete, or already released.

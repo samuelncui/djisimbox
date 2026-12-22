@@ -3,7 +3,9 @@ package modem
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os/exec"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -57,9 +59,19 @@ func (o fakeMessaging) Delete(path dbus.ObjectPath) *dbus.Error {
 	return nil
 }
 
-type fakeSMS struct{ v *fakeVoice }
+type fakeSMS struct {
+	v *fakeVoice
+	// hold, when set, delays the answer to Send until it is closed.
+	hold chan struct{}
+}
 
-func (o fakeSMS) Send() *dbus.Error { o.v.record("Send"); return nil }
+func (o fakeSMS) Send() *dbus.Error {
+	o.v.record("Send")
+	if o.hold != nil {
+		<-o.hold
+	}
+	return nil
+}
 
 type fakeCallObject struct{ v *fakeVoice }
 
@@ -93,8 +105,16 @@ func (p fakeCallProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) 
 	return dbus.MakeVariant(p.v.state), nil
 }
 
-// TestCallControlContract checks call control against ModemManager's D-Bus signatures.
-func TestCallControlContract(t *testing.T) {
+type fakeExport struct {
+	value any
+	path  dbus.ObjectPath
+	iface string
+}
+
+// controlFixture serves the exports as ModemManager on a private bus and returns a connected client.
+func controlFixture(t *testing.T, exports []fakeExport) *Client {
+	t.Helper()
+	// Start a private bus.
 	path, err := exec.LookPath("dbus-daemon")
 	if err != nil {
 		t.Skip("dbus-daemon is required for the isolated D-Bus contract test")
@@ -122,19 +142,7 @@ func TestCallControlContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
-	v := &fakeVoice{state: CallRingingIn}
-	modemPath, callPath := root+"/Modem/0", root+"/Call/7"
-	for _, export := range []struct {
-		value any
-		path  dbus.ObjectPath
-		iface string
-	}{
-		{fakeVoiceObject{v}, modemPath, voiceIF},
-		{fakeCallObject{v}, callPath, callIF},
-		{fakeCallProperties{v}, callPath, propertiesIF},
-		{fakeMessaging{v}, modemPath, messagingIF},
-		{fakeSMS{v}, root + "/SMS/5", smsIF},
-	} {
+	for _, export := range exports {
 		if err := server.Export(export.value, export.path, export.iface); err != nil {
 			t.Fatal(err)
 		}
@@ -143,12 +151,26 @@ func TestCallControlContract(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Connect the client under test.
 	conn, err := dbus.Connect(address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	c := &Client{conn: conn}
+	return &Client{conn: conn}
+}
+
+// TestCallControlContract checks call control against ModemManager's D-Bus signatures.
+func TestCallControlContract(t *testing.T) {
+	v := &fakeVoice{state: CallRingingIn}
+	modemPath, callPath := root+"/Modem/0", root+"/Call/7"
+	c := controlFixture(t, []fakeExport{
+		{fakeVoiceObject{v}, modemPath, voiceIF},
+		{fakeCallObject{v}, callPath, callIF},
+		{fakeCallProperties{v}, callPath, propertiesIF},
+		{fakeMessaging{v}, modemPath, messagingIF},
+		{fakeSMS{v: v}, root + "/SMS/5", smsIF},
+	})
 	ctx := context.Background()
 
 	if state, err := c.CallState(ctx, callPath); err != nil || state != CallRingingIn {
@@ -197,5 +219,42 @@ func TestCallControlContract(t *testing.T) {
 	}
 	if len(v.numbers) != 1 || v.numbers[0] != "+6591234567" || len(v.deleted) != 1 {
 		t.Fatalf("numbers %v deleted %v", v.numbers, v.deleted)
+	}
+}
+
+// TestSendSMSWithoutAnswer checks that a send ModemManager has not answered is reported as unknown and
+// its message stays on the modem until the answer arrives.
+func TestSendSMSWithoutAnswer(t *testing.T) {
+	// Serve a modem whose Send answers only when released.
+	v := &fakeVoice{}
+	hold := make(chan struct{})
+	modemPath := root + "/Modem/0"
+	c := controlFixture(t, []fakeExport{
+		{fakeMessaging{v}, modemPath, messagingIF},
+		{fakeSMS{v: v, hold: hold}, root + "/SMS/5", smsIF},
+	})
+
+	// The caller gives up first.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := c.SendSMS(ctx, modemPath, "+6591234567", "text")
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+	}
+	recorded := func() []string {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return slices.Clone(v.calls)
+	}
+	if got := recorded(); len(got) != 2 {
+		t.Fatalf("methods before the answer = %v", got)
+	}
+
+	// The late answer releases the message.
+	close(hold)
+	for deadline := time.Now().Add(2 * time.Second); len(recorded()) < 3; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("message not deleted after the answer: %v", recorded())
+		}
 	}
 }

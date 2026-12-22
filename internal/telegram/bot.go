@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -30,11 +31,7 @@ const (
 	staleMessage = time.Minute
 )
 
-var (
-	tokenPattern    = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
-	usernamePattern = regexp.MustCompile(`^@[A-Za-z][A-Za-z0-9_]{4,31}$`)
-	chatIDPattern   = regexp.MustCompile(`^-?[0-9]+$`)
-)
+var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 
 // Bot is the Telegram bot that carries notifications, commands and buttons. Each
 // method sends one request; the caller owns retry and queue policy.
@@ -42,6 +39,8 @@ type Bot struct {
 	base string
 	http *http.Client
 	now  func() time.Time
+	// retry is the wait after a failed poll.
+	retry time.Duration
 }
 
 // Button is one inline button; Data comes back in the Press when it is tapped.
@@ -100,7 +99,7 @@ func NewBot(token string, client *http.Client) (*Bot, error) {
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &Bot{base: apiURL + token + "/", http: &httpClient, now: time.Now}, nil
+	return &Bot{base: apiURL + token + "/", http: &httpClient, now: time.Now, retry: pollRetry}, nil
 }
 
 // Send sends validated UTF-8 text without markup interpretation or link previews,
@@ -190,10 +189,14 @@ func (b *Bot) SetCommands(ctx context.Context, commands []Command) error {
 // Poll receives messages and button presses from private chats until ctx ends,
 // handing each to onMessage or onPress in order. Messages older than a minute are
 // skipped, and so are presses that waited from before Poll started. Failed requests
-// are retried; Poll returns an error only when Telegram rejects the token.
-func (b *Bot) Poll(ctx context.Context, onMessage func(context.Context, Incoming), onPress func(context.Context, Press)) error {
+// are retried, and logger hears of each change between working and failing; Poll
+// returns an error only when Telegram rejects the token.
+func (b *Bot) Poll(ctx context.Context, logger *slog.Logger, onMessage func(context.Context, Incoming),
+	onPress func(context.Context, Press)) error {
 	// The first request takes what waited without holding the connection open.
 	offset, wait, waited := int64(0), 0, true
+	// The failure already reported, so that retries do not repeat it.
+	failing, failingCode := false, 0
 	for {
 		updates, err := b.updates(ctx, offset, wait)
 		if ctx.Err() != nil {
@@ -203,13 +206,26 @@ func (b *Bot) Poll(ctx context.Context, onMessage func(context.Context, Incoming
 		if errors.As(err, &failure) && (failure.Code == http.StatusUnauthorized || failure.Code == http.StatusNotFound) {
 			return err
 		}
+		// Report a failure when it starts or changes; the retries in between stay silent.
 		if err != nil {
+			code := 0
+			if failure != nil {
+				code = failure.Code
+			}
+			if !failing || code != failingCode {
+				reportPoll(logger, code, err)
+				failing, failingCode = true, code
+			}
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(pollRetry):
+			case <-time.After(b.retry):
 			}
 			continue
+		}
+		if failing {
+			logger.Info("bot updates working again")
+			failing = false
 		}
 		for _, update := range updates {
 			offset = max(offset, update.ID+1)
@@ -226,6 +242,15 @@ func (b *Bot) Poll(ctx context.Context, onMessage func(context.Context, Incoming
 		}
 		wait, waited = pollSeconds, false
 	}
+}
+
+// reportPoll logs why updates are not arriving; code is 0 without an API answer.
+func reportPoll(logger *slog.Logger, code int, err error) {
+	message := "bot updates not received; commands and buttons wait until retrying succeeds"
+	if code == http.StatusConflict {
+		message = "bot updates not received: another program or a webhook receives this bot's messages"
+	}
+	logger.Warn(message, "code", code, "error", err)
 }
 
 type botUser struct {
@@ -298,18 +323,10 @@ func (b *Bot) updates(ctx context.Context, offset int64, wait int) ([]botUpdate,
 	return updates, err
 }
 
+// validChatID accepts a person's chat: a positive 64-bit user ID.
 func validChatID(value string) bool {
-	// Usernames are accepted only in Telegram's explicit channel-recipient form.
-	if usernamePattern.MatchString(value) {
-		return true
-	}
-
-	// Numeric recipients must fit the API integer representation without extra syntax.
-	if !chatIDPattern.MatchString(value) {
-		return false
-	}
-	id, err := strconv.ParseInt(value, 10, 64)
-	return err == nil && id != 0
+	id, err := strconv.ParseUint(value, 10, 63)
+	return err == nil && id > 0
 }
 
 func statusError(code int, kind string) *Error {
@@ -347,7 +364,7 @@ func (b *Bot) Me(ctx context.Context) (string, error) {
 	return result.Username, nil
 }
 
-// RecentChats lists unique chats from pending updates, newest first.
+// RecentChats lists unique private chats from pending updates, newest first.
 // It sends no offset, so updates stay unconfirmed and other consumers still receive them.
 func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 	// Poll without long-waiting; the request must stay short for an interactive guide.
@@ -356,7 +373,7 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 	type holder struct {
 		Chat *struct {
 			ID        int64  `json:"id"`
-			Title     string `json:"title"`
+			Type      string `json:"type"`
 			Username  string `json:"username"`
 			FirstName string `json:"first_name"`
 			LastName  string `json:"last_name"`
@@ -365,8 +382,6 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 	var updates []struct {
 		Message       *holder `json:"message"`
 		EditedMessage *holder `json:"edited_message"`
-		ChannelPost   *holder `json:"channel_post"`
-		MyChatMember  *holder `json:"my_chat_member"`
 	}
 	params := struct {
 		Timeout int `json:"timeout"`
@@ -380,8 +395,8 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 	var chats []Chat
 	seen := make(map[int64]struct{})
 	for i := len(updates) - 1; i >= 0; i-- {
-		for _, item := range []*holder{updates[i].Message, updates[i].EditedMessage, updates[i].ChannelPost, updates[i].MyChatMember} {
-			if item == nil || item.Chat == nil || item.Chat.ID == 0 {
+		for _, item := range []*holder{updates[i].Message, updates[i].EditedMessage} {
+			if item == nil || item.Chat == nil || item.Chat.Type != "private" || item.Chat.ID == 0 {
 				continue
 			}
 			if _, ok := seen[item.Chat.ID]; ok {
@@ -389,9 +404,6 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 			}
 			seen[item.Chat.ID] = struct{}{}
 			name := strings.TrimSpace(item.Chat.FirstName + " " + item.Chat.LastName)
-			if name == "" {
-				name = item.Chat.Title
-			}
 			if name == "" && item.Chat.Username != "" {
 				name = "@" + item.Chat.Username
 			}

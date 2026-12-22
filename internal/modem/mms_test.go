@@ -51,7 +51,7 @@ func TestParseMMSNotificationVariants(t *testing.T) {
 	// Each case changes one field encoding; unknown metadata stays absent instead of being guessed.
 	absoluteExpiry := []byte{mmsExpiry, 6, mmsAbsoluteTime, 4, 0x69, 0x61, 0xce, 0xc0}
 	insertAddress := []byte{mmsFrom, 1, 0x81}
-	gbkSubject := []byte{mmsSubject, 6, 2, 0x07, 0xe9, 'x', 'y', 0}
+	unknownSubject := []byte{mmsSubject, 6, 2, 0x27, 0x0f, 'x', 'y', 0}
 	plainSubject := append([]byte{mmsSubject}, append([]byte("plain"), 0)...)
 	extension := append(append([]byte("X-Custom"), 0), append([]byte("value"), 0)...)
 	for _, tc := range []struct {
@@ -71,8 +71,8 @@ func TestParseMMSNotificationVariants(t *testing.T) {
 		{"relative expiry without SMS time", textContentType, [][]byte{notificationType, relativeExpiry},
 			"", "", MMSNotice{}},
 		{"inserted sender", textContentType, [][]byte{notificationType, insertAddress}, mmsReceived, "", MMSNotice{}},
-		{"unsupported charset", textContentType, [][]byte{notificationType, gbkSubject}, mmsReceived, "",
-			MMSNotice{}},
+		{"unsupported charset", textContentType, [][]byte{notificationType, unknownSubject}, mmsReceived, "",
+			MMSNotice{SubjectUndisplayable: true}},
 		{"plain subject and extension header", textContentType, [][]byte{notificationType, plainSubject, extension},
 			mmsReceived, "", MMSNotice{Subject: "plain"}},
 	} {
@@ -137,5 +137,39 @@ func TestIncomingMMSNotification(t *testing.T) {
 	if message.MMS.Size != 675840 || message.MMS.Expiry != "2026-01-10T12:00:00+08:00" ||
 		message.OwnNumber != device.OwnNumber || message.SourceKey == "" {
 		t.Fatalf("notice metadata or identity missing: %+v", message)
+	}
+}
+
+func TestParseMMSNotificationCharsets(t *testing.T) {
+	// Each subject is Value-length, charset, text and terminator, as the MMS encoded-string-value.
+	subject := func(charset []byte, text ...byte) []byte {
+		value := append(append([]byte{}, charset...), text...)
+		return append([]byte{mmsSubject, byte(len(value))}, value...)
+	}
+	for _, tc := range []struct {
+		name  string
+		field []byte
+		want  string
+	}{
+		{"ISO-8859-1", subject([]byte{0x84}, 0x7f, 0xe9, 't', 0xe9, 0), "été"},
+		{"UCS-2", subject([]byte{2, 0x03, 0xe8}, 0x6d, 0x4b, 0x8b, 0xd5, 0, 0), "测试"},
+		{"UCS-2 with one terminator byte", subject([]byte{2, 0x03, 0xe8}, 0, 'o', 0, 'k', 0), "ok"},
+		{"UTF-16 with BOM", subject([]byte{2, 0x03, 0xf7}, 0x7f, 0xff, 0xfe, 'o', 0, 'k', 0, 0, 0), "ok"},
+		{"UTF-16BE", subject([]byte{2, 0x03, 0xf5}, 0, 'o', 0, 'k', 0, 0), "ok"},
+		{"UTF-16LE", subject([]byte{2, 0x03, 0xf6}, '"', 0, 'o', 0, 0, 0), "\"o"},
+		{"GBK", subject([]byte{0xf1}, 0x7f, 0xb2, 0xe2, 0xca, 0xd4, 0), "测试"},
+		{"GB2312", subject([]byte{2, 0x07, 0xe9}, 0x7f, 0xb2, 0xe2, 0xca, 0xd4, 0), "测试"},
+		{"GB18030", subject([]byte{0xf2}, 0x7f, 0xb2, 0xe2, 0xca, 0xd4, 0), "测试"},
+		{"Big5", subject([]byte{2, 0x07, 0xea}, 0x7f, 0xa4, 0xa4, 0), "中"},
+		{"Shift_JIS", subject([]byte{0x91}, 0x7f, 0x82, 0xa0, 0), "あ"},
+		{"EUC-KR", subject([]byte{0xa6}, 0x7f, 0xc7, 0xd1, 0), "한"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, notice, ok := parseMMSNotification(mmsPush(textContentType, notificationType, tc.field, messageSize),
+				mmsReceived)
+			if !ok || notice.Subject != tc.want || notice.Size != 675840 {
+				t.Fatalf("ok=%t notice=%+v, want subject %q", ok, notice, tc.want)
+			}
+		})
 	}
 }

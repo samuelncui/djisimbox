@@ -139,7 +139,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, app.NoticeSent(pending), logger)
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
-		return bot.Poll(ctx, calls.Message, calls.Press)
+		return bot.Poll(ctx, logger, calls.Message, calls.Press)
 	})
 	var forward app.Calls
 	if account != nil {
@@ -154,7 +154,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 				_ = in.Reject(ctx)
 			}()
 		})
-		jobs = append(jobs, account.Run, calls.Run)
+		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger), calls.Run)
 		forward = calls
 	}
 	go func() { results <- app.Run(ctx, cfg, pending, inbox, bot, forward, logger, jobs...) }()
@@ -170,6 +170,21 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		return nil
 	}
 	return errors.Join(first, second)
+}
+
+// phoneJob runs the optional phone-call account. It reconnects by itself and returns early
+// only when Telegram refuses it; that turns phone calls off, and must not end the service:
+// the job reports it once and stays until ctx ends.
+func phoneJob(run func(context.Context) error, stopped func(context.Context),
+	logger *slog.Logger) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := run(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("phone calls are off until the account signs in again with djisimbox setup", "error", err)
+			stopped(ctx)
+		}
+		<-ctx.Done()
+		return nil
+	}
 }
 
 // setCommands fills the bot's command menu; the menu is a convenience, so a failure

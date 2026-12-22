@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -112,5 +113,38 @@ func TestPrivateStatusSocketExposesCountsOnly(t *testing.T) {
 		if tc.status == 200 && !strings.Contains(string(body), `"storage":"memory"`) {
 			t.Fatal("RAM operation not reported")
 		}
+	}
+}
+
+func TestRefusedPhoneAccountLeavesTheServiceRunning(t *testing.T) {
+	// A job that returned would stop every other job, SMS forwarding among them.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logs strings.Builder
+	stopped := make(chan struct{}, 2)
+	job := phoneJob(func(context.Context) error { return errors.New("refused") },
+		func(context.Context) { stopped <- struct{}{} }, slog.New(slog.NewTextHandler(&logs, nil)))
+	done := make(chan error, 1)
+	go func() { done <- job(ctx) }()
+
+	// The gateway hears once, and the job stays until the service stops.
+	select {
+	case <-stopped:
+	case err := <-done:
+		t.Fatalf("job ended with %v without telling the gateway", err)
+	case <-time.After(time.Second):
+		t.Fatal("the gateway was not told")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("job ended with %v while the service runs", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("job = %v", err)
+	}
+	if len(stopped) != 0 || strings.Count(logs.String(), "level=ERROR") != 1 {
+		t.Fatalf("told %d more times; logs:\n%s", len(stopped), logs.String())
 	}
 }
