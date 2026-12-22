@@ -86,14 +86,18 @@ func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Du
 }
 
 // bridge moves audio both ways until the Telegram call ends, the SIM call ends,
-// the line fails or ctx ends; it closes the line and returns why it stopped.
+// the line fails or ctx ends; it then calls end to hang up both calls and closes the
+// line. It returns why the conversation stopped and how long it lasted.
 //
 // Uplink: the far end of the SIM call, 20 ms PCM frames, Opus-encoded at 8 kHz.
 // Downlink: Opus from Telegram decoded to 8 kHz, queued briefly and played to the far
 // end one frame every 20 ms, so the sound card's buffer never builds up latency.
-func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath) (string, audioStats) {
+func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath,
+	end func()) (string, time.Duration, audioStats) {
+	// Move audio both ways and watch both calls, each on its own goroutine.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	start := time.Now()
 	stopped := make(chan string, 3)
 	var stats audioStats
 	var workers sync.WaitGroup
@@ -124,19 +128,24 @@ func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.Ob
 		}
 	})
 
+	// The first of them to stop ends the conversation.
 	var reason string
 	select {
 	case reason = <-stopped:
 	case <-ctx.Done():
 		reason = "shutting down"
 	}
-	// Closing the line unblocks the uplink's read; the context stops the rest.
+	duration := time.Since(start)
+
+	// Closing the line unblocks the uplink's read; the context stops the rest. Turning the
+	// routing off in the modem can take seconds, so the calls end meanwhile.
 	cancel()
+	workers.Go(end)
 	if err := line.Close(); err != nil {
 		g.log.Warn("call audio stream failed", "error", err)
 	}
 	workers.Wait()
-	return reason, stats
+	return reason, duration, stats
 }
 
 func uplink(line Line, peer Peer, stats *audioStats) string {

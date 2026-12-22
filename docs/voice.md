@@ -69,7 +69,7 @@ What it installs:
 - the runtime files in `/usr/local/lib/djisimbox/voice/`;
 - `djisimbox-adb.service`, an ADB server running as root on the loopback port, through which djisimbox reaches the modems.
 
-The modem's `/tmp` is cleared on every modem reboot. djisimbox checks every modem on start and every 15 seconds, and loads the runtime where it is missing; modems that are not unlocked, or run another kernel, are left alone.
+The modem's `/tmp` is cleared on every modem reboot. djisimbox checks every modem on start and every 15 seconds except during a call, and loads the runtime where it is missing; modems that are not unlocked, or run another kernel, are left alone.
 
 ## Check
 

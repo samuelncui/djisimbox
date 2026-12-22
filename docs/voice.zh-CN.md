@@ -69,7 +69,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 - 运行时文件到 `/usr/local/lib/djisimbox/voice/`；
 - `djisimbox-adb.service`：以 root 运行、只监听本机回环端口的 ADB 服务端，djisimbox 通过它访问模块。
 
-模块内部的 `/tmp` 每次重启都会清空。djisimbox 启动时和之后每 15 秒检查一遍所有模块，哪个缺运行时就加载；没解锁的模块和内核不符的模块不动。
+模块内部的 `/tmp` 每次重启都会清空。djisimbox 启动时和之后每 15 秒检查一遍所有模块（通话期间不查），哪个缺运行时就加载；没解锁的模块和内核不符的模块不动。
 
 ## 检查
 

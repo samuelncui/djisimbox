@@ -257,10 +257,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 }
 
 // keepPrepared loads the runtime into modems that lack it: on start, and periodically,
-// because a modem reboot clears it and modems can be plugged in at any time.
+// because a modem reboot clears it and modems can be plugged in at any time. It leaves the
+// modems alone during a call, whose audio shares their USB connection.
 func (g *Gateway) keepPrepared(ctx context.Context) {
 	for {
-		g.prepare(ctx)
+		if !g.busy() {
+			g.prepare(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -344,7 +347,6 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 		return
 	}
 	g.log.Info("incoming call: answered on Telegram", "modem", call.Modem)
-	defer g.endTelegram(ctx)
 	record.Duration, record.Outcome = g.connect(ctx, call, path, peer, ring.Label)
 }
 
@@ -366,7 +368,6 @@ func (g *Gateway) outgoing(ctx context.Context, d dial) {
 		return
 	}
 	g.log.Info("outgoing call: answered on Telegram", "modem", device.Path)
-	defer g.endTelegram(ctx)
 	g.place(ctx, peer, device, path, d.route, d.number)
 }
 
@@ -405,28 +406,30 @@ func (g *Gateway) callBack(ctx context.Context, c Callback) {
 		return
 	}
 	g.log.Info("call-back: answered the recipient's Telegram call", "modem", device.Path)
-	defer g.endTelegram(ctx)
 	g.place(ctx, peer, device, path, g.cfg.Routes[i], last.number)
 }
 
 // place dials a number on a connected Telegram call, plays a ringback tone until
-// the far end answers, then bridges audio.
+// the far end answers, then bridges audio. It ends both calls before it sends the record.
 func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, path voice.Path,
 	route config.Route, number string) {
 	record := telegram.CallRecord{Language: g.cfg.Language, Outgoing: true, Number: number, Outcome: telegram.Failed,
 		Label: route.Label(g.cfg.Language, device.OwnNumber)}
 	defer func() { g.sendRecord(ctx, g.activeUser(), record, "") }()
 
+	// Dial, and from then on end both calls however this ends.
 	callPath, err := g.modem.Dial(ctx, device.Path, number)
 	if err != nil {
 		g.log.Warn("dial failed", "modem", device.Path, "error", err)
+		g.endTelegram(ctx)
 		return
 	}
-	call := modem.Message{Modem: device.Path, Path: callPath}
-	defer g.hangup(ctx, call)
+	end := sync.OnceFunc(func() { g.endCalls(ctx, modem.Message{Modem: device.Path, Path: callPath}) })
+	defer end()
 	g.setCall(callPath)
 	g.log.Info("dialing; playing ringback on Telegram", "modem", device.Path)
 
+	// Let the user hear the call ring until the far end answers or the call ends.
 	dialed := time.Now()
 	state := g.ringback(ctx, peer, callPath)
 	waited := int64(time.Since(dialed) / time.Second)
@@ -441,6 +444,8 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 		g.log.Info("dialing stopped before the far end answered", "modem", device.Path, "dial_seconds", waited)
 		return
 	}
+
+	// Carry the conversation.
 	line, err := g.audio.Open(ctx, path)
 	if err != nil {
 		g.log.Warn("call audio failed", "modem", device.Path, "error", err)
@@ -448,10 +453,9 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	}
 	g.log.Info("outgoing call connected", "modem", device.Path, "sound_card", path.Card)
 	defer g.keypad(ctx, g.activeUser(), record.Label, number)()
-	start := time.Now()
-	reason, stats := g.bridge(ctx, line, peer, callPath)
-	record.Duration, record.Outcome = time.Since(start), telegram.Answered
-	g.report(device.Path, reason, record.Duration, stats)
+	reason, duration, stats := g.bridge(ctx, line, peer, callPath, end)
+	record.Duration, record.Outcome = duration, telegram.Answered
+	g.report(device.Path, reason, duration, stats)
 }
 
 // lineFor finds the modem matching a condition and its call-audio path.
@@ -571,10 +575,12 @@ func (g *Gateway) cause(err error) string {
 	return g.words().seeLog
 }
 
-// connect answers the SIM call and bridges audio until either side hangs up; label
-// names the SIM on the keypad shown meanwhile.
+// connect answers the SIM call, bridges audio until either side hangs up and ends both
+// calls; label names the SIM on the keypad shown meanwhile.
 func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Path, peer Peer, label string) (time.Duration, telegram.Outcome) {
-	defer g.hangup(ctx, call)
+	// Answer the caller, and end both calls however this ends.
+	end := sync.OnceFunc(func() { g.endCalls(ctx, call) })
+	defer end()
 	if err := g.modem.Accept(ctx, call.Path); err != nil {
 		g.log.Warn("answer SIM call failed", "modem", call.Modem, "error", err)
 		return 0, telegram.Failed
@@ -584,6 +590,8 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 		g.log.Warn("SIM call did not connect", "modem", call.Modem, "error", err)
 		return 0, telegram.Failed
 	}
+
+	// Carry the conversation.
 	line, err := g.audio.Open(ctx, path)
 	if err != nil {
 		g.log.Warn("call audio failed", "modem", call.Modem, "error", err)
@@ -591,9 +599,7 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 	}
 	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
 	defer g.keypad(ctx, g.activeUser(), label, call.Sender)()
-	start := time.Now()
-	reason, stats := g.bridge(ctx, line, peer, call.Path)
-	duration := time.Since(start)
+	reason, duration, stats := g.bridge(ctx, line, peer, call.Path, end)
 	g.report(call.Modem, reason, duration, stats)
 	return duration, telegram.Answered
 }
@@ -632,6 +638,13 @@ func (g *Gateway) setCall(call dbus.ObjectPath) {
 	}
 }
 
+// busy reports whether a call is in progress.
+func (g *Gateway) busy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active != nil
+}
+
 func (g *Gateway) activeUser() int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -642,6 +655,15 @@ func (g *Gateway) activeUser() int64 {
 }
 
 // Cleanup runs on its own bounded context so a shutdown or /hangup still hangs up both sides.
+
+// endCalls hangs up the SIM call and the Telegram call, both at once: whoever is still
+// on the line hears only silence until their side ends.
+func (g *Gateway) endCalls(ctx context.Context, call modem.Message) {
+	var sides sync.WaitGroup
+	sides.Go(func() { g.hangup(ctx, call) })
+	sides.Go(func() { g.endTelegram(ctx) })
+	sides.Wait()
+}
 
 func (g *Gateway) hangup(ctx context.Context, call modem.Message) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -689,10 +711,15 @@ func (g *Gateway) sendWith(ctx context.Context, user int64, text string, keyboar
 }
 
 // keypad shows the keypad and a hang-up button while a call is connected; the
-// returned function takes them away again.
+// returned function takes them away again. The message is sent in the background, so the
+// conversation does not wait for it.
 func (g *Gateway) keypad(ctx context.Context, user int64, label, number string) func() {
-	id := g.sendWith(ctx, user, telegram.FormatInCall(g.cfg.Language, label, number), telegram.Keypad(g.cfg.Language))
+	sent := make(chan int64, 1)
+	go func() {
+		sent <- g.sendWith(ctx, user, telegram.FormatInCall(g.cfg.Language, label, number), telegram.Keypad(g.cfg.Language))
+	}()
 	return func() {
+		id := <-sent
 		if id == 0 {
 			return
 		}
