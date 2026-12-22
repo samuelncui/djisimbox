@@ -11,6 +11,13 @@ type texts struct {
 	tokenRejected       string
 	tooManyTokens       string
 	botReady            string
+	savedRejected       string
+	askSignIn           string
+	keptSignedOut       string
+	signedOut           string
+	emptyModem          string
+	modemModel          string
+	factoryModems       string
 	askCalls            string
 	askNumber           string
 	badNumber           string
@@ -70,6 +77,13 @@ var texts_en = texts{
 	tokenRejected:       "Telegram did not accept that token (%v). Try again.",
 	tooManyTokens:       "no valid bot token after 3 attempts",
 	botReady:            "Bot verified: @%s",
+	savedRejected:       "Telegram did not accept the saved bot token (%v).",
+	askSignIn:           "The phone-call account is signed out or restricted. Sign in again? n turns phone calls off. [Y/n]",
+	keptSignedOut:       "The phone-call account is signed out or restricted. Its settings are kept, and there are no calls until you run sudo djisimbox setup and sign in.",
+	signedOut:           "signed out; no calls until signed in again",
+	emptyModem:          "No SIM card read from modem %s.",
+	modemModel:          "%s (%s)",
+	factoryModems:       "%d DJI modem(s) connected still in the factory state. Each must be converted once before it can be used: https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md (the page is in Chinese).",
 	askCalls:            "Set up phone calls too? They need a separate Telegram account that places the calls. [y/N]",
 	askNumber:           "%s does not report its phone number. Type the SIM's number to name it by number in notifications (Enter skips):",
 	badNumber:           "A phone number is digits, optionally after a leading +, such as +6581234567. Try again.",
@@ -94,12 +108,12 @@ var texts_en = texts{
 	simsFound:           "SIM cards found:",
 	numberUnknown:       "number unknown",
 	simLabel:            "%s (ICCID ending %s)",
-	chatsHeader:         "Recent chats with the bot:",
-	chatsEmpty:          "No chats yet. Ask each recipient to send any message to the bot, then press Enter to refresh, or type a user ID.",
-	chatsFailed:         "Chats cannot be listed (a webhook or another program may be using the bot). Type user IDs instead.",
+	chatsHeader:         "People who recently wrote to the bot:",
+	chatsEmpty:          "Nobody listed yet. Ask each recipient to send the bot any message now, then type r to refresh the list, or type a user ID.",
+	chatsFailed:         "Chats cannot be listed (a webhook or another program may be using the bot). Type user IDs instead, or r to try again.",
 	currentRecips:       "Current recipients: %s",
-	hintKeep:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter keeps the current ones, - stops forwarding.",
-	hintSkip:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter skips this SIM, - does the same.",
+	hintKeep:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter keeps the current ones, - stops forwarding. Someone missing? Have them send the bot a message now, then type r to refresh the list.",
+	hintSkip:            "Recipients: list numbers or user IDs, separated by commas or spaces. Enter skips this SIM, - does the same. Someone missing? Have them send the bot a message now, then type r to refresh the list.",
 	badRecipients:       "Not understood: %q. Use a number from the list, or a user ID (4 or more digits).",
 	keptRoutes:          "%d configured SIM(s) not connected now were kept unchanged.",
 	summaryTitle:        "Summary:",
@@ -115,7 +129,7 @@ var texts_en = texts{
 	serviceNotChanged:   "%s is not the service's configuration file, so the service was not changed.",
 	cannotReach:         "Cannot reach Telegram. Check the network connection.",
 	retryPrompt:         "Try again? [Y/n]",
-	waitingSIM:          "Waiting for the SIM (up to 60 seconds)...",
+	waitingSIM:          "Waiting for the modems and SIM cards (up to 60 seconds)...",
 	askAgain:            "Please answer y or n.",
 	unconfigured:        "%s has no recipients yet; set them with --route or run the guide interactively.",
 	configHeader: `# DJI SIM Box configuration, written by "sudo djisimbox setup".
@@ -133,6 +147,13 @@ var texts_zh = texts{
 	tokenRejected:       "Telegram 未接受该令牌（%v），请重试。",
 	tooManyTokens:       "3 次尝试后仍无有效的机器人令牌",
 	botReady:            "机器人已验证：@%s",
+	savedRejected:       "Telegram 未接受已保存的机器人令牌（%v）。",
+	askSignIn:           "打电话账号已登出或受限。要重新登录吗？选 n 会关闭打电话功能。[Y/n]",
+	keptSignedOut:       "打电话账号已登出或受限。设置保留不变；运行 sudo djisimbox setup 重新登录之前不能打电话。",
+	signedOut:           "已登出；重新登录前不能打电话",
+	emptyModem:          "没有读到 SIM 卡的调制解调器：%s。",
+	modemModel:          "%s（%s）",
+	factoryModems:       "连接着 %d 个出厂状态的 DJI 模块。每个都要先转换一次才能使用：https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md",
 	askCalls:            "要同时设置打电话功能吗？需要另一个专门用来打电话的 Telegram 账号。[y/N]",
 	askNumber:           "%s 读不到本机号码。输入这张卡的电话号码，提醒里就用号码标记它（直接回车跳过）：",
 	badNumber:           "号码应为数字，可以带开头的 +，例如 +6581234567，请重试。",
@@ -157,12 +178,12 @@ var texts_zh = texts{
 	simsFound:           "发现的 SIM 卡：",
 	numberUnknown:       "号码未知",
 	simLabel:            "%s（ICCID 尾号 %s）",
-	chatsHeader:         "最近与机器人对话的聊天：",
-	chatsEmpty:          "暂无聊天。请让每位接收人给机器人发任意一条消息，然后按回车刷新，或直接输入用户 ID。",
-	chatsFailed:         "无法列出聊天（可能有 webhook 或其他程序正在使用该机器人），请直接输入用户 ID。",
+	chatsHeader:         "最近给机器人发过消息的人：",
+	chatsEmpty:          "列表里还没有人。请让每位接收人现在给机器人发任意一条消息，然后输入 r 刷新列表，或直接输入用户 ID。",
+	chatsFailed:         "无法列出聊天（可能有 webhook 或其他程序正在使用该机器人），请直接输入用户 ID，或输入 r 重试。",
 	currentRecips:       "当前接收人：%s",
-	hintKeep:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车保持不变，- 停止转发。",
-	hintSkip:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车跳过此 SIM 卡，- 效果相同。",
+	hintKeep:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车保持不变，- 停止转发。列表里缺人时，请对方现在给机器人发一条消息，然后输入 r 刷新列表。",
+	hintSkip:            "接收人：输入列表序号或用户 ID，用逗号或空格分隔。回车跳过此 SIM 卡，- 效果相同。列表里缺人时，请对方现在给机器人发一条消息，然后输入 r 刷新列表。",
 	badRecipients:       "无法识别：%q。请输入列表中的序号，或用户 ID（至少 4 位数字）。",
 	keptRoutes:          "另有 %d 张已配置但当前未连接的 SIM 卡，配置保持不变。",
 	summaryTitle:        "配置摘要：",
@@ -178,7 +199,7 @@ var texts_zh = texts{
 	serviceNotChanged:   "%s 不是服务使用的配置文件，因此未改动服务。",
 	cannotReach:         "无法连接 Telegram，请检查网络。",
 	retryPrompt:         "是否重试？[Y/n]",
-	waitingSIM:          "正在等待 SIM 卡（最多 60 秒）……",
+	waitingSIM:          "正在等待调制解调器和 SIM 卡（最多 60 秒）……",
 	askAgain:            "请回答 y 或 n。",
 	unconfigured:        "%s 尚未设置接收人；请使用 --route 设置，或交互运行该向导。",
 	configHeader: `# DJI SIM Box 配置，由 "sudo djisimbox setup" 生成。

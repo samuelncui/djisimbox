@@ -15,8 +15,8 @@ routes:
     # The SIM's phone number, for SIMs that do not report their own; without either,
     # notifications show the last digits of the ICCID.
     # number: "+6581234567"
-    # Telegram chats the bot sends this SIM's notifications to: a user ID, or a group's
-    # negative chat ID. Users listed here can also use the bot's commands and buttons.
+    # The people the bot sends this SIM's notifications to, by Telegram user ID (groups
+    # and channels are not supported). They can also use the bot's commands and buttons.
     recipients:
       - "123456789"
 

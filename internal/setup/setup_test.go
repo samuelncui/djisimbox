@@ -86,12 +86,26 @@ type fakeBot struct {
 	chats    []telegram.Chat
 	chatsErr error
 	lists    int
+	// meErrs fail that many Me calls, in order.
+	meErrs []error
+	// later replaces chats from the second listing on, as when someone writes meanwhile.
+	later []telegram.Chat
 }
 
-func (b *fakeBot) Me(context.Context) (string, error) { return b.name, nil }
+func (b *fakeBot) Me(context.Context) (string, error) {
+	if len(b.meErrs) > 0 {
+		err := b.meErrs[0]
+		b.meErrs = b.meErrs[1:]
+		return "", err
+	}
+	return b.name, nil
+}
 
 func (b *fakeBot) RecentChats(context.Context) ([]telegram.Chat, error) {
 	b.lists++
+	if b.lists > 1 && b.later != nil {
+		return b.later, b.chatsErr
+	}
 	return b.chats, b.chatsErr
 }
 
@@ -111,6 +125,9 @@ type harness struct {
 	waits     int
 	// appearAfter hides the SIMs until that many waits happened.
 	appearAfter int
+	// listing overrides devices by the number of waits so far.
+	listing func(waits int) []modem.Device
+	factory int
 }
 
 func newHarness(t *testing.T) *harness {
@@ -138,11 +155,15 @@ func (h *harness) env(in io.Reader) Env {
 		In:  in,
 		Out: &h.out,
 		Devices: func(context.Context) ([]modem.Device, error) {
+			if h.listing != nil {
+				return h.listing(h.waits), nil
+			}
 			if h.waits < h.appearAfter {
 				return nil, nil
 			}
 			return h.devices, nil
 		},
+		FactoryModems: func() int { return h.factory },
 		NewBot: func(value string) (Bot, error) {
 			h.tokens = append(h.tokens, value)
 			return h.bot, nil
@@ -375,10 +396,10 @@ func TestInvalidRecipientInputReprompts(t *testing.T) {
 func TestEmptyContactListRefreshes(t *testing.T) {
 	h := newHarness(t)
 	h.bot.chats = nil
-	// Enter refreshes while the list is empty; a typed ID then ends the prompt.
-	h.mustRun(fresh("2")+"\n5555\n\n", Options{})
+	// r refreshes the list; a typed ID then ends the prompt.
+	h.mustRun(fresh("2")+"r\n5555\n\n", Options{})
 	assertRecipients(t, h.load(), iccidA, "5555")
-	if strings.Count(h.out.String(), "No chats yet") != 2 {
+	if strings.Count(h.out.String(), "Nobody listed yet") != 2 {
 		t.Errorf("list was not refreshed:\n%s", h.out.String())
 	}
 }
@@ -506,7 +527,7 @@ func TestEnglishPrompts(t *testing.T) {
 	h.mustRun(token+"\ny\n"+apiID+"\n"+apiHash+"\n"+phone+"\n"+code+"\n1\n\n", Options{Language: "en"})
 	for _, want := range []string{"Paste the bot token", "Bot verified: @example_bot", "Set up phone calls too?",
 		"api_id of the gateway account", "Phone number with country code", "Login code (sent to the Telegram app",
-		"Telegram account: Phone Box", "Recent chats with the bot", "Phone calls: Phone Box", "Save? [Y/n]"} {
+		"Telegram account: Phone Box", "People who recently wrote to the bot", "Phone calls: Phone Box", "Save? [Y/n]"} {
 		if !strings.Contains(h.out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, h.out.String())
 		}
@@ -720,7 +741,7 @@ func TestYesWaitsForSIM(t *testing.T) {
 	h.appearAfter = 3
 	h.mustRun("", Options{Yes: true, Language: "en", TokenFile: h.tokenFile(), APIFile: h.apiFile(), Routes: []string{"all=1"}})
 	assertRecipients(t, h.load(), iccidA, "1")
-	if h.waits != 3 || strings.Count(h.out.String(), "Waiting for the SIM") != 1 {
+	if h.waits != 3+5 || strings.Count(h.out.String(), "Waiting for the modems") != 1 {
 		t.Errorf("waits=%d, output:\n%s", h.waits, h.out.String())
 	}
 
@@ -759,5 +780,225 @@ func TestUnreachableTelegram(t *testing.T) {
 	err = h.run("", Options{Yes: true, TokenFile: h.tokenFile(), APIFile: h.apiFile()})
 	if err == nil || !strings.Contains(err.Error(), "cannot reach Telegram") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestHexadecimalICCID(t *testing.T) {
+	// Some operators' SIM numbers contain letters, which ModemManager reports in upper case.
+	const reported, typed = "8900000000ABCDEF0001", "8900000000abcdef0001"
+	h := newHarness(t)
+	h.devices = []modem.Device{{SIMID: reported, OwnNumber: numberA}}
+	h.mustRun(fresh("2")+"1\n\n", Options{})
+	assertRecipients(t, h.load(), reported, "700000001")
+
+	// --route finds the same SIM however its letters are typed.
+	h.mustRun("", Options{Yes: true, Routes: []string{typed + "=555"}})
+	cfg := h.load()
+	assertRecipients(t, cfg, reported, "555")
+	if len(cfg.Routes) != 1 {
+		t.Errorf("routes = %+v, want one", cfg.Routes)
+	}
+}
+
+func TestRefreshWithRecipients(t *testing.T) {
+	h := newHarness(t)
+	h.firstRun()
+
+	// A SIM that already has recipients can refresh the list and pick someone new by number.
+	h.bot.lists = 0
+	h.bot.later = []telegram.Chat{{ID: 700000002, Name: "Carol Reed"}, {ID: 700000001, Name: "Bob Stone"}}
+	h.mustRun("2\nr\n1\n\n", Options{})
+	assertRecipients(t, h.load(), iccidA, "700000002")
+	for _, want := range []string{"type r to refresh the list", "Carol Reed (700000002)", "-> Carol Reed (700000002)"} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, h.out.String())
+		}
+	}
+
+	// Enter keeps the recipients even while the list is empty.
+	h.bot.chats, h.bot.later, h.bot.lists = nil, nil, 0
+	h.mustRun("2\n\n\n", Options{})
+	assertRecipients(t, h.load(), iccidA, "700000002")
+	if h.bot.lists != 1 || !strings.Contains(h.out.String(), "type r") {
+		t.Errorf("lists=%d, output:\n%s", h.bot.lists, h.out.String())
+	}
+}
+
+func TestListShowsPeopleOnly(t *testing.T) {
+	h := newHarness(t)
+	h.bot.chats = []telegram.Chat{{ID: -1001234567, Name: "A Group"}, {ID: 700000001, Name: "Bob Stone"}}
+	h.mustRun(fresh("2")+"1\n\n", Options{})
+	assertRecipients(t, h.load(), iccidA, "700000001")
+	if strings.Contains(h.out.String(), "A Group") {
+		t.Errorf("a group is offered as a recipient:\n%s", h.out.String())
+	}
+}
+
+func TestYesWaitsForEveryModem(t *testing.T) {
+	// The second modem shows up, then reads its SIM, some polls after the first.
+	first := modem.Device{Path: "/org/freedesktop/ModemManager1/Modem/0", State: 8, SIMID: iccidA}
+	starting := modem.Device{Path: "/org/freedesktop/ModemManager1/Modem/1", State: 1}
+	second := modem.Device{Path: starting.Path, State: 8, SIMID: iccidB}
+	h := newHarness(t).signedIn()
+	h.listing = func(waits int) []modem.Device {
+		switch {
+		case waits < 2:
+			return []modem.Device{first}
+		case waits < 9:
+			return []modem.Device{first, starting}
+		}
+		return []modem.Device{second, first}
+	}
+	h.mustRun("", Options{Yes: true, TokenFile: h.tokenFile(), Routes: []string{"all=1"}})
+	cfg := h.load()
+	assertRecipients(t, cfg, iccidA, "1")
+	assertRecipients(t, cfg, iccidB, "1")
+}
+
+func TestModemWithoutSIM(t *testing.T) {
+	devices := []modem.Device{
+		{Path: "/org/freedesktop/ModemManager1/Modem/0", State: 8, SIMID: iccidA},
+		{Path: "/org/freedesktop/ModemManager1/Modem/1", Model: "QDC507", State: -1},
+	}
+
+	// An empty modem is named in both languages and does not cost the full wait.
+	for language, want := range map[string]string{
+		"en":    "No SIM card read from modem 1 (QDC507).",
+		"zh-CN": "没有读到 SIM 卡的调制解调器：1（QDC507）。",
+	} {
+		h := newHarness(t).signedIn()
+		h.devices = devices
+		h.mustRun("", Options{Yes: true, Language: language, TokenFile: h.tokenFile(), Routes: []string{"all=1"}})
+		if !strings.Contains(h.out.String(), want) || h.waits >= pollAttempts-1 {
+			t.Errorf("%s: waits=%d, output:\n%s", language, h.waits, h.out.String())
+		}
+	}
+
+	// A modem that never finishes starting is waited for, then named.
+	h := newHarness(t).signedIn()
+	h.devices = []modem.Device{devices[0], {Path: devices[1].Path, State: 1}}
+	h.mustRun("", Options{Yes: true, Language: "en", TokenFile: h.tokenFile(), Routes: []string{"all=1"}})
+	if h.waits != pollAttempts-1 || !strings.Contains(h.out.String(), "No SIM card read from modem 1.") {
+		t.Errorf("waits=%d, output:\n%s", h.waits, h.out.String())
+	}
+}
+
+func TestGuideWaitsForStartingModem(t *testing.T) {
+	h := newHarness(t)
+	h.listing = func(waits int) []modem.Device {
+		second := modem.Device{Path: "/org/freedesktop/ModemManager1/Modem/1", State: 1}
+		if waits >= 2 {
+			second.State, second.SIMID = 8, iccidB
+		}
+		return []modem.Device{{Path: "/org/freedesktop/ModemManager1/Modem/0", State: 8, SIMID: iccidA}, second}
+	}
+
+	// Both SIMs are asked about, without waiting longer than the modem needed.
+	h.mustRun(fresh("2")+"1\n1\n\n\n\n", Options{})
+	assertRecipients(t, h.load(), iccidB, "700000001")
+	if h.waits != 2 {
+		t.Errorf("waits = %d, want 2", h.waits)
+	}
+}
+
+func TestRouteByConfiguredNumber(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.devices = []modem.Device{{SIMID: iccidB}}
+	h.mustRun(token+"\nn\n1\n"+numberB+"\n\n", Options{Language: "en"})
+
+	// The SIM reports no number, so the configured one, which the guide shows, selects it.
+	h.mustRun("", Options{Yes: true, Routes: []string{numberB + "=555"}})
+	assertRecipients(t, h.load(), iccidB, "555")
+}
+
+func TestSavedTokenCheck(t *testing.T) {
+	refused := &telegram.Error{Code: 401, Permanent: true}
+	setup := func() *harness {
+		h := newHarness(t)
+		h.mustRun(token+"\n\n1\n\n", Options{Language: "en"})
+		return h
+	}
+
+	// Telegram cannot be reached: offer a retry.
+	h := setup()
+	h.bot.meErrs = []error{&telegram.Error{}}
+	h.mustRun("\n\n\n\n\n", Options{})
+	if !strings.Contains(h.out.String(), "Cannot reach Telegram") || !strings.Contains(h.out.String(), "Bot verified: @example_bot") {
+		t.Errorf("no retry:\n%s", h.out.String())
+	}
+
+	// Telegram refuses the token: ask for a new one.
+	h = setup()
+	h.bot.meErrs = []error{refused}
+	h.mustRun("\n"+token+"\n\n\n\n", Options{})
+	if !strings.Contains(h.out.String(), "did not accept the saved bot token") || strings.Contains(h.out.String(), "@\n") {
+		t.Errorf("no new token asked:\n%s", h.out.String())
+	}
+
+	// A non-interactive run fails either way.
+	for _, tc := range []struct {
+		failure error
+		want    string
+	}{{refused, "--token-file"}, {&telegram.Error{}, "cannot reach Telegram"}} {
+		h = setup()
+		h.bot.meErrs = []error{tc.failure}
+		if err := h.run("", Options{Yes: true}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("error = %v, want %q", err, tc.want)
+		}
+	}
+}
+
+func TestSignedOutAccount(t *testing.T) {
+	setup := func() *harness {
+		h := newHarness(t)
+		h.firstRun()
+		h.account.loggedIn = false
+		return h
+	}
+
+	// Phone calls can be turned off without signing in; the rest stays.
+	h := setup()
+	config := h.read(h.configPath())
+	h.mustRun("\nn\n\n\n", Options{})
+	cfg := h.load()
+	if cfg.Calls() || cfg.BotToken != token || h.account.logins != 1 || h.read(h.configPath()) != config {
+		t.Errorf("calls=%v logins=%d", cfg.Calls(), h.account.logins)
+	}
+	if strings.Contains(h.read(h.secretsPath()), "api_") {
+		t.Error("API settings kept")
+	}
+
+	// Enter signs in again.
+	h = setup()
+	h.mustRun("\n\n"+phone+"\n"+code+"\n\n\n", Options{})
+	if !h.load().Calls() || h.account.logins != 2 {
+		t.Errorf("logins = %d, want 2", h.account.logins)
+	}
+
+	// A non-interactive rerun keeps the settings and says that calls are off until a login.
+	h = setup()
+	h.mustRun("", Options{Yes: true, Language: "en", APIFile: h.apiFile()})
+	if !h.load().Calls() || h.account.logins != 1 || !strings.Contains(h.out.String(), "signed out") {
+		t.Errorf("logins=%d, output:\n%s", h.account.logins, h.out.String())
+	}
+}
+
+func TestFactoryModemNote(t *testing.T) {
+	// With no SIM the note comes with each retry prompt.
+	h := newHarness(t)
+	h.devices, h.factory = nil, 1
+	_ = h.run(fresh("2")+"\nq\n", Options{})
+	if strings.Count(h.out.String(), "modem/unlock.md") != 2 || !strings.Contains(h.out.String(), "in Chinese") {
+		t.Errorf("note missing:\n%s", h.out.String())
+	}
+
+	// With working modems it follows the SIM list once.
+	h = newHarness(t)
+	h.factory = 2
+	h.mustRun(fresh("1")+"1\n\n", Options{})
+	out := h.out.String()
+	if strings.Count(out, "modem/unlock.md") != 1 || !strings.Contains(out, "2 个出厂状态") ||
+		strings.Index(out, "modem/unlock.md") < strings.Index(out, "发现的 SIM 卡") {
+		t.Errorf("note wrong:\n%s", out)
 	}
 }

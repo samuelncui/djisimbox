@@ -43,7 +43,7 @@ func parseRoutes(values []string) ([]routeSpec, error) {
 		spec := routeSpec{target: target}
 		if list != "-" {
 			for _, part := range strings.Split(list, ",") {
-				id, ok := parseUserID(strings.TrimSpace(part))
+				id, ok := config.ParseUserID(part)
 				if !ok {
 					return nil, fmt.Errorf("invalid user ID in route for %q", target)
 				}
@@ -56,7 +56,8 @@ func parseRoutes(values []string) ([]routeSpec, error) {
 }
 
 // newPlan applies the -route options; later options override earlier ones for the same SIM.
-func newPlan(specs []routeSpec, sims []sim) (*plan, error) {
+// A phone number selects the SIM shown with it, which numberOf gives.
+func newPlan(specs []routeSpec, sims []sim, numberOf func(sim) string) (*plan, error) {
 	p := &plan{set: map[string][]string{}}
 	for _, spec := range specs {
 		// Resolve the target to ICCIDs.
@@ -66,11 +67,11 @@ func newPlan(specs []routeSpec, sims []sim) (*plan, error) {
 			for _, item := range sims {
 				iccids = append(iccids, item.ICCID)
 			}
-		case isICCID(spec.target):
-			iccids = []string{spec.target}
+		case config.ValidICCID(spec.target):
+			iccids = []string{strings.ToUpper(spec.target)}
 		default:
 			for _, item := range sims {
-				if item.Number == spec.target {
+				if numberOf(item) == spec.target {
 					iccids = append(iccids, item.ICCID)
 				}
 			}
@@ -121,19 +122,6 @@ func compose(saved []config.Route, p *plan, sims []sim) (routes []config.Route, 
 	return routes, kept
 }
 
-func isICCID(value string) bool {
-	return len(value) >= 18 && len(value) <= 22 && strings.Trim(value, "0123456789") == ""
-}
-
-// parseUserID accepts a positive 64-bit integer and returns its canonical form.
-func parseUserID(value string) (string, bool) {
-	id, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || id <= 0 {
-		return "", false
-	}
-	return strconv.FormatInt(id, 10), true
-}
-
 func appendUnique(list []string, value string) []string {
 	if slices.Contains(list, value) {
 		return list
@@ -155,13 +143,13 @@ func parseChoice(line string, chats []telegram.Chat) (ids []string, bad string) 
 		if strings.Trim(field, "0123456789") != "" {
 			return nil, field
 		}
-		number, err := strconv.ParseInt(field, 10, 64)
-		if err != nil || number == 0 {
+		id, ok := config.ParseUserID(field)
+		if !ok {
 			return nil, field
 		}
-		id := strconv.FormatInt(number, 10)
 		if len(field) <= 3 {
-			if number > int64(len(chats)) {
+			number, _ := strconv.Atoi(field) // At most three digits, checked above.
+			if number > len(chats) {
 				return nil, field
 			}
 			id = strconv.FormatInt(chats[number-1].ID, 10)

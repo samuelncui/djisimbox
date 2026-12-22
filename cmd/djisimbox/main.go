@@ -166,7 +166,7 @@ func runSetup(args []string, logger *slog.Logger) error {
 	flags.StringVar(&opts.Language, "language", "", "language, zh-CN or en (skips the language prompt)")
 	flags.StringVar(&opts.TokenFile, "token-file", "", "read the bot token from the first line of `PATH`")
 	flags.StringVar(&opts.APIFile, "api-file", "", "set up phone calls with the TG_API_ID and TG_API_HASH lines of `PATH`")
-	flags.Var(&routes, "route", "`SIM=USERS`, repeatable; SIM is an ICCID, a phone number or all; USERS is comma-separated Telegram user IDs or - to remove the route")
+	flags.Var(&routes, "route", "`SIM=USERS`, repeatable; SIM is an ICCID, a phone number as the guide shows it, or all; USERS is comma-separated Telegram user IDs or - to remove the route")
 	flags.BoolVar(&opts.Yes, "yes", false, "never prompt; use the existing configuration for anything not given and save directly")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -197,6 +197,7 @@ func runSetup(args []string, logger *slog.Logger) error {
 			defer inbox.Close()
 			return inbox.Devices(ctx)
 		},
+		FactoryModems: modem.FactoryModems,
 		NewBot: func(token string) (setup.Bot, error) {
 			return telegram.NewBot(token, nil)
 		},

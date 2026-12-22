@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -31,6 +32,14 @@ const (
 	maxAPIFile      = 4096
 	languagePrompt  = "Language / 语言: 1) 中文  2) English [%d]: "
 	languageDefault = config.LanguageChinese
+
+	// Modems are probed one by one after boot, so another can be listed a few seconds
+	// after the first: an unattended run wants the list unchanged for this many polls.
+	quietPolls = 5
+	// ModemManager's MMModemState values: failed, which a modem without a SIM ends in,
+	// and initializing, the last one before the SIM has been read.
+	modemFailed       = int32(-1)
+	modemInitializing = int32(1)
 )
 
 // Options are the settings given on the command line.
@@ -68,11 +77,13 @@ type Account interface {
 
 // Env carries the guide's inputs, outputs and side effects so tests can replace them.
 type Env struct {
-	In         io.Reader
-	Out        io.Writer
-	Devices    func(ctx context.Context) ([]modem.Device, error)
-	NewBot     func(token string) (Bot, error)
-	NewAccount func(creds telegram.Credentials, sessionFile string) (Account, error)
+	In      io.Reader
+	Out     io.Writer
+	Devices func(ctx context.Context) ([]modem.Device, error)
+	// FactoryModems counts connected modems that ModemManager cannot see until converted.
+	FactoryModems func() int
+	NewBot        func(token string) (Bot, error)
+	NewAccount    func(creds telegram.Credentials, sessionFile string) (Account, error)
 	// ServiceInstalled reports whether the systemd unit exists; StartService enables and
 	// restarts it, StopService stops it.
 	ServiceInstalled func(ctx context.Context) bool
@@ -149,7 +160,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	if err != nil {
 		return err
 	}
-	p, err := newPlan(specs, sims)
+	p, err := newPlan(specs, sims, s.numberOf)
 	if err != nil {
 		return err
 	}
@@ -373,7 +384,7 @@ func (s *session) chooseBot(next *config.Config) (Bot, string, error) {
 	if token != "" {
 		bot, username, err := s.verify(token)
 		if unreachable(err) {
-			return nil, "", errors.New(errUnreachable)
+			return nil, "", errUnreachable
 		}
 		if err != nil {
 			return nil, "", fmt.Errorf("bot token from the token file: %w", err)
@@ -383,13 +394,19 @@ func (s *session) chooseBot(next *config.Config) (Bot, string, error) {
 		return bot, username, nil
 	}
 
-	// Keep the saved bot; --token-file changes it.
+	// Keep the saved bot; --token-file changes it. Only a refusal of the token leads to a new one.
 	if next.BotToken != "" {
-		if bot, err := s.env.NewBot(next.BotToken); err == nil {
-			username, _ := bot.Me(s.ctx)
+		bot, username, err := s.verifyReachable(next.BotToken)
+		switch {
+		case err == nil:
 			s.say(s.t.botReady, username)
 			return bot, username, nil
+		case !refused(err):
+			return nil, "", err
+		case s.opts.Yes:
+			return nil, "", fmt.Errorf("saved bot token: %w; use --token-file PATH", err)
 		}
+		s.say(s.t.savedRejected, err)
 	}
 	if s.opts.Yes {
 		return nil, "", errors.New("no bot token available; use --token-file PATH")
@@ -406,21 +423,17 @@ func (s *session) chooseBot(next *config.Config) (Bot, string, error) {
 			s.say("%s", s.t.badToken)
 			continue
 		}
-		for {
-			bot, username, err := s.verify(token)
-			if err == nil {
-				next.BotToken = token
-				s.say(s.t.botReady, username)
-				return bot, username, nil
-			}
-			if !unreachable(err) {
-				s.say(s.t.tokenRejected, err)
-				break
-			}
-			if err := s.retryUnreachable(); err != nil {
-				return nil, "", err
-			}
+		bot, username, err := s.verifyReachable(token)
+		if errors.Is(err, errUnreachable) || errors.Is(err, context.Canceled) {
+			return nil, "", err
 		}
+		if err != nil {
+			s.say(s.t.tokenRejected, err)
+			continue
+		}
+		next.BotToken = token
+		s.say(s.t.botReady, username)
+		return bot, username, nil
 	}
 	return nil, "", errors.New(s.t.tooManyTokens)
 }
@@ -441,6 +454,25 @@ func (s *session) verify(token string) (Bot, string, error) {
 	return bot, username, nil
 }
 
+// verifyReachable is verify, offering to retry for as long as Telegram cannot be reached.
+func (s *session) verifyReachable(token string) (Bot, string, error) {
+	for {
+		bot, username, err := s.verify(token)
+		if !unreachable(err) {
+			return bot, username, err
+		}
+		if err := s.retryUnreachable(); err != nil {
+			return nil, "", err
+		}
+	}
+}
+
+// refused reports an answer from Telegram that trying again would not change.
+func refused(err error) bool {
+	var failure *telegram.Error
+	return errors.As(err, &failure) && failure.Permanent
+}
+
 // providedToken reads the token from the first line of path; it returns "" when no file is given.
 func providedToken(path string) (string, error) {
 	if path == "" {
@@ -459,8 +491,8 @@ func providedToken(path string) (string, error) {
 }
 
 // choosePhone decides whether phone calls are set up, signing their account in when
-// they are. It returns the account's name, or "" without phone calls. --api-file
-// sets them up; saved settings are kept; otherwise the guide asks.
+// they are. It returns the account's name for the summary, or "" without phone calls.
+// --api-file sets them up; saved settings are kept; otherwise the guide asks.
 func (s *session) choosePhone(next *config.Config) (string, error) {
 	if s.opts.APIFile == "" && !next.Calls() {
 		if s.opts.Yes {
@@ -471,24 +503,25 @@ func (s *session) choosePhone(next *config.Config) (string, error) {
 			return "", err
 		}
 	}
-	_, name, err := s.chooseAccount(next)
-	return name, err
+	return s.chooseAccount(next)
 }
 
 // chooseAccount settles the API application and makes sure the account is signed in.
-// It returns a ready account and its display name.
-func (s *session) chooseAccount(next *config.Config) (Account, string, error) {
+// It returns the account's display name. A saved setup whose account is signed out can
+// also be turned off, or is kept as it is by a non-interactive run.
+func (s *session) chooseAccount(next *config.Config) (string, error) {
+	saved := next.Calls()
 	creds, err := s.apiCredentials(next.Account)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 	next.Account = creds
 	if err := prepareSessionDir(next.SessionFile); err != nil {
-		return nil, "", err
+		return "", err
 	}
 	account, err := s.env.NewAccount(creds, next.SessionFile)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 
 	// Reuse a saved login; a network failure says nothing about it, so let the user decide.
@@ -496,20 +529,35 @@ func (s *session) chooseAccount(next *config.Config) (Account, string, error) {
 		name, err := account.Me(s.ctx)
 		if err == nil {
 			s.say(s.t.accountReady, name)
-			return account, name, nil
+			return name, nil
 		}
 		if telegram.NotLoggedIn(err) {
 			break
 		}
 		if !unreachable(err) {
-			return nil, "", fmt.Errorf("check the Telegram account: %w", err)
+			return "", fmt.Errorf("check the Telegram account: %w", err)
 		}
 		if err := s.retryUnreachable(); err != nil {
-			return nil, "", err
+			return "", err
 		}
 	}
-	if s.opts.Yes {
-		return nil, "", errors.New("the Telegram account is not signed in; run sudo djisimbox setup once interactively")
+	// Without a terminal nobody can type a login code. The service runs without calls
+	// while a saved account is signed out, so only a new setup has to fail.
+	switch {
+	case s.opts.Yes && saved:
+		s.say("%s", s.t.keptSignedOut)
+		return s.t.signedOut, nil
+	case s.opts.Yes:
+		return "", errors.New("the Telegram account is not signed in; run sudo djisimbox setup once interactively")
+	case saved && s.opts.APIFile == "":
+		again, err := s.confirm(s.t.askSignIn, true)
+		if err != nil {
+			return "", err
+		}
+		if !again {
+			next.Account = telegram.Credentials{}
+			return "", nil
+		}
 	}
 
 	// Sign in; the code and password stay in this process.
@@ -535,23 +583,23 @@ func (s *session) chooseAccount(next *config.Config) (Account, string, error) {
 		})
 		if err == nil {
 			if err := giveToService(next.SessionFile); err != nil {
-				return nil, "", err
+				return "", err
 			}
 			s.say(s.t.accountReady, name)
-			return account, name, nil
+			return name, nil
 		}
 		if s.ctx.Err() != nil {
-			return nil, "", s.ctx.Err()
+			return "", s.ctx.Err()
 		}
 		if unreachable(err) {
 			if err := s.retryUnreachable(); err != nil {
-				return nil, "", err
+				return "", err
 			}
 			continue
 		}
 		s.say(s.t.loginRejected, err)
 	}
-	return nil, "", errors.New("login failed")
+	return "", errors.New("login failed")
 }
 
 // apiCredentials takes the api_id and api_hash from --api-file, the saved secrets, or a prompt.
@@ -595,7 +643,7 @@ func (s *session) apiCredentials(saved telegram.Credentials) (telegram.Credentia
 
 func (s *session) retryUnreachable() error {
 	if s.opts.Yes {
-		return errors.New(errUnreachable)
+		return errUnreachable
 	}
 	s.say("%s", s.t.cannotReach)
 	again, err := s.confirm(s.t.retryPrompt, true)
@@ -603,12 +651,12 @@ func (s *session) retryUnreachable() error {
 		return err
 	}
 	if !again {
-		return errors.New(errUnreachable)
+		return errUnreachable
 	}
 	return nil
 }
 
-const errUnreachable = "cannot reach Telegram: check the network connection"
+var errUnreachable = errors.New("cannot reach Telegram: check the network connection")
 
 // unreachable reports a transport failure, as opposed to an answer from Telegram or a local rejection.
 func unreachable(err error) bool {
@@ -646,37 +694,16 @@ func providedCredentials(path string) (telegram.Credentials, error) {
 }
 
 func (s *session) findSIMs(specs []routeSpec) ([]sim, error) {
-	waited := false
-	for attempt := 1; ; attempt++ {
-		// List modems; only SIMs with an identifier can be routed.
-		devices, err := s.env.Devices(s.ctx)
+	for {
+		// List the modems once they are ready, and say what each of them offers.
+		devices, err := s.waitModems(specs)
 		if err != nil {
-			return nil, fmt.Errorf("list modems: %w", err)
+			return nil, err
 		}
-		var sims []sim
-		for _, device := range devices {
-			if device.SIMID != "" {
-				sims = append(sims, sim{ICCID: device.SIMID, Number: device.OwnNumber})
-			}
-		}
-
-		// A non-interactive run right after boot may see modems before their SIMs are ready.
-		if s.opts.Yes {
-			if s.simsReady(specs, sims) || attempt >= pollAttempts {
-				s.listSIMs(sims)
-				return sims, nil
-			}
-			if !waited {
-				s.say("%s", s.t.waitingSIM)
-				waited = true
-			}
-			if err := s.env.Wait(s.ctx, pollInterval); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if len(sims) > 0 {
-			s.listSIMs(sims)
+		sims := simsOf(devices)
+		s.listSIMs(sims)
+		s.reportUnusable(devices)
+		if s.opts.Yes || len(sims) > 0 {
 			return sims, nil
 		}
 
@@ -692,15 +719,89 @@ func (s *session) findSIMs(specs []routeSpec) ([]sim, error) {
 	}
 }
 
-// simsReady reports whether the routes can be resolved; ICCID routes never need a connected SIM.
-func (s *session) simsReady(specs []routeSpec, sims []sim) bool {
-	if _, err := newPlan(specs, sims); err != nil {
+// waitModems lists the modems, polling while one is still starting. Without a terminal
+// nobody can retry, so it also waits for the list to settle and the routes to resolve.
+// It gives up waiting after pollAttempts and returns what there is.
+func (s *session) waitModems(specs []routeSpec) ([]modem.Device, error) {
+	var listed []string
+	quiet := 0
+	for attempt := 1; ; attempt++ {
+		// List the modems and count the polls during which the list stayed the same.
+		devices, err := s.env.Devices(s.ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list modems: %w", err)
+		}
+		paths := make([]string, 0, len(devices))
+		for _, device := range devices {
+			paths = append(paths, string(device.Path))
+		}
+		slices.Sort(paths) // Modems are listed in no particular order.
+		quiet++
+		if attempt == 1 || !slices.Equal(paths, listed) {
+			listed, quiet = paths, 0
+		}
+
+		// Stop once nothing more is expected.
+		ready := !slices.ContainsFunc(devices, starting)
+		if s.opts.Yes {
+			ready = ready && quiet >= quietPolls && s.simsReady(specs, len(devices), simsOf(devices))
+		}
+		if ready || attempt >= pollAttempts {
+			return devices, nil
+		}
+		if attempt == 1 {
+			s.say("%s", s.t.waitingSIM)
+		}
+		if err := s.env.Wait(s.ctx, pollInterval); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// starting reports a modem that may still be about to show its SIM.
+func starting(device modem.Device) bool {
+	return device.SIMID == "" && device.State != modemFailed && device.State <= modemInitializing
+}
+
+// simsOf returns the SIMs of the modems; only a SIM with an identifier can be routed.
+func simsOf(devices []modem.Device) []sim {
+	var sims []sim
+	for _, device := range devices {
+		if device.SIMID != "" {
+			sims = append(sims, sim{ICCID: device.SIMID, Number: device.OwnNumber})
+		}
+	}
+	return sims
+}
+
+// reportUnusable names the modems without a SIM and counts those still to be converted.
+func (s *session) reportUnusable(devices []modem.Device) {
+	for _, device := range devices {
+		if device.SIMID != "" {
+			continue
+		}
+		// The last element of the path is the number mmcli knows the modem by.
+		name := path.Base(string(device.Path))
+		if device.Model != "" {
+			name = fmt.Sprintf(s.t.modemModel, name, device.Model)
+		}
+		s.say(s.t.emptyModem, name)
+	}
+	if count := s.env.FactoryModems(); count > 0 {
+		s.say(s.t.factoryModems, count)
+	}
+}
+
+// simsReady reports whether the routes can be resolved; ICCID routes never need a listed modem.
+func (s *session) simsReady(specs []routeSpec, modems int, sims []sim) bool {
+	if _, err := newPlan(specs, sims, s.numberOf); err != nil {
 		return false
 	}
-	if len(sims) > 0 {
+	if modems > 0 {
 		return true
 	}
-	return len(specs) > 0 && !slices.ContainsFunc(specs, func(spec routeSpec) bool { return !isICCID(spec.target) })
+	return len(specs) > 0 &&
+		!slices.ContainsFunc(specs, func(spec routeSpec) bool { return !config.ValidICCID(spec.target) })
 }
 
 func (s *session) listSIMs(sims []sim) {
@@ -735,11 +836,8 @@ func (s *session) askRecipients(bot Bot, sims []sim, p *plan) (map[int64]string,
 		return names, nil
 	}
 	s.pauseService()
-	list := &chatList{}
+	list := &chatList{names: names}
 	s.refreshChats(bot, list)
-	for _, item := range list.chats {
-		names[item.ID] = item.Name
-	}
 
 	// Ask per SIM.
 	for _, item := range pending {
@@ -754,23 +852,29 @@ func (s *session) askRecipients(bot Bot, sims []sim, p *plan) (map[int64]string,
 	return names, nil
 }
 
+// chatList is the list the user picks numbers from, and every name seen so far.
 type chatList struct {
-	chats  []telegram.Chat
-	failed bool
+	chats []telegram.Chat
+	names map[int64]string
 }
 
-// refreshChats loads and prints the bot's recent chats; a failure only disables the list.
+// refreshChats loads and prints the people who recently wrote to the bot; a failure
+// only empties the list.
 func (s *session) refreshChats(bot Bot, list *chatList) {
 	chats, err := bot.RecentChats(s.ctx)
-	list.chats, list.failed = chats, err != nil
+	// Groups and channels, whose IDs are negative, cannot be recipients.
+	list.chats = slices.DeleteFunc(slices.Clone(chats), func(chat telegram.Chat) bool { return chat.ID <= 0 })
+	for _, chat := range list.chats {
+		list.names[chat.ID] = chat.Name
+	}
 	switch {
-	case list.failed:
+	case err != nil:
 		s.say("%s", s.t.chatsFailed)
-	case len(chats) == 0:
+	case len(list.chats) == 0:
 		s.say("%s", s.t.chatsEmpty)
 	default:
 		s.say("%s", s.t.chatsHeader)
-		for i, chat := range chats {
+		for i, chat := range list.chats {
 			s.say("  %d) %s", i+1, chatLabel(chat))
 		}
 	}
@@ -803,12 +907,10 @@ func (s *session) askSIM(bot Bot, item sim, list *chatList) (recipients []string
 
 		// Interpret the answer.
 		switch {
-		case line == "" && cfgRoute != nil:
-			return nil, false, nil
-		case line == "" && len(list.chats) == 0 && !list.failed:
-			s.refreshChats(bot, list)
 		case line == "":
 			return nil, false, nil
+		case strings.EqualFold(line, "r"):
+			s.refreshChats(bot, list)
 		case line == "-":
 			return nil, true, nil
 		default:

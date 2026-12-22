@@ -514,10 +514,10 @@ func readDocument(t *testing.T, path string) map[string]any {
 	return document
 }
 
-func TestBotOnlyAndGroupRecipients(t *testing.T) {
-	// Without the phone-call account the bot still delivers, and groups can receive.
+func TestBotOnlyWithoutAccount(t *testing.T) {
+	// Without the phone-call account the bot still delivers.
 	route := baseRoute()
-	route.Recipients = []string{"-1001234567890", "700000001"}
+	route.Recipients = []string{"123456789", "700000001"}
 	document := baseDocument()
 	document["routes"] = []Route{route}
 	cfg, err := Load(writeFixture(t, document, `{"telegram":{"bot_token":"`+testToken+`"}}`, 0600))
@@ -527,7 +527,7 @@ func TestBotOnlyAndGroupRecipients(t *testing.T) {
 	if cfg.Calls() || cfg.BotToken != testToken {
 		t.Fatalf("calls %v, token set %v", cfg.Calls(), cfg.BotToken == testToken)
 	}
-	if got, _ := cfg.Route("89000000000000000001"); got.Recipients[0] != "-1001234567890" {
+	if got, _ := cfg.Route("89000000000000000001"); got.Recipients[0] != "123456789" {
 		t.Fatalf("recipients %v", got.Recipients)
 	}
 	full, err := Load(writeFixture(t, baseDocument(), validSecrets(), 0600))
@@ -559,5 +559,44 @@ func TestRouteNumberLabels(t *testing.T) {
 	document["routes"] = []Route{route}
 	if _, err := Load(writeFixture(t, document, validSecrets(), 0600)); err == nil || strings.Contains(err.Error(), "call me") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestHexadecimalICCID(t *testing.T) {
+	// Operators may use A-F after the sixth character; ModemManager reports them in upper case.
+	load := func(iccids ...string) (*Config, error) {
+		document := baseDocument()
+		var routes []Route
+		for _, iccid := range iccids {
+			routes = append(routes, Route{ICCID: iccid, Recipients: []string{"123456789"}})
+		}
+		document["routes"] = routes
+		return Load(writeFixture(t, document, validSecrets(), 0600))
+	}
+	cfg, err := load("8900000000abcdef0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, ok := cfg.Route("8900000000ABCDEF0001"); !ok || route.ICCID != "8900000000ABCDEF0001" {
+		t.Fatalf("letters were not normalised: %+v", cfg.Routes)
+	}
+	if _, err := load("8900000000abcdef0001", "8900000000ABCDEF0001"); err == nil {
+		t.Fatal("one SIM was configured twice")
+	}
+	for _, iccid := range []string{"89000A00000000000001", "8900000000ABCDEG0001", "89000000000000000"} {
+		if _, err := load(iccid); err == nil {
+			t.Errorf("ICCID %q accepted", iccid)
+		}
+	}
+}
+
+func TestRecipientsAreUsers(t *testing.T) {
+	for _, recipient := range []string{"-1001234567", "0", "@example"} {
+		document := baseDocument()
+		document["routes"] = []Route{{ICCID: "89000000000000000001", Recipients: []string{recipient}}}
+		_, err := Load(writeFixture(t, document, validSecrets(), 0600))
+		if err == nil || !strings.Contains(err.Error(), "user ID") || !strings.Contains(err.Error(), "groups") {
+			t.Errorf("recipient %q: error = %v", recipient, err)
+		}
 	}
 }

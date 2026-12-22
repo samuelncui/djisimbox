@@ -25,6 +25,8 @@ const maxFileSize = 1 << 20
 var (
 	apiHashPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]{20,128}$`)
+	// Some operators use hexadecimal digits in their part of an ICCID, after the sixth character.
+	iccidPattern    = regexp.MustCompile(`^[0-9]{6}[0-9A-Fa-f]{12,16}$`)
 	numberPattern   = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
 	yamlLinePattern = regexp.MustCompile(`line (\d+)`)
 )
@@ -58,9 +60,9 @@ type Config struct {
 	routeIndexes map[string]int
 }
 
-// Route assigns a SIM to one or more Telegram chats the bot sends to: users by
-// their user ID, groups and channels by their negative chat ID. Users among them
-// can use the gateway's commands; the first user is rung for incoming calls.
+// Route assigns a SIM to one or more people, by their Telegram user IDs; groups and
+// channels are not supported. The bot sends them the SIM's notifications and takes
+// their commands; the first one is rung for incoming calls.
 // An empty Name lets notifications show the SIM's phone number instead: the one the
 // SIM reports, else Number, for SIMs that do not store their own.
 type Route struct {
@@ -172,6 +174,22 @@ func ValidNumber(number string) bool {
 	return numberPattern.MatchString(number)
 }
 
+// ValidICCID reports whether iccid can be a route's SIM number. Its letters may be in
+// either case; ModemManager reports them in upper case, which configurations are converted to.
+func ValidICCID(iccid string) bool {
+	return iccidPattern.MatchString(iccid)
+}
+
+// ParseUserID accepts a Telegram user ID, a positive 64-bit integer, and returns its
+// canonical form. Groups and channels have negative IDs and are not recipients.
+func ParseUserID(value string) (string, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || id <= 0 {
+		return "", false
+	}
+	return strconv.FormatInt(id, 10), true
+}
+
 // ValidBotToken reports whether token has the format BotFather issues.
 func ValidBotToken(token string) bool {
 	return botTokenPattern.MatchString(token)
@@ -221,9 +239,11 @@ func (c *Config) validate() error {
 	// Each SIM owns one explicit recipient set; absent routes stay quarantined.
 	c.routeIndexes = make(map[string]int, len(c.Routes))
 	for i, route := range c.Routes {
-		if len(route.ICCID) < 18 || len(route.ICCID) > 22 || !digits(route.ICCID) {
+		if !ValidICCID(route.ICCID) {
 			return fmt.Errorf("route %d has an invalid ICCID", i+1)
 		}
+		route.ICCID = strings.ToUpper(route.ICCID)
+		c.Routes[i].ICCID = route.ICCID
 		if _, ok := c.routeIndexes[route.ICCID]; ok {
 			return fmt.Errorf("route %d has a duplicate ICCID", i+1)
 		}
@@ -248,14 +268,13 @@ func (c *Config) validate() error {
 }
 
 func validateRecipients(recipients []string) error {
-	// Canonical chat IDs prevent duplicate delivery through alternate spellings.
+	// Canonical user IDs prevent duplicate delivery through alternate spellings.
 	found := make(map[string]struct{}, len(recipients))
 	for i, recipient := range recipients {
-		id, err := strconv.ParseInt(strings.TrimSpace(recipient), 10, 64)
-		if err != nil || id == 0 {
-			return fmt.Errorf("recipient %d must be a Telegram chat ID", i+1)
+		key, ok := ParseUserID(recipient)
+		if !ok {
+			return fmt.Errorf("recipient %d must be a Telegram user ID, a positive number; groups and channels are not supported", i+1)
 		}
-		key := strconv.FormatInt(id, 10)
 		if _, ok := found[key]; ok {
 			return fmt.Errorf("recipient %d is listed twice", i+1)
 		}
@@ -349,15 +368,6 @@ func yamlError(kind string, err error) error {
 		return fmt.Errorf("%s file contains invalid or unknown YAML fields", kind)
 	}
 	return fmt.Errorf("%s file contains invalid or unknown YAML fields at line %s", kind, match[1])
-}
-
-func digits(value string) bool {
-	for _, char := range value {
-		if char < '0' || char > '9' {
-			return false
-		}
-	}
-	return value != ""
 }
 
 func lineBreakOrControl(char rune) bool {
