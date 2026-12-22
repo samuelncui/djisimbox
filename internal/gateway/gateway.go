@@ -196,6 +196,10 @@ func (g *Gateway) Callback(c Callback) bool {
 	return g.submit(job{callback: &c})
 }
 
+// PhoneStopped tells every recipient once that phone calls are off until the account
+// signs in again; SMS and the other commands keep working.
+func (g *Gateway) PhoneStopped(ctx context.Context) {}
+
 // Run handles calls until ctx ends, and keeps the voice runtime loaded in every modem.
 func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()

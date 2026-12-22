@@ -48,6 +48,27 @@ func CheckNetwork() error {
 	return nil
 }
 
+// FactoryModems counts connected DJI modems that still carry their factory USB identity
+// (2ca3:4006). No Linux driver claims that identity, so ModemManager cannot see them
+// until they are converted to 2c7c:0125 (modem/unlock.md).
+func FactoryModems() int { return factoryModems("/sys/bus/usb/devices") }
+
+func factoryModems(root string) int {
+	vendors, _ := filepath.Glob(filepath.Join(root, "*", "idVendor")) // The pattern is constant and valid.
+	count := 0
+	for _, path := range vendors {
+		vendor, err := os.ReadFile(path)
+		if err != nil || strings.TrimSpace(string(vendor)) != "2ca3" {
+			continue
+		}
+		product, err := os.ReadFile(filepath.Join(filepath.Dir(path), "idProduct"))
+		if err == nil && strings.TrimSpace(string(product)) == "4006" {
+			count++
+		}
+	}
+	return count
+}
+
 func checkInterface(iface *net.Interface) error {
 	// Reject either an enabled port or lingering IPv4/IPv6 addresses.
 	if iface.Flags&net.FlagUp != 0 {

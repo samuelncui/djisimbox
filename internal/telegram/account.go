@@ -45,7 +45,33 @@ type Error struct {
 	RetryAfter time.Duration
 	Permanent  bool
 	kind       string
+	reason     Reason
 	cause      error
+}
+
+// Reason is why a Telegram call could not be placed, as far as the user can act on it.
+type Reason uint8
+
+const (
+	// ReasonOther is a failure the user cannot act on; the log has the details.
+	ReasonOther Reason = iota
+	// ReasonNotContact means the account and the user have not added each other as contacts.
+	ReasonNotContact
+	// ReasonPrivacy means the user's privacy settings or block list refuse the account's calls.
+	ReasonPrivacy
+	// ReasonLoggedOut means the account must be signed in again.
+	ReasonLoggedOut
+	// ReasonOffline means the account has no connection to Telegram at the moment.
+	ReasonOffline
+)
+
+// ReasonOf classifies an error of Account.Call.
+func ReasonOf(err error) Reason {
+	var failure *Error
+	if !errors.As(err, &failure) {
+		return ReasonOther
+	}
+	return failure.reason
 }
 
 // Error returns a fixed classification safe for application logs.
@@ -216,7 +242,7 @@ func (a *Account) waitReady(ctx context.Context) error {
 	case <-a.ready:
 		return nil
 	case <-timer.C:
-		return &Error{kind: "not connected"}
+		return &Error{kind: "not connected", reason: ReasonOffline}
 	case <-ctx.Done():
 		return classify(ctx.Err())
 	}
@@ -279,7 +305,7 @@ func requireLogin(ctx context.Context, client *gotd.Client) error {
 		return classify(err)
 	}
 	if !status.Authorized {
-		return &Error{Code: 401, Permanent: true, kind: "account is not logged in"}
+		return &Error{Code: 401, Permanent: true, kind: "account is not logged in", reason: ReasonLoggedOut}
 	}
 	return nil
 }
@@ -300,7 +326,8 @@ func (a *Account) peer(ctx context.Context, api *tg.Client, id int64) (*tg.Input
 	peer, ok = a.peers[id]
 	a.mu.Unlock()
 	if !ok {
-		return nil, &Error{Permanent: true, kind: "recipient is not a contact of the account"}
+		return nil, &Error{Permanent: true, kind: "recipient is not a contact of the account",
+			reason: ReasonNotContact}
 	}
 	return peer, nil
 }
@@ -352,7 +379,9 @@ func classify(err error) error {
 	switch {
 	case rpc.Code == 401:
 		// The session was revoked or logged out; nothing succeeds until setup logs in again.
-		return &Error{Code: 401, Permanent: true, kind: kind}
+		return &Error{Code: 401, Permanent: true, kind: kind, reason: ReasonLoggedOut}
+	case rpc.Type == "USER_PRIVACY_RESTRICTED" || rpc.Type == "USER_IS_BLOCKED":
+		return &Error{Code: rpc.Code, Permanent: true, kind: kind, reason: ReasonPrivacy}
 	case rpc.Code == 400 || rpc.Code == 403:
 		return &Error{Code: rpc.Code, Permanent: true, kind: kind}
 	default:

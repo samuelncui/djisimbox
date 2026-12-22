@@ -22,6 +22,10 @@ const (
 
 const controlTimeout = 20 * time.Second
 
+// ErrOutcomeUnknown means an SMS was handed to the modem but its result never came
+// back, so it may or may not have been sent.
+var ErrOutcomeUnknown = errors.New("the modem has not reported whether the SMS was sent")
+
 // Dial places an outgoing voice call on a modem and returns the call's object path.
 func (c *Client) Dial(ctx context.Context, modem dbus.ObjectPath, number string) (dbus.ObjectPath, error) {
 	if number == "" {
