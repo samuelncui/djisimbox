@@ -16,7 +16,7 @@ const maxHeaderFieldUnits = 256
 
 // wording holds the fixed notification text for one language.
 type wording struct {
-	sms, call, mms, from, time, unknownNumber, subject, size, expiry, notDownloaded, iccidEnding string
+	sms, call, mms, from, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, iccidEnding string
 	// Call records after the phone gateway handled a call.
 	record, incoming, outgoing, number, result, answered, missed, declined, failed string
 	// Buttons and the messages that carry them.
@@ -28,7 +28,7 @@ type wording struct {
 // wordings is keyed by the configuration language; Chinese is the default.
 var wordings = map[string]wording{
 	"zh-CN": {sms: "短信通知", call: "来电通知", mms: "彩信通知", from: "号码: ", time: "时间: ",
-		unknownNumber: "未知号码", subject: "主题: ", size: "大小: ", expiry: "有效期至: ",
+		unknownNumber: "未知号码", subject: "主题: ", unreadable: "（无法显示）", size: "大小: ", expiry: "有效期至: ",
 		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
 		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
 		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通",
@@ -37,7 +37,7 @@ var wordings = map[string]wording{
 		callPrompt: "打电话", callAsk: "直接回复这条消息，写下要拨的号码，或分享一个联系人。",
 		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。"},
 	"en": {sms: "SMS", call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
-		unknownNumber: "Unknown number", subject: "Subject: ", size: "Size: ", expiry: "Expires: ",
+		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
 		iccidEnding:   "ICCID ending ",
 		record:        "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
@@ -96,19 +96,25 @@ type MMS struct {
 	Sender    string
 	Timestamp string
 	Subject   string
-	Size      int64
-	Expiry    string
+	// SubjectUndisplayable marks a subject that arrived in a charset the program cannot decode.
+	SubjectUndisplayable bool
+	Size                 int64
+	Expiry               string
 }
 
 // FormatMMS renders one bounded notification, preserving unknown optional metadata as absent.
 func FormatMMS(mms MMS) string {
 	// Share the SMS metadata layout, then list what the notification says about the stored content.
 	w := wordingFor(mms.Language)
+	subject := headerValue(mms.Subject)
+	if mms.SubjectUndisplayable {
+		subject = w.unreadable
+	}
 	var text strings.Builder
 	text.WriteString(formatHeader(w, w.mms, mms.Label, mms.Sender, mms.Timestamp))
 	text.WriteByte('\n')
 	for _, field := range []struct{ name, value string }{
-		{w.subject, headerValue(mms.Subject)},
+		{w.subject, subject},
 		{w.size, formatSize(mms.Size)},
 		{w.expiry, headerValue(mms.Expiry)},
 	} {

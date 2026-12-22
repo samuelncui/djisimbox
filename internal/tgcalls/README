@@ -1,6 +1,6 @@
 Copied from github.com/gotd/td v0.179.0 telegram/calls (MIT, see LICENSE).
 
-Local changes, verified against the official Telegram iOS app:
+Local changes, following the behaviour of the official clients:
 - Channel negotiation follows tgcalls ContentNegotiationContext: answers echo
   the offerer's SSRCs, the call initiator wins offer races, and an exchange
   is answered only once.

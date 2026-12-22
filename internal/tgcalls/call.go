@@ -89,20 +89,29 @@ func (c *Client) Handle(ctx context.Context, u *tg.UpdatePhoneCall) error {
 // HandleSignalingData decrypts an incoming signaling packet and feeds it to the
 // active call's media connection, then acknowledges it.
 func (c *Client) HandleSignalingData(ctx context.Context, u *tg.UpdatePhoneCallSignalingData) error {
+	// Take the call's parts under the lock that guards them; another call's data is dropped.
 	c.mu.Lock()
 	cl := c.call
+	matches := cl != nil && cl.sig != nil && cl.conn != nil && cl.input.ID == u.PhoneCallID
+	var sig *signalingEncryption
+	var conn *Conn
+	if matches {
+		sig, conn = cl.sig, cl.conn
+	}
 	c.mu.Unlock()
-	if cl == nil || cl.sig == nil || cl.conn == nil || cl.input.ID != u.PhoneCallID {
+	if !matches {
 		c.log.Debug(ctx, "Dropping signaling data: no matching call")
 		return nil
 	}
-	msgs, err := cl.sig.decryptMessages(u.Data)
+
+	// Feed the messages to the transport and acknowledge them.
+	msgs, err := sig.decryptMessages(u.Data)
 	if err != nil {
 		c.log.Debug(ctx, "Drop signaling", log.Error(err))
 		return nil
 	}
 	for _, plain := range msgs {
-		if err := cl.conn.onSignal(plain); err != nil {
+		if err := conn.onSignal(plain); err != nil {
 			c.log.Warn(ctx, "Handle signaling", log.Error(err))
 		}
 	}

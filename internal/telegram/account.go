@@ -227,6 +227,8 @@ func (a *Account) serve(ctx context.Context, ready func(connection)) error {
 		}
 		calls := tgcalls.NewClient(client.API(), tgcalls.Options{Logger: logslog.New(a.log)})
 		calls.Register(dispatcher)
+		// A call cannot outlive the connection that carries its signaling.
+		defer func() { _ = calls.Discard(ctx, tgcalls.DiscardDisconnect) }()
 		ready(connection{api: client.API(), calls: calls})
 
 		// Track the update state: call signaling arrives as updates.

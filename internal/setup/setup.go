@@ -862,8 +862,7 @@ type chatList struct {
 // only empties the list.
 func (s *session) refreshChats(bot Bot, list *chatList) {
 	chats, err := bot.RecentChats(s.ctx)
-	// Groups and channels, whose IDs are negative, cannot be recipients.
-	list.chats = slices.DeleteFunc(slices.Clone(chats), func(chat telegram.Chat) bool { return chat.ID <= 0 })
+	list.chats = chats
 	for _, chat := range list.chats {
 		list.names[chat.ID] = chat.Name
 	}

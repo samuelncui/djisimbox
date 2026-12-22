@@ -106,7 +106,8 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		case modem.MMS:
 			parts = []string{telegram.FormatMMS(telegram.MMS{Language: language, Label: label,
 				Sender: message.Sender, Timestamp: message.Timestamp, Subject: message.MMS.Subject,
-				Size: message.MMS.Size, Expiry: message.MMS.Expiry})}
+				SubjectUndisplayable: message.MMS.SubjectUndisplayable,
+				Size:                 message.MMS.Size, Expiry: message.MMS.Expiry})}
 		default:
 			return errors.New("unsupported notification kind")
 		}

@@ -75,6 +75,11 @@ func TestFormatMMS(t *testing.T) {
 			want: "彩信通知\n号码: 10690000000\n\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
 		},
 		{
+			name: "subject in an unknown charset",
+			mms:  MMS{Size: 900, SubjectUndisplayable: true},
+			want: "彩信通知\n\n主题: （无法显示）\n大小: 900 B\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+		},
+		{
 			name: "small and large sizes",
 			mms:  MMS{Size: 900, Subject: "a\nb"},
 			want: "彩信通知\n\n主题: a b\n大小: 900 B\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",

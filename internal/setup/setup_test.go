@@ -824,16 +824,6 @@ func TestRefreshWithRecipients(t *testing.T) {
 	}
 }
 
-func TestListShowsPeopleOnly(t *testing.T) {
-	h := newHarness(t)
-	h.bot.chats = []telegram.Chat{{ID: -1001234567, Name: "A Group"}, {ID: 700000001, Name: "Bob Stone"}}
-	h.mustRun(fresh("2")+"1\n\n", Options{})
-	assertRecipients(t, h.load(), iccidA, "700000001")
-	if strings.Contains(h.out.String(), "A Group") {
-		t.Errorf("a group is offered as a recipient:\n%s", h.out.String())
-	}
-}
-
 func TestYesWaitsForEveryModem(t *testing.T) {
 	// The second modem shows up, then reads its SIM, some polls after the first.
 	first := modem.Device{Path: "/org/freedesktop/ModemManager1/Modem/0", State: 8, SIMID: iccidA}
