@@ -8,7 +8,7 @@
 
 DJI 模块的固件关掉了"通话声音走 USB"的标准指令。`--voice` 装的就是补上这一块的部分：djisimbox 往每个模块里加载一组运行时文件，之后板子就能通过一块 USB 声卡和模块收发通话声音（8 kHz 单声道）。
 
-现状：声音通道（固件 `QDC507GLEFM21_01.001.01.005`，Orange Pi Zero 2W，Armbian / Debian 13）和板子发起的 Telegram 通话（iPhone 用 Wi-Fi 和用蜂窝数据）都分别在实机上验证过。其他固件需要自己验证。
+现状：已在 Orange Pi Zero 2W（Armbian / Debian 13）上，用固件为 `QDC507GLEFM21_01.001.01.005` 和 `QDC507GLEFM21_01.001.02.001` 的模块验证，手机端用 iPhone 上的 Telegram，Wi-Fi 和蜂窝数据都试过。其他固件和运营商需要自己验证。
 
 ## 电话怎么接通
 

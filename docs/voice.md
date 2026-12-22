@@ -8,7 +8,7 @@ To set it up, run `sudo djisimbox setup` and answer yes to phone calls; see [ins
 
 The modem's firmware removes the standard commands that route call audio over USB. The `--voice` option installs the missing piece: djisimbox loads a set of runtime files into each modem, after which the board exchanges call audio with the modem through a USB sound card (8 kHz mono).
 
-Status: the audio path (firmware `QDC507GLEFM21_01.001.01.005`, Orange Pi Zero 2W, Armbian / Debian 13) and Telegram calls from the board (iPhone on Wi-Fi and on mobile data) were each verified on hardware. Other firmware needs its own testing.
+Status: verified on an Orange Pi Zero 2W (Armbian / Debian 13) with modem firmware `QDC507GLEFM21_01.001.01.005` and `QDC507GLEFM21_01.001.02.001`, and with Telegram on an iPhone over Wi-Fi and mobile data. Other firmware and carriers need their own testing.
 
 ## How calls work
 

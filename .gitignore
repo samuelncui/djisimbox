@@ -1,6 +1,7 @@
 /bin/
 /dist/
 /.local/
+__pycache__/
 /config.json
 /config.yaml
 *.db

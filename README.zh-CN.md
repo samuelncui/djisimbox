@@ -12,6 +12,8 @@
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)"
 ```
 
+它从[最新发布版](https://github.com/samuelncui/djisimbox/releases)下载 ARM64 或 amd64 的程序并核对校验值，不需要在板子上编译。
+
 ## 准备什么
 
 - Zero 2W、装有 ARM64 Armbian / Debian 13 且使用 systemd-networkd 的 microSD 卡、供电和 USB 数据线。

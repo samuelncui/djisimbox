@@ -5,7 +5,7 @@
 ## Prepare
 
 - A microSD card with ARM64 [Armbian](https://armbian.com/boards/orangepizero2w) (Debian 13), Wi-Fi that can reach Telegram, and SSH access to the board.
-- An activated SIM with its PIN lock disabled. USB0 is for power; USB1 connects to the DJI cellular modem with a data cable.
+- An activated SIM with its PIN lock disabled. USB0 is for power; USB1 connects to the DJI cellular modem with a data cable. For two modems, see [connect a second modem](#connect-a-second-modem).
 - A Telegram bot: create one with [@BotFather](https://t.me/BotFather) and keep its token. Each recipient sends the bot any message, so the bot may write to them.
 - Only for [phone calls (experimental)](voice.md): a separate Telegram account that places the calls, with two-step verification turned on. Sign in to [my.telegram.org](https://my.telegram.org) with it, create an application under API development tools, and keep the `api_id` and `api_hash`. Each recipient and the account add each other as contacts.
 
@@ -35,6 +35,23 @@ Time: 2026-01-01T12:00:00Z
 Test SMS
 ```
 
+## Connect a second modem
+
+As shipped, the Zero 2W's USB0 Type-C port only takes power and does not recognize devices. A device tree overlay turns it into a second host port, so each port carries one modem:
+
+1. Install the overlay, then shut down:
+
+   ```sh
+   curl -fsSLO https://raw.githubusercontent.com/samuelncui/djisimbox/main/deploy/overlay/usb0-host.dts
+   sudo armbian-add-overlay usb0-host.dts
+   sudo poweroff
+   ```
+
+2. Power the board through the 5V and GND pins of its GPIO header, because both USB ports are now taken. These pins have no reverse-polarity protection: check the pinout in the [board manual](http://www.orangepi.org/orangepiwiki/index.php/Orange_Pi_Zero_2W), and use a supply that covers the board and both modems.
+3. Connect the modems and start the board. `sudo mmcli -L` lists both; run `sudo djisimbox setup` to choose recipients for the second SIM.
+
+To undo it, remove `usb0-host` from the `user_overlays` line of `/boot/armbianEnv.txt` and restart.
+
 ## Later
 
 - **Upgrade**: run the same command again; your configuration is kept.
@@ -47,5 +64,5 @@ Test SMS
   ```
 
   `--route` can repeat, as `SIM=user IDs`: the SIM is an ICCID, a phone number or `all` (every SIM connected when the guide runs); separate user IDs with commas, or use `-` to stop forwarding that SIM. Without `--yes`, each option you give only skips its own question. To set up phone calls this way, add `--api-file` with a file of `TG_API_ID=...` and `TG_API_HASH=...` lines; the account must have signed in once interactively, because a login code has to be typed.
-- **Upgrading from an earlier version**: if the service reports that the configuration needs setup, run `sudo djisimbox setup`; it keeps what still applies and asks for the rest.
+- **Upgrading from v0.1.0**: the configuration format changed, so the installer starts the guide. Have the bot token ready and choose the recipients again; the service starts once the guide is finished.
 - If a recipient is missing from the list, see [user ID help](operations.md#find-a-telegram-user-id); for status, logs and troubleshooting, see [everyday use](operations.md).

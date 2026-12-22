@@ -17,7 +17,7 @@ flowchart LR
 | --- | --- |
 | `internal/modem` | 发现 modem/SIM，接收完整短信、彩信通知（WAP Push 中的 M-Notification.ind，只取发件人、主题、大小和有效期）和被动来电事件，确认原件释放；ModemManager 负责协议与多段短信组装。通话控制（拨号、接听、挂断、按键音、读取状态、删除已结束通话）供电话网关使用。 |
 | `internal/voice` | 按 USB 设备路径把模块配对到 ADB transport 与主机声卡；启停模块内声音路由；用 `arecord`/`aplay` 读写 8 kHz 单声道 PCM。 |
-| `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有凭据（必需的机器人令牌、可选的打电话账号 API 凭据）、会话文件位置和 ICCID 到收件人（机器人发往的聊天编号）的显式映射。SIM 在消息里用电话号码标记（用户决定，2026-12-12）：配置了 `name` 用 `name`，否则用 SIM 报告的本机号码，SIM 报不出来时用路由里配置的 `number`，都没有才用 ICCID 尾号（`config.Route.Label`）；很多 SIM 不存本机号码，引导会为这类卡询问号码。 |
+| `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有凭据（必需的机器人令牌、可选的打电话账号 API 凭据）、会话文件位置和 ICCID 到收件人（机器人发往的聊天编号）的显式映射。SIM 在消息里用电话号码标记：配置了 `name` 用 `name`，否则用 SIM 报告的本机号码，SIM 报不出来时用路由里配置的 `number`，都没有才用 ICCID 尾号（`config.Route.Label`）；很多 SIM 不存本机号码，引导会为这类卡询问号码。 |
 | `internal/queue` | 来源身份、首次分配的收件人、有序分段、容量、重试和完成状态，全部保存在内存。 |
 | `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段，以及通知下的按钮和从通知读回号码；机器人（Bot API）发消息、带按钮、长轮询接收私聊消息和按钮点击；可选的打电话用户账号（MTProto，gotd/td）保持常驻连接承载通话；有界请求和脱敏错误分类；为引导提供机器人最近聊天列表和账号登录。 |
 | `internal/tgcalls` | Telegram 一对一通话（tgcalls V2 信令 + pion 传输），拷自 gotd/td v0.179.0 并按 tgcalls 行为修正，只协商音频；改动见包内 `README`。 |
@@ -70,11 +70,11 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 
 已知限制：模块重新枚举时服务按原有设计重启以重建内存队列，正在进行的通话会断开。
 
-### 电话网关（2026-12-09 决定）
+### 电话网关
 
 电话网关是 djisimbox 的一部分：同一个程序、同一个服务、同一份配置，不做独立工具。它把 SIM 卡的电话接到用户的 Telegram：来电时呼叫用户，接通后桥接模块声卡与 Telegram 通话；拨出由用户通过机器人触发。
 
-分工（2026-12-12 决定，取代 12-09 的"一个用户账号承担全部收发"）：**机器人**负责所有文字消息和操作——短信、彩信、来电提醒、通话记录都由它发，命令、按钮点击和回复都发给它；**用户账号**只负责打 Telegram 电话（机器人不能通话）。理由：按钮、命令菜单只有机器人能用；自动发消息交给机器人是 Telegram 认可的方式，用户账号只在通话时活动，被风控的风险更低；只要短信的人可以不配用户账号（此时网关只处理不需要通话的命令，如 `/sms`、回短信）。同一个机器人也被其他程序用来发消息（主机告警等），它们不读更新，djisimbox 独占 `getUpdates`。实现全程纯 Go（gotd/td 做信令与一对一通话、pion 做传输、go-opus 做编解码），主程序保持无 cgo 的静态编译。方案对比与实测结论见 [modem/voice-call-research.md](../modem/voice-call-research.md) 第八节；通话代码在 `internal/tgcalls`、`internal/voice` 与 `internal/gateway`。
+分工：**机器人**负责所有文字消息和操作——短信、彩信、来电提醒、通话记录都由它发，命令、按钮点击和回复都发给它；**用户账号**只负责打 Telegram 电话（机器人不能通话）。理由：按钮、命令菜单只有机器人能用；自动发消息交给机器人是 Telegram 认可的方式，用户账号只在通话时活动，被风控的风险更低；只要短信的人可以不配用户账号（此时网关只处理不需要通话的命令，如 `/sms`、回短信）。其他程序可以用同一个机器人发消息，但不能读取更新：djisimbox 独占 `getUpdates`。实现全程纯 Go（gotd/td 做信令与一对一通话、pion 做传输、go-opus 做编解码），主程序保持无 cgo 的静态编译。方案对比与结论见 [modem/voice-call-research.md](../modem/voice-call-research.md)；通话代码在 `internal/tgcalls`、`internal/voice` 与 `internal/gateway`。
 
 已定的行为：
 

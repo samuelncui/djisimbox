@@ -21,6 +21,7 @@ SOURCE_FILES = (
     "LICENSE",
     "install.sh",
     "deploy/networkd/05-djisimbox-sms-only.network",
+    "deploy/overlay/usb0-host.dts",
     "deploy/polkit/50-djisimbox.rules",
     "deploy/systemd/djisimbox.service",
     "deploy/systemd/journald@djisimbox.conf",

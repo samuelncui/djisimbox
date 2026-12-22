@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// adbDevices is `adb devices -l` from the board with two unlocked modems.
+// adbDevices is `adb devices -l` with two unlocked modems connected.
 const adbDevices = `List of devices attached
 (no serial number)     device usb:1-1 transport_id:2
 (no serial number)     device usb:4-1 transport_id:1

@@ -14,9 +14,9 @@
 
 ## 标签发布
 
-首次公开发布前，先完成隐私检查、文档审阅和目标硬件验证。准备发布时，由维护者审阅并推送指向所需提交的 `v` 前缀语义版本标签，例如 `v0.1.0` 或 `v0.1.0-rc.1`。
+每次发布前，先完成隐私检查、文档审阅和目标硬件验证。准备发布时，由维护者审阅并推送指向所需提交的 `v` 前缀语义版本标签，例如 `v0.1.0` 或 `v0.1.0-rc.1`。
 
-隐私检查覆盖待发布分支和标签的全部历史，包括文件、提交说明、作者与提交者信息。除密钥扫描外，人工复核 IP/MAC、设备 SN、IMEI/IMSI/ICCID、电话号码与 Telegram 收件人标识，区分公开占位值和真实设备信息。提交署名使用维护者认可的用户名和邮箱。清理当前文件、忽略规则或 squash 都不能代替检查已存在的远端提交与其他 refs。
+隐私检查覆盖待发布分支和标签的全部历史，包括文件、提交说明、作者与提交者信息。密钥扫描只认得已知格式，所以还要由没有参与编写的人或 agent 通读全部待发布内容，逐个确认其中的值和描述是编造的或公开的，而不是来自某台真实设备、某个真人或某次测试。提交署名使用维护者认可的用户名和邮箱。清理当前文件、忽略规则或 squash 都不能代替检查已存在的远端提交与其他 refs。
 
 标签触发完整验证与构建；版本格式不合法、验证或打包失败时都不会创建 Release。成功后，工作流用已有标签创建 GitHub Release、生成变更说明，并上传：
 
@@ -33,7 +33,7 @@ SHA256SUMS
 每个压缩包的根目录都是 `djisimbox/`，文件清单固定在 `scripts/build-release.py` 的 `SOURCE_FILES`：
 
 - `djisimbox`、`install.sh`、`README.md`、`README.zh-CN.md`、项目 `LICENSE`。
-- `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，以及可选通话音频通道的 udev 规则、systemd 单元、加载脚本和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
+- `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，可选的 USB0 主机口设备树源码，以及通话音频用的 ADB 服务单元和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
 - `examples/config.yaml`、`examples/secrets.yaml`，只包含公开占位值。
 - `docs/install.md`、`operations.md`、`voice.md` 及对应的 `*.zh-CN.md`。
 - `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及两个目标架构实际编进二进制的每个模块（`go list -deps ./cmd/djisimbox`）的许可证文件；清单在 `scripts/build-release.py` 的 `MODULE_LICENSES`，只在测试中使用的模块不入包。

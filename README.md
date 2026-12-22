@@ -12,6 +12,8 @@ Install or upgrade with one command on the board; a guide walks you through the 
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbox/main/install.sh)"
 ```
 
+It installs the program for ARM64 or amd64 from the [latest release](https://github.com/samuelncui/djisimbox/releases) and checks its checksum; nothing is compiled on the board.
+
 ## What you need
 
 - A Zero 2W, a microSD card running ARM64 Armbian / Debian 13 with systemd-networkd, a power supply, and a USB data cable.
