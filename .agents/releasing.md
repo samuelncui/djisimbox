@@ -46,7 +46,7 @@ GitHub 自动生成的 Source code 压缩包是标签对应的公开仓库源码
 
 ## 本地复现
 
-在 Linux amd64（x86_64）上准备 Go 1.27 或更新版本、Python 3、Bash、jq、curl、binutils（提供 `readelf`）、`dbus-daemon` 和 C 编译工具链（Debian/Ubuntu 为 `build-essential`），从仓库根目录运行：
+在 Linux amd64（x86_64）上准备 Go 1.27 或更新版本、Python 3、Bash、curl、binutils（提供 `readelf`）、`dbus-daemon` 和 C 编译工具链（Debian/Ubuntu 为 `build-essential`），从仓库根目录运行：
 
 ```sh
 command -v dbus-daemon

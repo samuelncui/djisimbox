@@ -58,7 +58,7 @@ usage() {
     '  --language VALUE   zh-CN or en (also the installer language)' \
     '  --token-file PATH  read the bot token from the first line of a file' \
     '  --api-file PATH    set up phone calls: TG_API_ID and TG_API_HASH of the calling account, from a file' \
-    '  --route SIM=CHATS  SIM is an ICCID, phone number or all; CHATS are comma-separated chat IDs or -; repeatable' \
+    '  --route SIM=USERS  SIM is an ICCID, phone number or all; USERS are comma-separated Telegram user IDs or -; repeatable' \
     '  --yes              non-interactive setup' \
     '  --voice            also install the call-audio runtime (see docs/voice.md); kept on later upgrades' \
     'Setup options imply --setup. Pin a version: DJISIMBOX_VERSION=vX.Y.Z (default: newest release, prereleases included).' \
@@ -231,7 +231,7 @@ voice_step() {
 choose_language() {
   local config=$1 value answer=''
   if [[ -n $OPT_LANG ]]; then
-    case $OPT_LANG in en|en-*|en_*) lang=en ;; *) lang=zh-CN ;; esac
+    case $OPT_LANG in en) lang=en ;; *) lang=zh-CN ;; esac
     return
   fi
   if [[ -f $config ]]; then
@@ -239,7 +239,7 @@ choose_language() {
     value=${value%%#*}
     value=${value//[[:space:]\"\']/}
     case $value in
-      en|en-*|en_*) lang=en ;;
+      en) lang=en ;;
       *) lang=zh-CN ;;
     esac
     return
@@ -326,7 +326,7 @@ main() {
   say '正在安装依赖包...' 'Installing required packages...'
   apt-get -qq update
   DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends \
-    ca-certificates curl jq modemmanager polkitd >/dev/null
+    ca-certificates curl modemmanager polkitd >/dev/null
   systemctl enable --now ModemManager
   udevadm trigger --action=change --subsystem-match=tty --sysname-match='ttyUSB*'
   udevadm settle --timeout=30

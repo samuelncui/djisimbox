@@ -411,14 +411,28 @@ def get_aplay_qdc507_cards() -> list[str]:
     return [ln.strip() for ln in out.splitlines() if ln.startswith("card ") and "QDC507" in ln]
 
 
+def cellular_interfaces(net: Path = Path("/sys/class/net")) -> list[str]:
+    """Name the network interfaces that hang off a supported modem, whatever they are called."""
+    names: list[str] = []
+    for iface in sorted(net.glob("*")):
+        # The first ancestor with a USB identity is the device the interface belongs to.
+        device = (iface / "device").resolve()
+        for parent in (device, *device.parents):
+            if (parent / "idVendor").is_file() and (parent / "idProduct").is_file():
+                identity = tuple((parent / name).read_text().strip() for name in ("idVendor", "idProduct"))
+                if identity in SUPPORTED_IDS:
+                    names.append(iface.name)
+                break
+    return names
+
+
 def check_network_protection() -> tuple[list[str], list[str]]:
     """Return (cellular_ifaces, default_routes)."""
-    rc_ip, out_ip, _ = run_cmd(["ip", "-br", "link"], timeout=5.0)
     cellular: list[str] = []
-    if rc_ip == 0:
-        for ln in out_ip.splitlines():
-            if ln.startswith("enx"):
-                cellular.append(" ".join(ln.split()[:2]))
+    for name in cellular_interfaces():
+        rc_ip, out_ip, _ = run_cmd(["ip", "-br", "link", "show", "dev", name], timeout=5.0)
+        state = out_ip.split()[1] if rc_ip == 0 and len(out_ip.split()) > 1 else "状态未知"
+        cellular.append(f"{name} {state}")
     rc_rt, out_rt, _ = run_cmd(["ip", "route", "show", "default"], timeout=5.0)
     routes = [ln.strip() for ln in out_rt.splitlines() if ln.strip()] if rc_rt == 0 else []
     return cellular, routes
@@ -503,8 +517,6 @@ def assess_unlock_status(st: ModemState, adb_map: dict[str, str]) -> list[str]:
         gaps.append("ADB 设备未就绪")
     if st.usbnet != 1:
         gaps.append(f"usbnet={st.usbnet}（未设为 ECM=1）")
-    if st.nwscanmode != 3:
-        gaps.append(f"nwscanmode={st.nwscanmode}（未锁 4G=3）")
     if st.roamservice != 255:
         gaps.append(f"roamservice={st.roamservice}（非 255）")
     if st.ims is None or st.ims[0] != 1:
@@ -542,8 +554,6 @@ def print_status_report(states: list[ModemState]) -> None:
         print(
             f"    [VoLTE] ims={format_ims(st.ims)} | MBN AutoSel={st.mbn_autosel} | Active={st.mbn_active or '未知'}"
         )
-        if st.firmware.endswith("01.001.01.005") and st.mbn_active == "OpenMkt-Commercial-CU":
-            print("    [提示] 当前为 .01.005 + OpenMkt-Commercial-CU，如需 VoLTE 来电可考虑加 --mbn ROW_Generic_3GPP")
         print(f"    [声音] ADB={adb_str}")
         print()
 
@@ -551,7 +561,7 @@ def print_status_report(states: list[ModemState]) -> None:
     print(f"  USB 声卡 (aplay -l 含 QDC507): {len(cards)} 块")
     for c in cards:
         print(f"    - {c}")
-    print(f"  蜂窝网口状态: {', '.join(cellular_ifaces) if cellular_ifaces else '无 enx* 网口'}")
+    print(f"  蜂窝网口状态: {', '.join(cellular_ifaces) if cellular_ifaces else '无模块网口'}")
     print(f"  默认路由: {' | '.join(default_routes) if default_routes else '无默认路由'}")
 
 
@@ -806,7 +816,7 @@ def build_parser() -> argparse.ArgumentParser:
      - 设置 AT+QCFG="usbnet",1（标准 ECM 免驱网卡）
      - 设置 AT+QCFG="usbcfg",0x2C7C,0x0125,1,1,1,1,1,1,1（统一为移远标准 ID）
   2. 4G 与漫游：
-     - 设置 AT+QCFG="nwscanmode",3（默认锁定 4G/LTE，可用 --nwscanmode 0 改为自动）
+     - 搜网制式默认不改；--nwscanmode 可改为自动或仅 4G（仅 4G 时，不支持 VoLTE 的卡收不到来电）
      - 设置 AT+QCFG="roamservice",255（允许漫游服务）
   3. VoLTE / IMS：
      - 设置 AT+QCFG="ims",1（开启 IMS 覆盖；若需切换 MBN 可加 --mbn ROW_Generic_3GPP）
@@ -854,8 +864,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_unlock.add_argument(
         "--nwscanmode",
         choices=("3", "0", "keep"),
-        default="3",
-        help="4G 搜网制式：3=仅 LTE/4G（默认），0=自动，keep=保持现状",
+        default="keep",
+        help="搜网制式：keep=保持现状（默认），0=自动，3=仅 LTE/4G；仅 4G 时，不支持 VoLTE 的卡收不到来电",
     )
     p_unlock.add_argument(
         "--roam",

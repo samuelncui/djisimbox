@@ -6,7 +6,7 @@
 
 | 文件 | 单一职责 |
 | --- | --- |
-| [unlock.md](unlock.md) | **唯一解锁指南**：网络（USB ID/ECM）、4G/漫游、VoLTE/IMS、声音（QADBKEY/ADB/UAC）四项解锁规范与验收项 |
+| [unlock.md](unlock.md) | **唯一解锁指南**：网络（USB ID/ECM）、漫游、VoLTE/IMS、声音（QADBKEY/ADB/UAC）四项解锁规范与验收项 |
 | [scripts/dji-modem-unlock.py](scripts/dji-modem-unlock.py) | **统一解锁 CLI**：带中文 `--help` 引导的 `status` 扫描与 `unlock` 一键解锁工具（零外部 Python 依赖） |
 | [volte-research.md](volte-research.md) | **VoLTE / MBN 专项研究**：QDC507 IMS、MBN profile 行为、公开固件线索与实验边界 |
 | [voice-call-research.md](voice-call-research.md) | **通话方案选型**：为什么经 Telegram 接电话，模块取音与 Telegram 通话的结论，许可边界 |

@@ -84,6 +84,7 @@ MODULE_LICENSES = {
     "golang.org/x/net": ("LICENSE", "PATENTS"),
     "golang.org/x/sync": ("LICENSE", "PATENTS"),
     "golang.org/x/sys": ("LICENSE", "PATENTS"),
+    "golang.org/x/text": ("LICENSE", "PATENTS"),
     "golang.org/x/time": ("LICENSE", "PATENTS"),
     "rsc.io/qr": ("LICENSE",),
 }

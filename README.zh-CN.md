@@ -17,7 +17,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 ## 准备什么
 
 - Zero 2W、装有 ARM64 Armbian / Debian 13 且使用 systemd-networkd 的 microSD 卡、供电和 USB 数据线。
-- DJI 第一代蜂窝模块和已激活、关闭 PIN 锁的 SIM；多张卡同时在线需要多个模块。
+- DJI 第一代蜂窝模块和已激活、关闭 PIN 锁的 SIM；模块要先[转换一次](docs/install.zh-CN.md#转换模块)，Linux 才认得它。多张卡同时在线需要多个模块。
 - 能访问 Telegram 的 Wi-Fi、板子的 SSH 登录方式，以及一个在 [@BotFather](https://t.me/BotFather) 建好的 Telegram 机器人。
 
 当前为早期版本，以上组合已验证短信、彩信通知和来电提醒，包括两个模块（各插一张卡）同时运行。其他模块、固件或运营商组合需自行测试。

@@ -6,7 +6,7 @@
 
 The easiest way is the guide: run `sudo djisimbox setup`. It lists the connected SIMs and the people who recently wrote to the bot, lets you choose recipients and the language, and restarts the service. It rewrites `/etc/djisimbox/config.yaml`, so comments you added by hand are not kept.
 
-To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the Telegram chats the bot sends its notifications to: a person's user ID, or a group's negative chat ID. People listed here can also use the bot's buttons and commands; with phone calls set up, the first person is the one rung for incoming calls and must be a contact of the phone-call account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
+To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the people the bot sends its notifications to, by their Telegram user ID; groups are not supported. People listed here can also use the bot's buttons and commands; with phone calls set up, the first person is the one rung for incoming calls and must be a contact of the phone-call account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
 
 ```yaml
 version: 2
@@ -39,9 +39,9 @@ Send a test SMS to confirm the intended recipients receive it.
 
 ### Find a Telegram user ID
 
-The guide lists the people who recently wrote to the bot with their user IDs, so ask the person to send the bot any message, then run `sudo djisimbox setup`. The guide pauses the service while it reads the bot's chats, because the running service would otherwise take those messages.
+The guide lists the people who write to the bot while it runs, with their user IDs. Run `sudo djisimbox setup`, wait for the question about recipients, ask the person to send the bot any message, then enter `r` to refresh the list. Messages sent before the guide started are not listed when the service was running, because the service has already taken them; the guide pauses it.
 
-To look one up by hand, open the person's chat in Telegram Web (web.telegram.org) signed in as anyone: the number after `#` in the address bar is their user ID. Notifications go only to the chats in the configuration, and the bot can write to a person only after they have written to it.
+To look one up by hand, open the person's chat in Telegram Web (web.telegram.org) signed in as anyone: the number after `#` in the address bar is their user ID. Notifications go only to the people in the configuration, and the bot can write to a person only after they have written to it.
 
 ### The bot
 
@@ -71,18 +71,19 @@ After successful delivery, `queue.Messages` should return to `0`. Check status a
 
 ## No notifications
 
-- **Modem missing:** Run `sudo mmcli -L`. Check power and the USB data cable on USB1 if the list is empty.
+- **Modem missing:** Run `sudo mmcli -L`. If the list is empty, run `lsusb`: a modem shown as `2ca3:4006` is still in its factory state and must be [converted once](install.md#convert-the-modem). If it is not shown at all, check power and the USB data cable on USB1.
 - **No SMS on the modem:** Use the number from `mmcli -L` in `sudo mmcli -m MODEM_ID` and `sudo mmcli -m MODEM_ID --messaging-list-sms`. Check that the SIM is ready and registered. If a new SMS still does not appear, test the SIM in a phone.
 - **SMS present, but no Telegram notification:** Check status and logs, Wi-Fi access to Telegram, the configured ICCID and user ID, and that the recipient has written to the bot. `Telegram destination requires attention` in the log means Telegram refused that chat, often because the person never wrote to the bot or blocked it. `rate limited` means Telegram asked the bot to wait; delivery resumes on its own. After fixing the issue, check the configuration, restart the service, and send another test SMS.
 - **Cellular interface protection fails:** Confirm systemd-networkd is active and the modem's USB identity is `2c7c:0125`, then run the install command again. Other hardware or network managers need their own interface protection setup.
 - **SMS works, but call alerts do not:** The installer does not configure voice or VoLTE. Call alerts require a real incoming-call test with each SIM, firmware, and carrier combination.
 - **Alerts arrive, but calls do not ring on Telegram:** see the [phone calls check](voice.md#check).
+- **Notifications arrive, but commands and buttons do nothing:** another program or a webhook may be receiving this bot's messages; the log then says so. Stop that program or remove the webhook, or use a bot of its own for djisimbox.
 
 ## Network outages, restarts, and SIM changes
 
 Delivery is retried after a network outage. SMS messages are deleted from the modem only after all recipients receive them; modem storage may fill up during a long outage. A restart may resend messages that have not yet been deleted and lose pending call alerts; calls during downtime may also be missed.
 
-A long SMS arrives in several parts. If some parts never arrive, it cannot be put together or forwarded; after 24 hours it is deleted from the modem to free its storage.
+A long SMS arrives in several parts. If some parts never arrive, it cannot be put together or forwarded; once the service has waited 24 hours for them, the message is deleted from the modem to free its storage.
 
 Before changing a SIM, wait for `queue.Messages` to reach `0`, then use `sudo mmcli -m MODEM_ID --messaging-list-sms` to confirm the modem has no old SMS messages. Deal with any old messages first so they are not sent to the new SIM's recipients.
 

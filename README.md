@@ -17,7 +17,7 @@ It installs the program for ARM64 or amd64 from the [latest release](https://git
 ## What you need
 
 - A Zero 2W, a microSD card running ARM64 Armbian / Debian 13 with systemd-networkd, a power supply, and a USB data cable.
-- A first-generation DJI cellular modem and an activated SIM with its PIN lock disabled. Using several SIMs at once requires several modems.
+- A first-generation DJI cellular modem, [converted once](docs/install.md#convert-the-modem) so that Linux recognizes it, and an activated SIM with its PIN lock disabled. Using several SIMs at once requires several modems.
 - Wi-Fi with access to Telegram, SSH access to the board, and a Telegram bot from [@BotFather](https://t.me/BotFather).
 
 This is an early version. SMS, MMS notifications and call alerts have been verified with the setup above, including two modems with different SIMs running at the same time. Other modems, firmware, and carriers need testing.

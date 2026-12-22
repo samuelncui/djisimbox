@@ -18,7 +18,7 @@ Status: verified on an Orange Pi Zero 2W (Armbian / Debian 13) with modem firmwa
 - Decline: the SIM call is hung up, so the caller hears it end.
 - No answer: the SIM call keeps ringing for the caller; when they hang up, the Telegram call stops.
 
-While a call is connected, the bot shows a keypad: tap a key to send its tone, for menus, or Hang up to end the call. After every call the bot sends a call log message: answered (with duration), missed, declined or failed, with the number and the SIM.
+While a call is connected, the bot shows a keypad: tap a key to send its tone, for menus, or Hang up to end the call. After every call the bot sends a call log message: answered (with duration), missed, declined or failed, with the number and the SIM. If the account cannot call you on Telegram at all, for example because you and the account have not added each other as contacts, the bot tells you why.
 
 **Buttons and commands.** Notices and call logs that name a number carry two buttons: Call back, and Reply by SMS, which asks for the text. The commands are also in the menu next to the bot's input field. Only recipients configured for a SIM can use them; messages, taps and calls from anyone else are ignored.
 
@@ -30,9 +30,9 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 | Call the phone-call account on Telegram | It calls back your last caller |
 | Digits during a call | Keypad tones, like the keypad's buttons |
 | `/hangup` | Ends the current call |
-| `/sms`, `/sms NUMBER`, `/sms NUMBER TEXT` | Sends an SMS and replies with the result; whatever is missing is asked for, the number first, then the text. Works without phone calls too |
+| `/sms`, `/sms NUMBER` | Sends an SMS in two messages: first the number, then the text as a reply to the bot's question, which shows the number. The bot replies with the result. Works without phone calls too |
 
-With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last digits of its ICCID right after the command, for example `/call @5678 +6591234567` or `/sms @5678 +6591234567 On my way`. Any other message gets the list of commands.
+With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last four or more characters of its ICCID right after the command, for example `/call @Work SIM +6591234567` or `/sms @5678 +6591234567`. Any other message gets the list of commands.
 
 ## Limits
 
@@ -42,11 +42,11 @@ With several SIMs, the first SIM you receive is used. Pick another by putting `@
 - Telegram calls cannot go through a proxy: the board needs direct access to Telegram, including UDP.
 - Audio is 8 kHz, like an ordinary phone call.
 - When a modem restarts or is plugged in, the service restarts to rebuild its queue, which ends a call in progress on any modem.
-- Telegram watches accounts that use unofficial clients; keep the phone-call account dedicated to the box.
+- Telegram watches accounts that use unofficial clients; keep the phone-call account dedicated to the box. If Telegram signs it out, phone calls stop and the bot tells the recipients; SMS and notices go on. Run `sudo djisimbox setup` to sign in again or to turn phone calls off.
 
 ## Prerequisite: unlock each modem once
 
-Automatic loading only works on a modem that has been unlocked. As shipped, the modem exposes neither an ADB interface nor a USB audio interface; both have to be enabled once per modem through its AT port, and the change survives reboots. It rewrites the modem's firmware configuration and can leave the modem temporarily unable to enumerate; see [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md) in the repository for the unlock script and procedure.
+Automatic loading only works on a modem that has been unlocked. As shipped, the modem exposes neither an ADB interface nor a USB audio interface; both have to be enabled once per modem through its AT port, and the change survives reboots. The tool described in [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md) does this together with the [conversion](install.md#convert-the-modem). The page and the tool are in Chinese only. What to know before running it: it rewrites the modem's stored settings and restarts the modem, it can leave the modem temporarily unable to enumerate, it pauses ModemManager while it works, so no SMS arrive in that time, and it first lists its changes, asks for confirmation and saves the present settings to a file.
 
 To tell whether a modem is already unlocked: once connected, `adb devices` lists it and `aplay -l` shows a USB sound card for it.
 

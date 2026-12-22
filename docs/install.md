@@ -9,6 +9,13 @@
 - A Telegram bot: create one with [@BotFather](https://t.me/BotFather) and keep its token. Each recipient sends the bot any message, so the bot may write to them.
 - Only for [phone calls (experimental)](voice.md): a separate Telegram account that places the calls, with two-step verification turned on. Sign in to [my.telegram.org](https://my.telegram.org) with it, create an application under API development tools, and keep the `api_id` and `api_hash`. Each recipient and the account add each other as contacts.
 
+## Convert the modem
+
+Linux does not recognize a DJI modem as shipped. Connect it and run `lsusb`:
+
+- `2c7c:0125`: the modem is already converted; go on to the installation.
+- `2ca3:4006`: the modem is in its factory state. Convert it once with the tool described in [modem/unlock.md](https://github.com/samuelncui/djisimbox/blob/main/modem/unlock.md); the page and the tool are in Chinese. The tool shows what it will change, saves the present settings to a file, rewrites the modem's settings and restarts it. It can leave the modem temporarily missing from the USB list. The change survives restarts.
+
 ## Install
 
 Connect to the board over SSH and run this one command:
@@ -22,7 +29,7 @@ It downloads the latest version, first turns off the DJI modem's USB network int
 1. Choose a language (中文 or English); notifications use it too.
 2. Paste the bot token; it is hidden.
 3. Answer whether to set up phone calls. If yes, enter the account's `api_id` and `api_hash`, then sign in: the phone number, the login code Telegram sends to the account's app or by SMS, and the two-step verification password. They are used on the board only and not saved; the login is kept in `/var/lib/djisimbox/telegram-session.json`.
-4. For each detected SIM, shown by its phone number, choose recipients: pick numbers from the people who recently wrote to the bot, or type user IDs.
+4. For each detected SIM, shown by its phone number, choose recipients: pick numbers from the people who recently wrote to the bot, or type user IDs. If someone is missing, have them write to the bot now and enter `r` to refresh the list.
 
 You're done when it prints `Installed.` Send the SIM an SMS and the recipient gets a message from the bot, with buttons to reply:
 
@@ -63,6 +70,6 @@ To undo it, remove `usb0-host` from the `user_overlays` line of `/boot/armbianEn
     --language en --token-file /root/bot-token --route all=123456789 --yes
   ```
 
-  `--route` can repeat, as `SIM=user IDs`: the SIM is an ICCID, a phone number or `all` (every SIM connected when the guide runs); separate user IDs with commas, or use `-` to stop forwarding that SIM. Without `--yes`, each option you give only skips its own question. To set up phone calls this way, add `--api-file` with a file of `TG_API_ID=...` and `TG_API_HASH=...` lines; the account must have signed in once interactively, because a login code has to be typed.
+  `--route` can repeat, as `SIM=user IDs`: the SIM is an ICCID, a phone number as the guide shows it, or `all` (every SIM connected when the guide runs); separate user IDs with commas, or use `-` to stop forwarding that SIM. Without `--yes`, each option you give only skips its own question. To set up phone calls this way, add `--api-file` with a file of `TG_API_ID=...` and `TG_API_HASH=...` lines; the account must have signed in once interactively, because a login code has to be typed.
 - **Upgrading from v0.1.0**: the configuration format changed, so the installer starts the guide. Have the bot token ready and choose the recipients again; the service starts once the guide is finished.
 - If a recipient is missing from the list, see [user ID help](operations.md#find-a-telegram-user-id); for status, logs and troubleshooting, see [everyday use](operations.md).
