@@ -107,6 +107,11 @@ func fakeService(t *testing.T, address string, state uint32) *fakeManager {
 	return m
 }
 
+// reconcile reads everything once, as Run does after most signals.
+func (c *Client) reconcile(ctx context.Context, handle func(context.Context, Message) error) error {
+	return c.reconcileSources(ctx, handle, true)
+}
+
 func TestDBusReceptionAndDaemonReplacement(t *testing.T) {
 	// Own an isolated bus process and terminate it after all connections and goroutines finish.
 	path, err := exec.LookPath("dbus-daemon")

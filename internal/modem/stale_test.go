@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,4 +120,102 @@ func smsFixture(t *testing.T) (context.Context, *Client, *fakeManager) {
 	t.Cleanup(func() { _ = conn.Close() })
 	return ctx, &Client{conn: conn, bootID: "synthetic-boot", log: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		wake: make(chan struct{}, 1)}, manager
+}
+
+func TestNewSMSDoesNotWaitForOtherSignals(t *testing.T) {
+	// The SMS is not complete at startup, so only a signal can bring it in. A call rings from
+	// then on, reported without its number so far.
+	parent, c, manager := smsFixture(t)
+	ctx, cancel := context.WithCancel(parent)
+	var ringing atomic.Bool
+	manager.voice.Store(true)
+	callsRead := make(chan struct{}, 1)
+	objects := modemProperties{messagingIF: func() map[string]dbus.Variant {
+		return map[string]dbus.Variant{"Messages": dbus.MakeVariant([]dbus.ObjectPath{root + "/SMS/0"})}
+	}, voiceIF: func() map[string]dbus.Variant {
+		calls := []dbus.ObjectPath{}
+		if ringing.Load() {
+			calls = append(calls, root+"/Call/0")
+		}
+		select {
+		case callsRead <- struct{}{}:
+		default:
+		}
+		return map[string]dbus.Variant{"Calls": dbus.MakeVariant(calls)}
+	}}
+	call := fakeProperties{callIF, func() map[string]dbus.Variant {
+		return map[string]dbus.Variant{"Direction": dbus.MakeVariant(callIncoming), "State": dbus.MakeVariant(callRingingIn)}
+	}}
+	if err := manager.conn.Export(objects, root+"/Modem/0", propertiesIF); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.conn.Export(call, root+"/Call/0", propertiesIF); err != nil {
+		t.Fatal(err)
+	}
+	messages := make(chan Message, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, func(_ context.Context, message Message) error {
+			messages <- message
+			return nil
+		})
+	}()
+	select {
+	case <-callsRead:
+	case <-ctx.Done():
+		t.Fatal("startup snapshot missing")
+	}
+
+	// Property updates arriving all the time keep putting off the reconciliation they ask for.
+	ringing.Store(true)
+	emitting := make(chan struct{})
+	go func() {
+		defer close(emitting)
+		for {
+			_ = manager.conn.Emit(root+"/Modem/0", propertiesIF+".PropertiesChanged", modemIF,
+				map[string]dbus.Variant{"AccessTechnologies": dbus.MakeVariant(uint32(1))}, []string{})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+
+	// A new SMS is read all the same, and the call is left until its number can be there.
+	manager.state.Store(smsReceived)
+	if err := manager.conn.Emit(root+"/Modem/0", messagingIF+".Added", dbus.ObjectPath(root+"/SMS/0"), true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case message := <-messages:
+		if message.Kind != SMS || message.Text != "你好 🌍" {
+			t.Errorf("kind %d, text %q", message.Kind, message.Text)
+		}
+	case <-ctx.Done():
+		t.Error("the new SMS waited for the other signals")
+	}
+	select {
+	case message := <-messages:
+		if message.Kind == IncomingCall {
+			t.Error("the call was read before its number could arrive")
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	<-emitting
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// modemProperties serves several interfaces of one modem object.
+type modemProperties map[string]func() map[string]dbus.Variant
+
+func (p modemProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	values, found := p[iface]
+	if !found {
+		return nil, dbus.NewError("org.freedesktop.DBus.Error.UnknownInterface", nil)
+	}
+	return values(), nil
 }

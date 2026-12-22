@@ -29,7 +29,7 @@ flowchart LR
 
 ## 短信生命周期
 
-1. 先订阅事件，再读取启动快照；modem 事件、投递完成会触发重新核对，另有每分钟兜底检查。
+1. 先订阅事件，再读取启动快照；modem 事件、投递完成会触发重新核对，另有每分钟兜底检查。新短信事件几乎立即触发核对，只读短信；其他事件等 200 毫秒，合并成批的属性变化。
 2. 读取接收 SIM 的 ICCID。未知身份或没有路由的通知不选收件人，短信原件保留。
 3. 只接纳完整的入站 SMS-DELIVER 文本和彩信通知。彩信内容需经 SIM 的蜂窝数据从运营商服务器下载，程序不下载。未完成的多段短信等待缺失分段，从本进程首次看到它不完整起满 24 小时仍不完整则删除（ModemManager 不提供已收分段的文本；短信时间戳是网络收下它的时间，迟到的短信可能仍在到达，所以不用它计时）；外发、状态报告与其他二进制对象留在 modem。
 4. 首次接纳时固定收件人和文本分段。目标之间独立推进，同一条通知在各目标内按分段顺序发送。
@@ -45,6 +45,8 @@ flowchart LR
 ## 来电通知
 
 通过 [Voice](https://www.freedesktop.org/software/ModemManager/doc/latest/ModemManager/gdbus-org.freedesktop.ModemManager1.Modem.Voice.html) 的 `Calls` 和 [Call](https://www.freedesktop.org/software/ModemManager/doc/latest/ModemManager/gdbus-org.freedesktop.ModemManager1.Call.html) 只读属性，明确观察到入站响铃或呼叫等待时生成通知。通知复用 SIM 路由、内存预算与重试；号码缺失时显示未知，时间取首次本地观察，后续属性变化不改写该条通知。
+
+ModemManager 可能先报响铃、随后才补上号码，所以来电要等那 200 毫秒再读。
 
 成功确认仅改变 RAM。程序不调用 `Accept`、`Hangup`、`DeleteCall` 等呼叫控制；已确认的活动呼叫保留去重状态，终止或确认消失后释放。已入队通知可在响铃结束后继续投递，短信与来电读取失败各自处理。
 

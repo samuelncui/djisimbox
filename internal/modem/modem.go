@@ -229,11 +229,18 @@ func (c *Client) Run(ctx context.Context, handle func(context.Context, Message) 
 	}
 
 	// Coalesce bursts of property updates without losing reconciliation after daemon restart.
+	// The wait also lets a caller's number arrive: ModemManager can report the ringing first.
+	// A new SMS needs neither, so SMS alone are read as soon as a burst of them ends.
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	trigger := time.NewTimer(0)
 	defer trigger.Stop()
+	arrived := time.NewTimer(time.Minute)
+	arrived.Stop()
+	defer arrived.Stop()
 	for {
+		// Wait until there is something to read; calls are left out when only an SMS came.
+		calls := true
 		select {
 		case <-ctx.Done():
 			return nil
@@ -247,17 +254,26 @@ func (c *Client) Run(ctx context.Context, handle func(context.Context, Message) 
 				return ErrSourcesChanged
 			}
 			trigger.Reset(200 * time.Millisecond)
+			if signal.Name == messagingIF+".Added" {
+				arrived.Reset(20 * time.Millisecond)
+			}
+			continue
 		case <-ticker.C:
 			trigger.Reset(0)
+			continue
 		case <-c.wake:
 			trigger.Reset(0)
+			continue
+		case <-arrived.C:
+			calls = false
 		case <-trigger.C:
-			if err := c.reconcile(ctx, handle); err != nil {
-				if errors.Is(err, ErrNetworkActive) {
-					return err
-				}
-				c.log.Warn("modem reconciliation deferred", "error", err)
+		}
+
+		if err := c.reconcileSources(ctx, handle, calls); err != nil {
+			if errors.Is(err, ErrNetworkActive) {
+				return err
 			}
+			c.log.Warn("modem reconciliation deferred", "error", err)
 		}
 	}
 }
@@ -300,7 +316,8 @@ func sourcesChanged(signal *dbus.Signal) bool {
 	return false
 }
 
-func (c *Client) reconcile(ctx context.Context, handle func(context.Context, Message) error) error {
+// reconcileSources reads the stored SMS of every modem, and its calls when asked.
+func (c *Client) reconcileSources(ctx context.Context, handle func(context.Context, Message) error, calls bool) error {
 	// Refresh devices and identities rather than retaining stale paths across hotplug.
 	devices, err := c.Devices(ctx)
 	if err != nil {
@@ -326,6 +343,9 @@ func (c *Client) reconcile(ctx context.Context, handle func(context.Context, Mes
 		// SMS and voice discovery fail independently; neither interface can suppress the other.
 		if err := c.reconcileMessages(ctx, device, handle); err != nil {
 			c.log.Warn("SMS reconciliation deferred", "modem", device.Path, "error", err)
+		}
+		if !calls {
+			continue
 		}
 		if err := c.reconcileCalls(ctx, device, handle); err != nil {
 			c.log.Warn("call reconciliation deferred", "modem", device.Path, "error", err)
