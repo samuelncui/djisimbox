@@ -140,8 +140,11 @@ func TestRoute(t *testing.T) {
 	path := Path{Transport: 2, Card: 3}
 
 	// The route stays up until Close stops the bridge with SIGTERM.
-	route, err := path.StartRoute(context.Background(), RunADB)
+	route, err := path.StartRoute()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := route.Wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if closed(route.done) {
@@ -161,7 +164,10 @@ func TestRoute(t *testing.T) {
 
 	// A bridge that fails is reported with its last output line.
 	t.Setenv("FAKE_ROUTE", "fail")
-	if _, err := path.StartRoute(context.Background(), RunADB); err == nil || !strings.Contains(err.Error(), "pcm_open() failed") {
+	if route, err = path.StartRoute(); err != nil {
+		t.Fatal(err)
+	}
+	if err := route.Wait(context.Background()); err == nil || !strings.Contains(err.Error(), "pcm_open() failed") {
 		t.Fatalf("got %v", err)
 	}
 

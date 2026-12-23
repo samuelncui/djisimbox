@@ -158,10 +158,10 @@ type Route struct {
 	err  error
 }
 
-// StartRoute starts routing call audio inside the modem to its sound card and
-// waits until the route is active. Call it after the call connects; the card can
-// stay silent if routing starts earlier. The route lasts until Close.
-func (p Path) StartRoute(ctx context.Context, adb ADB) (*Route, error) {
+// StartRoute starts routing call audio inside the modem to its sound card. Call it
+// after the call connects; the card can stay silent if routing starts earlier. Wait
+// tells when the card can be used. The route lasts until Close, also when Wait fails.
+func (p Path) StartRoute() (*Route, error) {
 	r := &Route{transport: strconv.Itoa(p.Transport), ready: make(chan struct{}), done: make(chan struct{})}
 	r.cmd = exec.Command("adb", "-t", r.transport, "shell", bridge, "--voice-route-session")
 	out, err := r.cmd.StdoutPipe()
@@ -173,22 +173,23 @@ func (p Path) StartRoute(ctx context.Context, adb ADB) (*Route, error) {
 		return nil, fmt.Errorf("start audio route: %w", err)
 	}
 	go r.watch(out)
+	return r, nil
+}
 
+// Wait returns once the route is active, or reports why it is not.
+func (r *Route) Wait(ctx context.Context) error {
 	timer := time.NewTimer(routeTimeout)
 	defer timer.Stop()
 	select {
 	case <-r.ready:
-		return r, nil
+		return nil
 	case <-r.done:
-		return nil, fmt.Errorf("audio route failed: %v: %s", r.err, r.last)
+		return fmt.Errorf("audio route failed: %v: %s", r.err, r.last)
 	case <-timer.C:
-		err = errors.New("audio route did not start")
+		return errors.New("audio route did not start")
 	case <-ctx.Done():
-		err = ctx.Err()
+		return ctx.Err()
 	}
-	stop, cancel := context.WithTimeout(context.Background(), adbTimeout)
-	defer cancel()
-	return nil, errors.Join(err, r.Close(stop, adb))
 }
 
 // watch follows the bridge's output until it exits.

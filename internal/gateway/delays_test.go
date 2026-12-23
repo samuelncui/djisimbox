@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,7 +87,7 @@ type slowAudio struct {
 	line slowLine
 }
 
-func (a slowAudio) Open(context.Context, voice.Path) (Line, error) { return a.line, nil }
+func (a slowAudio) Open(context.Context, voice.Path, func()) (Line, error) { return a.line, nil }
 
 func TestBothCallsEndWhileTheRoutingTurnsOff(t *testing.T) {
 	h := newHarness(t)
@@ -104,6 +106,71 @@ func TestBothCallsEndWhileTheRoutingTurnsOff(t *testing.T) {
 	h.waitFor("both calls ended", func() bool { sim, tg := h.ended(); return sim == 1 && tg == 1 })
 	close(line.release)
 	<-done
+}
+
+// cardAudio opens the line the way the service does.
+type cardAudio struct {
+	*fakeAudio
+	cards SoundCards
+}
+
+func (a cardAudio) Open(ctx context.Context, path voice.Path, end func()) (Line, error) {
+	return a.cards.Open(ctx, path, end)
+}
+
+// silentRoute is an adb whose route session never becomes active and runs until told to stop,
+// or until the test's directory is gone.
+const silentRoute = `#!/bin/sh
+dir=$(dirname "$0")
+touch "$dir/started"
+while [ -e "$dir/started" ] && [ ! -e "$dir/stop" ]; do sleep 0.02; done
+`
+
+func TestBothCallsEndBeforeAFailedRouteIsCleanedUp(t *testing.T) {
+	number := "+6591234567"
+	for name, j := range map[string]job{
+		"incoming": {ring: &Ring{User: user, Notice: 1, Call: modem.Message{Modem: modemPath, Path: callPath, Sender: number}}},
+		"outgoing": {dial: &dial{user: user, number: number}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.tg.answer, h.modem.dialTo = newFakePeer(t), modem.CallActive
+			if j.dial != nil {
+				j.dial.route = h.gw.cfg.Routes[0]
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "adb"), []byte(silentRoute), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			// The first thing the cleanup does is ask the modem to stop the route.
+			var cleanups, sim, tg int
+			h.gw.audio = cardAudio{h.audio, SoundCards{ADB: func(context.Context, ...string) ([]byte, error) {
+				cleanups++
+				sim, tg = h.ended()
+				return nil, os.WriteFile(filepath.Join(dir, "stop"), nil, 0o600)
+			}}}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.gw.handle(context.Background(), j)
+			}()
+
+			// The user gives up while the route is starting.
+			h.waitFor("the route to start", func() bool { _, err := os.Stat(filepath.Join(dir, "started")); return err == nil })
+			if !h.gw.hangUp(user) {
+				t.Fatal("no call to hang up")
+			}
+			<-done
+			if cleanups != 1 || sim != 1 || tg != 1 {
+				t.Fatalf("%d cleanups; by then the SIM call was hung up %d times and Telegram %d times", cleanups, sim, tg)
+			}
+			if sim, tg := h.ended(); sim != 1 || tg != 1 {
+				t.Fatalf("in the end, the SIM call was hung up %d times and Telegram %d times", sim, tg)
+			}
+		})
+	}
 }
 
 func TestTheDurationLeavesOutTheCleanup(t *testing.T) {

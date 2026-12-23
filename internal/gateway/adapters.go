@@ -182,19 +182,18 @@ func (s SoundCards) Pair(ctx context.Context, sysfs string) (voice.Path, error) 
 }
 
 // Open starts a fresh audio route for this call and the card's capture and playback.
-func (s SoundCards) Open(ctx context.Context, path voice.Path) (Line, error) {
-	route, err := path.StartRoute(ctx, s.ADB)
+func (s SoundCards) Open(ctx context.Context, path voice.Path, end func()) (Line, error) {
+	route, err := path.StartRoute()
 	if err != nil {
 		return nil, err
 	}
+
+	// Both sides are hung up before the cleanup, which still ends before the next call: it
+	// would stop that call's route as well.
 	l := &line{route: route, adb: s.ADB}
-	if l.in, l.capture, err = path.Capture(ctx); err != nil {
-		_ = l.Close()
-		return nil, err
-	}
-	if l.out, l.playback, err = path.Playback(ctx); err != nil {
-		_ = l.Close()
-		return nil, err
+	if err := l.start(ctx, path); err != nil {
+		end()
+		return nil, errors.Join(err, l.Close())
 	}
 	return l, nil
 }
@@ -209,6 +208,18 @@ type line struct {
 	buf      []byte
 	once     sync.Once
 	err      error
+}
+
+// start waits for the route, then starts capture and playback.
+func (l *line) start(ctx context.Context, path voice.Path) (err error) {
+	if err = l.route.Wait(ctx); err != nil {
+		return err
+	}
+	if l.in, l.capture, err = path.Capture(ctx); err != nil {
+		return err
+	}
+	l.out, l.playback, err = path.Playback(ctx)
+	return err
 }
 
 func (l *line) Read(frame []int16) error {

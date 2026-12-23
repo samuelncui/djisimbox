@@ -78,8 +78,9 @@ type Audio interface {
 	// Prepare loads the voice runtime into the modem when it lacks it and reports whether it did.
 	Prepare(ctx context.Context, sysfs string) (bool, error)
 	Pair(ctx context.Context, sysfs string) (voice.Path, error)
-	// Open starts audio routing for a connected call and returns its PCM line.
-	Open(ctx context.Context, path voice.Path) (Line, error)
+	// Open starts audio routing for a connected call and returns its PCM line. When it fails, it
+	// calls end to hang up both calls before it cleans up, which can take many seconds.
+	Open(ctx context.Context, path voice.Path, end func()) (Line, error)
 }
 
 // Line is a connected call's audio: 8 kHz mono PCM in frames of voice.FrameSamples.
@@ -446,7 +447,7 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	}
 
 	// Carry the conversation.
-	line, err := g.audio.Open(ctx, path)
+	line, err := g.audio.Open(ctx, path, end)
 	if err != nil {
 		g.log.Warn("call audio failed", "modem", device.Path, "error", err)
 		return
@@ -592,7 +593,7 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 	}
 
 	// Carry the conversation.
-	line, err := g.audio.Open(ctx, path)
+	line, err := g.audio.Open(ctx, path, end)
 	if err != nil {
 		g.log.Warn("call audio failed", "modem", call.Modem, "error", err)
 		return 0, telegram.Failed

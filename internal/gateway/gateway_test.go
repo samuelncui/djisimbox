@@ -275,7 +275,7 @@ func (a *fakeAudio) Pair(context.Context, string) (voice.Path, error) {
 	return voice.Path{Transport: 2, Card: 3}, a.pairErr
 }
 
-func (a *fakeAudio) Open(context.Context, voice.Path) (Line, error) { return a.line, nil }
+func (a *fakeAudio) Open(context.Context, voice.Path, func()) (Line, error) { return a.line, nil }
 
 // fakeLine plays a tone at real-time pace and measures what it is given.
 type fakeLine struct {
