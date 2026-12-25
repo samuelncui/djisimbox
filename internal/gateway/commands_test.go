@@ -415,3 +415,57 @@ func TestCommandsAskForWhatIsMissing(t *testing.T) {
 		t.Fatalf("prompts %q, reply %q", prompts, h.tg.records())
 	}
 }
+
+func TestSIMKeptOutOfPhoneCalls(t *testing.T) {
+	off := false
+	h := newHarness(t)
+	h.gw.cfg.Routes[1].Calls = &off
+	h.modem.dialTo = modem.CallTerminated
+	notice := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "work", Number: "+6591234567", ObservedAt: "10:00"})
+
+	// Its calls are left ringing and do not ring Telegram; an older caller is not called back instead.
+	ring := Ring{User: user, Label: "work", NoticeOnly: true,
+		Call: modem.Message{Modem: modemB, Path: callPath, Sender: "+6591234567", SIMID: iccidB}}
+	h.gw.remember(Ring{User: user, Call: modem.Message{Sender: "+6590000001", SIMID: iccidA}})
+	h.gw.Incoming(ring)
+	if h.callBack() { // This starts the call loop.
+		t.Fatal("called back")
+	}
+	h.waitFor("the loop to be idle", func() bool { return !h.gw.busy() })
+	h.gw.Incoming(ring)
+
+	// No way of asking dials from it; each says why.
+	h.message(user, "/call @work +6591234567")
+	h.message(user, "/call @work")
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "/call", Replied: notice})
+	h.gw.Message(context.Background(), telegram.Incoming{From: 42, Contact: "+6591234567"})
+	h.waitFor("replies", func() bool { return len(h.tg.records()) == 5 }) // The first answers the call-back.
+	if joined := strings.Join(h.tg.records(), "\n"); strings.Count(joined, "Phone calls are off for this SIM.") != 4 {
+		t.Fatalf("replies:\n%s", joined)
+	}
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: telegram.ActionCall, Message: notice})
+	h.waitFor("answer", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
+	if _, _, answers, _ := h.tg.shown(); !strings.Contains(answers[0], "Phone calls are off for this SIM.") {
+		t.Fatalf("answer %q", answers)
+	}
+
+	// Only a user with another SIM is told how to call.
+	other, only := h.gw.help(h.gw.routesFor(user)), h.gw.help(h.gw.routesFor(42))
+	if !strings.Contains(other, "/call") || strings.Contains(only, "/call") || !strings.Contains(only, "/sms") {
+		t.Fatalf("help for two SIMs:\n%s\nfor this one:\n%s", other, only)
+	}
+
+	// SMS go out from it as before.
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "Call you later", Replied: notice})
+	h.waitFor("sms", func() bool { _, _, sent := h.modem.snapshot(); return len(sent) == 1 })
+	dialed, _, sent := h.modem.snapshot()
+	if accepts, hangups := h.modem.counts(); accepts != 0 || hangups != 0 || len(dialed) != 0 ||
+		sent[0] != string(modemB)+" +6591234567 Call you later" {
+		t.Fatalf("accepts %d, hangups %d, dialed %q, sms %q", accepts, hangups, dialed, sent)
+	}
+	select {
+	case <-h.tg.rang:
+		t.Fatal("Telegram rang")
+	default:
+	}
+}

@@ -15,6 +15,9 @@ routes:
     # The SIM's phone number, for SIMs that do not report their own; without either,
     # notifications show the last digits of the ICCID.
     # number: "+6581234567"
+    # Keep this SIM out of phone calls: incoming calls get only the text notice and ring on
+    # until they end by themselves, and nobody can call out from it. SMS are not affected.
+    # calls: false
     # The people the bot sends this SIM's notifications to, by Telegram user ID (groups
     # and channels are not supported). They can also use the bot's commands and buttons.
     recipients:

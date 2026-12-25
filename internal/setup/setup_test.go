@@ -331,6 +331,15 @@ func TestRerunKeepsEverything(t *testing.T) {
 	if h.account.logins != 1 || h.creds[1] != h.creds[0] {
 		t.Errorf("rerun logged in again (%d) or changed API settings", h.account.logins)
 	}
+
+	// A SIM kept out of phone calls by hand stays so.
+	if err := os.WriteFile(h.configPath(), []byte(strings.Replace(before, "    recipients:", "    calls: false\n    recipients:", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.mustRun("\n\n\n", Options{})
+	if route, _ := h.load().Route(iccidA); !route.CallsOff() {
+		t.Errorf("calls turned on by a rerun:\n%s", h.read(h.configPath()))
+	}
 }
 
 func TestChangeRecipients(t *testing.T) {

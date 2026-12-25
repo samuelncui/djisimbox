@@ -346,3 +346,42 @@ func TestIncomingCallGoesToTheGatewayOnce(t *testing.T) {
 		t.Fatal("an SMS rang")
 	}
 }
+
+// keyboardSender keeps the buttons of each message.
+type keyboardSender chan telegram.Keyboard
+
+func (s keyboardSender) Send(_ context.Context, _, _ string, keyboard telegram.Keyboard) (int64, error) {
+	s <- keyboard
+	return 1, nil
+}
+
+func TestSIMKeptOutOfPhoneCallsGetsOnlyTheNotice(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		w, _ := fixture(t, 10)
+		calls, sender := &recordingCalls{}, make(keyboardSender, 1)
+		w.calls, w.sender = calls, sender
+		on := !off
+		w.config.Routes[0].Calls = &on
+		if err := w.accept(context.Background(), modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
+			Sender: "+6591234567", Timestamp: "2026-10-22T12:00:00+08:00"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(calls.rings) != 1 || calls.rings[0].NoticeOnly != off {
+			t.Fatalf("calls off %t: rings = %+v", off, calls.rings)
+		}
+
+		// The notice offers to call back only when the SIM can, and always to reply by SMS.
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- w.deliver(ctx) }()
+		keyboard := <-sender
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		row := keyboard[0]
+		if off && (len(row) != 1 || row[0].Data != telegram.ActionSMS) || !off && (len(row) != 2 || row[0].Data != telegram.ActionCall) {
+			t.Fatalf("calls off %t: buttons %+v", off, row)
+		}
+	}
+}

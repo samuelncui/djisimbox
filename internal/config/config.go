@@ -70,6 +70,9 @@ type Route struct {
 	Name       string   `yaml:"name,omitempty"`
 	Number     string   `yaml:"number,omitempty"`
 	Recipients []string `yaml:"recipients"`
+	// Calls set to false keeps the SIM out of phone calls: an incoming call gets only its
+	// text notice, and nobody can call out from the SIM. Omitted means true.
+	Calls *bool `yaml:"calls,omitempty"`
 
 	// shared is set when another route has the same name.
 	shared bool
@@ -85,6 +88,9 @@ func (r Route) Label(language, ownNumber string) string {
 	}
 	return label
 }
+
+// CallsOff reports whether the SIM is kept out of phone calls.
+func (r Route) CallsOff() bool { return r.Calls != nil && !*r.Calls }
 
 type secrets struct {
 	Telegram struct {

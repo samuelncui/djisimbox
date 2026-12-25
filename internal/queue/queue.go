@@ -44,9 +44,11 @@ type Recipient struct {
 type Delivery struct {
 	ID        int64
 	MessageID int64
-	ChatID    string
-	Text      string
-	Attempts  int
+	// SIMID is the SIM the notification came from.
+	SIMID    string
+	ChatID   string
+	Text     string
+	Attempts int
 }
 
 // Stats reports active notifications, pending/failed chunks, quarantined notices, and a logical byte budget.
@@ -196,7 +198,7 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 			nextID++
 			r.tasks = append(r.tasks, &task{
 				value: Delivery{
-					ID: nextID, MessageID: existing.id, ChatID: recipient.ChatID, Text: part,
+					ID: nextID, MessageID: existing.id, SIMID: existing.value.SIMID, ChatID: recipient.ChatID, Text: part,
 				},
 				route: r, nextAt: now,
 			})

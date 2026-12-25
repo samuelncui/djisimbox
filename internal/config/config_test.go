@@ -622,3 +622,20 @@ func TestLabelTellsSIMsApart(t *testing.T) {
 		t.Fatalf("labels = %q, want %q", labels, want)
 	}
 }
+
+func TestCallsPerSIM(t *testing.T) {
+	const document = "version: 2\nroutes:\n  - iccid: \"89000000000000000001\"\n    recipients: [\"123456789\"]\n"
+	credentials := []byte("telegram:\n  bot_token: \"123456789:synthetic_test_token_0123456789\"\n")
+	for setting, off := range map[string]bool{"": false, "    calls: true\n": false, "    calls: false\n": true} {
+		cfg, err := Parse([]byte(document+setting), credentials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Routes[0].CallsOff(); got != off {
+			t.Errorf("%q: calls off = %t", setting, got)
+		}
+	}
+	if _, err := Parse([]byte(document+"    calls: never\n"), credentials); err == nil {
+		t.Error("a word was accepted for calls")
+	}
+}

@@ -33,7 +33,7 @@ var (
 
 // words holds the gateway's replies for one language.
 type words struct {
-	busy, noCall, noPhone, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
+	busy, noCall, noPhone, callsOff, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
 	// Why an SMS or a SIM is not usable now.
 	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
@@ -60,6 +60,7 @@ var replies = map[string]words{
 		busy:          "正在通话中，请稍后再试。",
 		noCall:        "当前没有进行中的通话。",
 		noPhone:       "没有设置电话功能。",
+		callsOff:      "这张卡设置为不打电话。要用别的卡，在 /call 后加 @卡名或 ICCID 尾号。",
 		unknownSIM:    "找不到这张卡：%s",
 		sharedName:    "有几张卡都叫 %s，分不清是哪张。请重新发命令，在后面加 @ 和 ICCID 末尾至少四位。",
 		badNumber:     "号码无效：%s",
@@ -103,6 +104,7 @@ var replies = map[string]words{
 		busy:          "A call is in progress. Try again later.",
 		noCall:        "No call is in progress.",
 		noPhone:       "Phone calls are not set up.",
+		callsOff:      "Phone calls are off for this SIM. To use another one, add @name or the ICCID's last digits after /call.",
 		unknownSIM:    "No such SIM: %s",
 		sharedName:    "Several SIMs are named %s. Send the command again with @ and the last four or more characters of the ICCID.",
 		badNumber:     "Not a phone number: %s",
@@ -145,11 +147,12 @@ func (g *Gateway) words() words {
 	return replies[config.LanguageChinese]
 }
 
-// help lists what the user can do; the call part only when phone calls are set up.
-func (g *Gateway) help() string {
+// help lists what a user with these routes can do; the call part only when phone calls are
+// set up and go through one of their SIMs.
+func (g *Gateway) help(routes []config.Route) string {
 	w := g.words()
 	parts := []string{w.helpTitle, w.helpSMS}
-	if g.phone != nil {
+	if g.phone != nil && slices.ContainsFunc(routes, func(r config.Route) bool { return !r.CallsOff() }) {
 		parts = append(parts, w.helpCalls)
 	}
 	return strings.Join(append(parts, w.helpSIMs), "\n")
@@ -372,6 +375,8 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			g.smsCommand(ctx, from, route, args)
 		case g.phone == nil:
 			g.later(ctx, from, g.words().noPhone)
+		case route.CallsOff():
+			g.later(ctx, from, g.words().callsOff)
 		case args == "":
 			// Ask for the number, so the command menu's /call works on its own.
 			g.tasks.Go(func() {
@@ -394,7 +399,7 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			g.requestDial(ctx, from, routes[0], compact)
 			return
 		}
-		g.later(ctx, from, g.help())
+		g.later(ctx, from, g.help(routes))
 	}
 }
 
@@ -426,6 +431,9 @@ func (g *Gateway) requestDial(ctx context.Context, user int64, route config.Rout
 func (g *Gateway) dial(user int64, route config.Route, number string) string {
 	if g.phone == nil {
 		return g.words().noPhone
+	}
+	if route.CallsOff() {
+		return g.words().callsOff
 	}
 	number = normalize(number)
 	if !dialable.MatchString(number) {

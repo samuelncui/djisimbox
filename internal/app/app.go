@@ -175,8 +175,11 @@ func (w *worker) deliver(ctx context.Context) error {
 				continue
 			}
 
+			// Offer to call back only from a SIM that phone calls go through.
+			route, _ := w.config.Route(delivery.SIMID)
+			keyboard := telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil && !route.CallsOff())
+
 			// Pace subsequent requests from the completed attempt, including failed sends.
-			keyboard := telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil)
 			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text, keyboard)
 			if ctx.Err() != nil {
 				return nil
@@ -234,7 +237,7 @@ func (w *worker) deliver(ctx context.Context) error {
 }
 
 // forwardCall hands a new incoming call to the gateway, which rings the route's first
-// recipient.
+// recipient unless the SIM is kept out of phone calls.
 func (w *worker) forwardCall(message modem.Message, route config.Route, label string, notice int64) {
 	if w.calls == nil || message.Kind != modem.IncomingCall {
 		return
@@ -243,7 +246,7 @@ func (w *worker) forwardCall(message modem.Message, route config.Route, label st
 	if err != nil {
 		return
 	}
-	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice})
+	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice, NoticeOnly: route.CallsOff()})
 }
 
 // NoticeSent reports whether a queued notice was delivered: complete, or already released.

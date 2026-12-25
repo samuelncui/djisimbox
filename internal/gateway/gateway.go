@@ -99,6 +99,8 @@ type Ring struct {
 	Label string
 	// Notice is the queue ID of the text notice, sent before the Telegram call rings.
 	Notice int64
+	// NoticeOnly leaves the call to its text notice: the SIM is kept out of phone calls.
+	NoticeOnly bool
 }
 
 // Callback is a Telegram call a recipient placed to the gateway account.
@@ -191,20 +193,24 @@ func (g *Gateway) submit(j job) bool {
 }
 
 // Incoming hands over a ringing SIM call. While another call is in progress it is
-// left to the text notice alone, and its caller can still be called back.
+// left to the text notice alone, and its caller can still be called back. A NoticeOnly
+// call is never touched: it rings until the caller or the network ends it.
 func (g *Gateway) Incoming(ring Ring) {
 	g.remember(ring)
+	if ring.NoticeOnly {
+		return
+	}
 	if !g.submit(job{ring: &ring}) {
 		g.log.Info("call arrived during another call; text notice only", "modem", ring.Call.Modem)
 	}
 }
 
-// remember keeps the recipient's last caller for call-back. A call without a number
-// leaves nothing to call back, rather than an older caller.
+// remember keeps the recipient's last caller for call-back. A call that cannot be called
+// back, without a number or NoticeOnly, leaves nothing to call back, rather than an older caller.
 func (g *Gateway) remember(ring Ring) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if ring.Call.Sender == "" {
+	if ring.Call.Sender == "" || ring.NoticeOnly {
 		delete(g.callers, ring.User)
 		return
 	}

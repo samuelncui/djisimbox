@@ -34,6 +34,16 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 
 With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last four or more characters of its ICCID right after the command, for example `/call @Work SIM +6591234567` or `/sms @5678 +6591234567`. Any other message gets the list of commands.
 
+## Keep a SIM out of phone calls
+
+For example a roaming SIM, whose calls cost extra. Add `calls: false` under its `iccid` in `/etc/djisimbox/config.yaml`, then [check and restart](operations.md#change-recipients-or-add-a-sim):
+
+- An incoming call gets only the bot's text notice. djisimbox neither answers nor hangs up, so the call rings until the caller gives up or the network ends it.
+- Nobody can call out from the SIM, its notices have no Call back button, and calling the phone-call account does not call back its callers.
+- SMS work as before.
+
+Running the guide again keeps this setting. When this SIM is the first one you receive, a bare number, a shared contact and `/call` without `@` are refused: use `/call @` and another SIM, or move this SIM further down in the configuration.
+
 ## Limits
 
 - One call at a time, the most a Telegram account can hold. Another incoming call during a call gets only its text notice.
