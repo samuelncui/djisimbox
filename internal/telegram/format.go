@@ -14,9 +14,21 @@ const MaxTextUnits = 4096
 
 const maxHeaderFieldUnits = 256
 
+// maxPartUnits leaves room in every part of an SMS for the line AddTime may add.
+const maxPartUnits = MaxTextUnits - maxHeaderFieldUnits - 16
+
+// lateAfter is how far a notice's time may be from the moment it is sent before it states
+// its time; Telegram itself shows when the message was sent.
+const lateAfter = 5 * time.Minute
+
+// arrow separates the other party from the SIM in a notice's first line.
+const arrow = " → "
+
 // wording holds the fixed notification text for one language.
 type wording struct {
-	sms, call, mms, from, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, iccidEnding string
+	call, mms, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, iccidEnding string
+	// from precedes the number in notices of v0.2.0 and older, which can still be replied to.
+	from string
 	// Call records after the phone gateway handled a call.
 	record, incoming, outgoing, number, result, answered, missed, declined, failed string
 	// Buttons and the messages that carry them.
@@ -27,7 +39,7 @@ type wording struct {
 
 // wordings is keyed by the configuration language; Chinese is the default.
 var wordings = map[string]wording{
-	"zh-CN": {sms: "短信通知", call: "来电通知", mms: "彩信通知", from: "号码: ", time: "时间: ",
+	"zh-CN": {call: "来电", mms: "彩信", from: "号码: ", time: "时间: ",
 		unknownNumber: "未知号码", subject: "主题: ", unreadable: "（无法显示）", size: "大小: ", expiry: "有效期至: ",
 		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
 		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
@@ -36,7 +48,7 @@ var wordings = map[string]wording{
 		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
 		callPrompt: "打电话", callAsk: "直接回复这条消息，写下要拨的号码，或分享一个联系人。",
 		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。"},
-	"en": {sms: "SMS", call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
+	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
 		iccidEnding:   "ICCID ending ",
@@ -74,28 +86,25 @@ func SIMLabel(language, name, ownNumber, iccid string) string {
 
 // Message contains display metadata and an unmodified SMS body.
 type Message struct {
-	Language  string
-	Label     string
-	Sender    string
-	Timestamp string
-	Text      string
+	Language string
+	Label    string
+	Sender   string
+	Text     string
 }
 
 // Call contains observed incoming-call metadata for a text notification.
 type Call struct {
-	Language   string
-	Label      string
-	Number     string
-	ObservedAt string
+	Language string
+	Label    string
+	Number   string
 }
 
 // MMS contains an MMS notification's metadata; the carrier keeps the content.
 type MMS struct {
-	Language  string
-	Label     string
-	Sender    string
-	Timestamp string
-	Subject   string
+	Language string
+	Label    string
+	Sender   string
+	Subject  string
 	// SubjectUndisplayable marks a subject that arrived in a charset the program cannot decode.
 	SubjectUndisplayable bool
 	Size                 int64
@@ -104,14 +113,14 @@ type MMS struct {
 
 // FormatMMS renders one bounded notification, preserving unknown optional metadata as absent.
 func FormatMMS(mms MMS) string {
-	// Share the SMS metadata layout, then list what the notification says about the stored content.
+	// List under the header what the notification says about the stored content.
 	w := wordingFor(mms.Language)
 	subject := headerValue(mms.Subject)
 	if mms.SubjectUndisplayable {
 		subject = w.unreadable
 	}
 	var text strings.Builder
-	text.WriteString(formatHeader(w, w.mms, mms.Label, mms.Sender, mms.Timestamp))
+	text.WriteString(formatHeader(w, w.mms+" ", mms.Label, mms.Sender))
 	text.WriteByte('\n')
 	for _, field := range []struct{ name, value string }{
 		{w.subject, subject},
@@ -195,26 +204,18 @@ func clock(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", seconds/60, seconds%60)
 }
 
-// FormatCall renders one bounded notification, preserving unknown optional metadata as absent.
+// FormatCall renders the one-line notice of an incoming call.
 func FormatCall(call Call) string {
-	// A missing caller number must remain explicit after metadata normalization.
 	w := wordingFor(call.Language)
-	number := headerValue(call.Number)
-	if number == "" {
-		number = w.unknownNumber
-	}
-
-	// Share the SMS metadata layout, bounded to fit one Telegram message.
-	return formatHeader(w, w.call, call.Label, number, call.ObservedAt)
+	return formatHeader(w, w.call+" ", call.Label, call.Number)
 }
 
 // Format prepends one readable header and splits text at UTF-8 rune boundaries.
 // Joining all returned parts reproduces the header and complete original SMS body.
-// Metadata is bounded and kept on single lines; absent fields stay absent.
+// Metadata is bounded and kept on that one line.
 func Format(message Message) []string {
-	// Share the call metadata layout and separate it from the unmodified SMS body.
-	w := wordingFor(message.Language)
-	text := formatHeader(w, w.sms, message.Label, message.Sender, message.Timestamp) + "\n\n" + message.Text
+	// Separate the header from the unmodified SMS body.
+	text := formatHeader(wordingFor(message.Language), "", message.Label, message.Sender) + "\n\n" + message.Text
 
 	// Slice the original bytes at rune boundaries; no body bytes are inserted or removed.
 	var parts []string
@@ -224,7 +225,7 @@ func Format(message Message) []string {
 		if value > 0xffff {
 			size = 2
 		}
-		if units+size > MaxTextUnits {
+		if units+size > maxPartUnits {
 			parts = append(parts, text[start:offset])
 			start, units = offset, 0
 		}
@@ -233,22 +234,45 @@ func Format(message Message) []string {
 	return append(parts, text[start:])
 }
 
-func formatHeader(w wording, title, label, number, timestamp string) string {
-	// Keep metadata in the same order, with one bounded line per observed field.
-	var header strings.Builder
-	header.WriteString(title)
-	for _, field := range []struct{ name, value string }{
-		{"SIM: ", label},
-		{w.from, number},
-		{w.time, timestamp},
-	} {
-		if value := headerValue(field.value); value != "" {
-			header.WriteByte('\n')
-			header.WriteString(field.name)
-			header.WriteString(value)
-		}
+// formatHeader renders a notice's first line, which ParseHeader reads back: the other party,
+// said to be unknown when there is none, and the SIM. An SMS has no title.
+func formatHeader(w wording, title, label, number string) string {
+	// An MMS names its sender in any characters, so an arrow there must not pass for ours,
+	// nor its replacement for a separator inside a number.
+	number = strings.ReplaceAll(headerValue(number), "→", ">")
+	if number == "" {
+		number = w.unknownNumber
 	}
-	return header.String()
+	header := title + number
+	if label = headerValue(label); label != "" {
+		header += arrow + label
+	}
+	return header
+}
+
+// AddTime puts a notice's time under its first line when now is not close to it, as for an
+// SMS that waited for the network or arrived while the box was off. timestamp is RFC 3339;
+// an unknown time stays absent, and one that cannot be read is shown as it is.
+func AddTime(language, notice, timestamp string, now time.Time) string {
+	// A box without a clock battery can also run slow after a start, so either side counts.
+	shown := headerValue(timestamp)
+	if at, err := time.Parse(time.RFC3339, timestamp); err == nil {
+		if now.Sub(at).Abs() < lateAfter {
+			return notice
+		}
+		shown = at.Format("2006-01-02 15:04 -07:00")
+	}
+	if shown == "" {
+		return notice
+	}
+
+	// Keep the rest of the notice as it is.
+	header, rest, more := strings.Cut(notice, "\n")
+	header += "\n" + wordingFor(language).time + shown
+	if more {
+		header += "\n" + rest
+	}
+	return header
 }
 
 // Data of the buttons the gateway puts under its messages.
@@ -352,8 +376,10 @@ type Header struct {
 }
 
 // ParseHeader reads the SIM and number back from a notice, call record or prompt
-// this package formatted, in either language. Only the lines before the first blank
-// line are read, so an SMS body cannot pass for a header.
+// this package formatted, in either language. A notice says both in its first line; in
+// the others, and in notices of v0.2.0 and older, only the lines before the first blank
+// line are read. So an SMS body cannot pass for a header, except where a very long SMS goes
+// on in another message.
 func ParseHeader(text string) Header {
 	var header Header
 	first := true
@@ -364,6 +390,9 @@ func ParseHeader(text string) Header {
 		}
 		if first {
 			first = false
+			if party, label, ok := strings.Cut(line, arrow); ok {
+				return Header{SIM: label, Number: partyNumber(party)}
+			}
 			header.Ask = asks(line)
 			continue
 		}
@@ -376,8 +405,8 @@ func ParseHeader(text string) Header {
 			if !ok {
 				value, ok = strings.CutPrefix(line, w.number)
 			}
-			if ok && header.Number == "" && !isUnknownNumber(value) {
-				header.Number = value
+			if ok && header.Number == "" {
+				header.Number = knownNumber(value)
 			}
 		}
 	}
@@ -385,6 +414,19 @@ func ParseHeader(text string) Header {
 		header.Ask = AskNothing // A prompt that names its number asks for the text.
 	}
 	return header
+}
+
+// partyNumber is the number before the arrow in a notice's first line, without the title;
+// empty when the notice says that it is unknown.
+func partyNumber(party string) string {
+	for _, w := range wordings {
+		for _, title := range [...]string{w.call, w.mms} {
+			if number, ok := strings.CutPrefix(party, title+" "); ok {
+				return knownNumber(number)
+			}
+		}
+	}
+	return knownNumber(party)
 }
 
 // asks tells a number prompt by its title line.
@@ -400,13 +442,14 @@ func asks(title string) Ask {
 	return AskNothing
 }
 
-func isUnknownNumber(value string) bool {
+// knownNumber is value, or empty when it only says that the number is unknown.
+func knownNumber(value string) string {
 	for _, w := range wordings {
 		if value == w.unknownNumber {
-			return true
+			return ""
 		}
 	}
-	return false
+	return value
 }
 
 func headerValue(value string) string {

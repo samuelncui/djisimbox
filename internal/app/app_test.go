@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,7 +102,7 @@ func TestSourceStaysUntilAllAcknowledgmentsAndReleaseCanRetry(t *testing.T) {
 	if len(ready) != 1 {
 		t.Fatal("delivery missing")
 	}
-	if ready[0].Text != "短信通知\nSIM: 测试 SIM\n号码: +1234\n\n中文 😀" {
+	if ready[0].Text != "+1234 → 测试 SIM\n\n中文 😀" {
 		t.Fatal("Unicode delivery changed")
 	}
 
@@ -131,8 +132,8 @@ func TestUnnamedRouteLabelsWithOwnNumberOrICCIDSuffix(t *testing.T) {
 	cases := []struct {
 		name, ownNumber, want string
 	}{
-		{"own number", "+8613800000001", "短信通知\nSIM: +8613800000001\n号码: +1234\n\nhello"},
-		{"unknown number", "", "短信通知\nSIM: ICCID 尾号 0001\n号码: +1234\n\nhello"},
+		{"own number", "+8613800000001", "+1234 → +8613800000001\n\nhello"},
+		{"unknown number", "", "+1234 → ICCID 尾号 0001\n\nhello"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,7 +160,7 @@ func TestMMSNotificationUsesSMSLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 1, nil)
-	want := "彩信通知\nSIM: 测试 SIM\n号码: 10690000000\n时间: 2026-01-07T12:00:00+08\n\n" +
+	want := "彩信 10690000000 → 测试 SIM\n\n" +
 		"大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。"
 	if len(ready) != 1 || ready[0].Text != want || inbox.deletes != 0 {
 		t.Fatalf("unexpected MMS notification: %+v deletes=%d", ready, inbox.deletes)
@@ -226,7 +227,7 @@ func TestIncomingCallUsesSIMRouteAndAcknowledgmentLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 10, nil)
-	want := "来电通知\nSIM: 测试 SIM\n号码: +1234\n时间: 2026-10-22T12:00:00+08:00"
+	want := "来电 +1234 → 测试 SIM"
 	if len(ready) != 1 || ready[0].ChatID != "123" || ready[0].Text != want {
 		t.Fatalf("call notice was misrouted or formatted incorrectly: %+v", ready)
 	}
@@ -383,5 +384,70 @@ func TestSIMKeptOutOfPhoneCallsGetsOnlyTheNotice(t *testing.T) {
 		if off && (len(row) != 1 || row[0].Data != telegram.ActionSMS) || !off && (len(row) != 2 || row[0].Data != telegram.ActionCall) {
 			t.Fatalf("calls off %t: buttons %+v", off, row)
 		}
+	}
+}
+
+// noticeSender keeps the text of each message and how many buttons it has.
+type noticeSender chan notice
+
+type notice struct {
+	text    string
+	buttons int
+}
+
+func (s noticeSender) Send(_ context.Context, _, text string, keyboard telegram.Keyboard) (int64, error) {
+	sent := notice{text: text}
+	for _, row := range keyboard {
+		sent.buttons += len(row)
+	}
+	s <- sent
+	return 1, nil
+}
+
+func TestOnlyTheFirstPartActsAsANotice(t *testing.T) {
+	const header, more = "+1234 → 测试 SIM\n", "+6599999999 → 测试 SIM\nmore"
+	for _, test := range []struct {
+		name string
+		at   time.Time
+		want string
+	}{
+		{"just received", time.Now(), header + "\nbody"},
+		{"late", time.Date(2026, 10, 22, 12, 0, 0, 0, time.FixedZone("", 8*3600)), header + "时间: 2026-10-22 12:00 +08:00\n\nbody"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The rest of a long SMS may look like a notice of its own.
+			w, _ := fixture(t, 10)
+			sender := make(noticeSender, 2)
+			w.sender = sender
+			if _, _, err := w.queue.Accept(queue.Message{SourceKey: "source", SIMID: testSIM, Timestamp: test.at.Format(time.RFC3339)},
+				[]queue.Recipient{{ChatID: "123"}}, []string{header + "\nbody", more}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Both parts are sent, the second as it is and without buttons.
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- w.deliver(ctx) }()
+			first, second := <-sender, <-sender
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if first != (notice{test.want, 1}) || second != (notice{more, 0}) {
+				t.Fatalf("sent %+v, then %+v", first, second)
+			}
+		})
+	}
+}
+
+func TestNotificationTimeReachesTheQueue(t *testing.T) {
+	w, _ := fixture(t, 10)
+	const at = "2026-10-22T12:00:00+08:00"
+	if err := w.accept(context.Background(), modem.Message{SourceKey: "source", SIMID: testSIM, Sender: "+1234",
+		Timestamp: at, Text: strings.Repeat("a", 5000)}); err != nil {
+		t.Fatal(err)
+	}
+	if ready := w.queue.Due(time.Now(), 1, nil); len(ready) != 1 || ready[0].Timestamp != at || ready[0].Part != 0 {
+		t.Fatalf("delivery %+v", ready)
 	}
 }

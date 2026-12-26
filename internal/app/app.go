@@ -99,13 +99,12 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		switch message.Kind {
 		case modem.SMS:
 			parts = telegram.Format(telegram.Message{Language: language, Label: label, Sender: message.Sender,
-				Timestamp: message.Timestamp, Text: message.Text})
+				Text: message.Text})
 		case modem.IncomingCall:
-			parts = []string{telegram.FormatCall(telegram.Call{Language: language, Label: label,
-				Number: message.Sender, ObservedAt: message.Timestamp})}
+			parts = []string{telegram.FormatCall(telegram.Call{Language: language, Label: label, Number: message.Sender})}
 		case modem.MMS:
 			parts = []string{telegram.FormatMMS(telegram.MMS{Language: language, Label: label,
-				Sender: message.Sender, Timestamp: message.Timestamp, Subject: message.MMS.Subject,
+				Sender: message.Sender, Subject: message.MMS.Subject,
 				SubjectUndisplayable: message.MMS.SubjectUndisplayable,
 				Size:                 message.MMS.Size, Expiry: message.MMS.Expiry})}
 		default:
@@ -175,12 +174,17 @@ func (w *worker) deliver(ctx context.Context) error {
 				continue
 			}
 
-			// Offer to call back only from a SIM that phone calls go through.
-			route, _ := w.config.Route(delivery.SIMID)
-			keyboard := telegram.NoticeKeyboard(w.config.Language, delivery.Text, w.calls != nil && !route.CallsOff())
+			// The first part names the other party, so it alone gets buttons, to call back only from a
+			// SIM that phone calls go through. Only now is it known whether it is late enough to state its time.
+			text, keyboard := delivery.Text, telegram.Keyboard(nil)
+			if delivery.Part == 0 {
+				route, _ := w.config.Route(delivery.SIMID)
+				keyboard = telegram.NoticeKeyboard(w.config.Language, text, w.calls != nil && !route.CallsOff())
+				text = telegram.AddTime(w.config.Language, text, delivery.Timestamp, now)
+			}
 
 			// Pace subsequent requests from the completed attempt, including failed sends.
-			_, sendErr := w.sender.Send(ctx, delivery.ChatID, delivery.Text, keyboard)
+			_, sendErr := w.sender.Send(ctx, delivery.ChatID, text, keyboard)
 			if ctx.Err() != nil {
 				return nil
 			}

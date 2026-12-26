@@ -44,8 +44,11 @@ type Recipient struct {
 type Delivery struct {
 	ID        int64
 	MessageID int64
-	// SIMID is the SIM the notification came from.
-	SIMID    string
+	// SIMID is the SIM the notification came from, and Timestamp its time.
+	SIMID     string
+	Timestamp string
+	// Part counts the notification's chunks from zero.
+	Part     int
 	ChatID   string
 	Text     string
 	Attempts int
@@ -194,11 +197,12 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 	routes := make([]*route, 0, len(assigned))
 	for _, recipient := range assigned {
 		r := &route{tasks: make([]*task, 0, len(parts))}
-		for _, part := range parts {
+		for i, part := range parts {
 			nextID++
 			r.tasks = append(r.tasks, &task{
 				value: Delivery{
-					ID: nextID, MessageID: existing.id, SIMID: existing.value.SIMID, ChatID: recipient.ChatID, Text: part,
+					ID: nextID, MessageID: existing.id, SIMID: existing.value.SIMID,
+					Timestamp: existing.value.Timestamp, Part: i, ChatID: recipient.ChatID, Text: part,
 				},
 				route: r, nextAt: now,
 			})

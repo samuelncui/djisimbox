@@ -478,6 +478,9 @@ func incoming(boot string, device Device, path dbus.ObjectPath, values map[strin
 	if value, ok := values["Timestamp"]; ok {
 		_ = value.Store(&message.Timestamp)
 	}
+	if received, ok := parseSMSTime(message.Timestamp); ok {
+		message.Timestamp = received.Format(time.RFC3339) // ModemManager may shorten the UTC offset.
+	}
 
 	// Binary SMS qualify only as MMS notifications, whose MMS sender replaces the push gateway number.
 	if data, ok := values["Data"].Value().([]byte); ok && len(data) > 0 {

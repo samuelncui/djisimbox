@@ -12,7 +12,7 @@ Status: verified on an Orange Pi Zero 2W (Armbian / Debian 13) with modem firmwa
 
 ## How calls work
 
-**Incoming call.** The bot's text notice comes first, with the caller's number, the SIM and the time. Then the phone-call account calls the first person among that SIM's recipients on Telegram.
+**Incoming call.** The bot's text notice comes first, with the caller's number and the SIM. Then the phone-call account calls the first person among that SIM's recipients on Telegram.
 
 - Answer: djisimbox answers the SIM call and connects the audio.
 - Decline: the SIM call is hung up, so the caller hears it end.

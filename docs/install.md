@@ -35,16 +35,15 @@ It downloads the latest version, first turns off the DJI modem's USB network int
 3. Answer whether to set up phone calls. If yes, enter the account's `api_id` and `api_hash`, then sign in: the phone number, the login code Telegram sends to the account's app or by SMS, and the two-step verification password. They are used on the board only and not saved; the login is kept in `/var/lib/djisimbox/telegram-session.json`.
 4. For each detected SIM, shown by its phone number, choose recipients: pick numbers from the people who recently wrote to the bot, or type user IDs. If someone is missing, have them write to the bot now and enter `r` to refresh the list.
 
-You're done when it prints `Installed.` Send the SIM an SMS and the recipient gets a message from the bot, with buttons to reply:
+You're done when it prints `Installed.` Send the SIM an SMS and the recipient gets a message from the bot, with buttons to reply. The first line names the sender and the SIM that received it:
 
 ```text
-SMS
-SIM: +8613800000000
-From: 10000
-Time: 2026-01-01T12:00:00Z
+10000 → +8613800000000
 
 Test SMS
 ```
+
+When an SMS arrives late (5 minutes or more from the time it was received, for example after a network outage), the next line states the original time.
 
 ## Connect a second modem
 

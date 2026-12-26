@@ -244,7 +244,7 @@ func TestSharedContactDials(t *testing.T) {
 
 func TestReplyToNotice(t *testing.T) {
 	sms := telegram.Format(telegram.Message{Language: config.LanguageEnglish, Label: "work", Sender: "+6591234567",
-		Timestamp: "10:00", Text: "Running late?"})[0]
+		Text: "Running late?"})[0]
 	record := telegram.FormatCallRecord(telegram.CallRecord{Language: config.LanguageEnglish, Label: "+6581234567",
 		Number: "+6598765432", Outcome: telegram.Missed})
 	stale := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "old", Number: "+6591234567"})
@@ -293,7 +293,7 @@ func TestReplyToNotice(t *testing.T) {
 
 func TestNoticeButtons(t *testing.T) {
 	sms := telegram.Format(telegram.Message{Language: config.LanguageEnglish, Label: "work", Sender: "+6591234567",
-		Timestamp: "10:00", Text: "Running late?"})[0]
+		Text: "Running late?"})[0]
 
 	// Reply by SMS asks for the text; the answer to that prompt goes to the number.
 	h := newHarness(t)
@@ -421,7 +421,7 @@ func TestSIMKeptOutOfPhoneCalls(t *testing.T) {
 	h := newHarness(t)
 	h.gw.cfg.Routes[1].Calls = &off
 	h.modem.dialTo = modem.CallTerminated
-	notice := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "work", Number: "+6591234567", ObservedAt: "10:00"})
+	notice := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "work", Number: "+6591234567"})
 
 	// Its calls are left ringing and do not ring Telegram; an older caller is not called back instead.
 	ring := Ring{User: user, Label: "work", NoticeOnly: true,

@@ -134,6 +134,9 @@ func TestIncomingMMSNotification(t *testing.T) {
 	if !ready || message.Kind != MMS || message.Sender != "10690000000" || message.Text != "" {
 		t.Fatalf("ready=%t message=%+v", ready, message)
 	}
+	if message.Timestamp != "2026-01-07T12:00:00+08:00" {
+		t.Fatalf("timestamp %q is not RFC 3339", message.Timestamp)
+	}
 	if message.MMS.Size != 675840 || message.MMS.Expiry != "2026-01-10T12:00:00+08:00" ||
 		message.OwnNumber != device.OwnNumber || message.SourceKey == "" {
 		t.Fatalf("notice metadata or identity missing: %+v", message)
