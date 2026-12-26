@@ -107,6 +107,8 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 				Sender: message.Sender, Subject: message.MMS.Subject,
 				SubjectUndisplayable: message.MMS.SubjectUndisplayable,
 				Size:                 message.MMS.Size, Expiry: message.MMS.Expiry})}
+		case modem.IncompleteSMS:
+			parts = []string{telegram.FormatIncomplete(telegram.Message{Language: language, Label: label, Sender: message.Sender})}
 		default:
 			return errors.New("unsupported notification kind")
 		}
@@ -216,7 +218,10 @@ func (w *worker) deliver(ctx context.Context) error {
 				delay = failure.RetryAfter
 			}
 			when := finished.Add(delay)
-			if failure != nil && failure.RetryAfter > 0 {
+
+			// Without any answer nothing else would get through either, so everything waits, and the
+			// oldest goes first once Telegram is back.
+			if failure == nil || failure.Code == 0 || failure.RetryAfter > 0 {
 				accountNext = when
 			}
 			if err := w.queue.Retry(delivery.ID, when); err != nil {
@@ -228,7 +233,7 @@ func (w *worker) deliver(ctx context.Context) error {
 		// Idle waits are canceled immediately during service shutdown.
 		delay := time.Minute
 		if next := w.queue.NextDue(); !next.IsZero() {
-			delay = max(time.Until(next), 250*time.Millisecond)
+			delay = max(time.Until(next), time.Until(accountNext), 250*time.Millisecond)
 		}
 		timer.Reset(delay)
 		select {
@@ -258,8 +263,10 @@ func NoticeSent(pending *queue.Queue) func(int64) bool {
 	return func(id int64) bool { return pending.Complete(id) || !pending.Active(id) }
 }
 
+// retryDelay grows from 5 to 15 seconds. New notifications wait for it as well when Telegram does not
+// answer, so it bounds how much longer than an outage they take.
 func retryDelay(attempts int) time.Duration {
-	return min(5*time.Second<<min(max(attempts, 0), 8), 15*time.Minute)
+	return min(5*time.Second*time.Duration(1+max(attempts, 0)), 15*time.Second)
 }
 
 func canonicalChat(value string) string {

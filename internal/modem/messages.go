@@ -39,8 +39,13 @@ func (c *Client) reconcileMessages(ctx context.Context, device Device,
 			c.log.Warn("SMS read deferred", "modem", device.Path, "error", err)
 			continue
 		}
-		if c.waitedTooLong(device, path, values, time.Now()) {
+		waited := c.waited(device, path, values, time.Now())
+		if waited > incompleteTTL {
 			c.removeStale(ctx, device, path)
+			continue
+		}
+		if waited > incompleteAfter {
+			c.reportIncomplete(ctx, device, path, values, handle)
 			continue
 		}
 		message, ready := incoming(c.bootID, device, path, values)
@@ -58,30 +63,67 @@ func (c *Client) reconcileMessages(ctx context.Context, device Device,
 // still missing after a day are not coming, and ModemManager never exposes the partial text.
 const incompleteTTL = 24 * time.Hour
 
+// incompleteAfter is when the recipients are told that a multipart SMS is still incomplete. Parts normally come
+// within seconds. telegram.FormatIncomplete words both times.
+const incompleteAfter = time.Hour
+
 // incompleteKey names one incomplete SMS object of a modem within one ModemManager lifetime.
 type incompleteKey struct {
 	owner       string
 	modem, path dbus.ObjectPath
 }
 
-// waitedTooLong reports an SMS seen incomplete for more than incompleteTTL. The wait starts when this process
-// first sees it, not at the SMS timestamp: a late delivery may still be receiving its parts.
-func (c *Client) waitedTooLong(device Device, path dbus.ObjectPath, values map[string]dbus.Variant,
-	now time.Time) bool {
+// incompleteSMS is what is known about an incomplete SMS object.
+type incompleteSMS struct {
+	since time.Time
+	// reported is set once the notice about it is queued.
+	reported bool
+}
+
+// waited tells how long an SMS has been seen incomplete, zero for a complete one. The wait starts when this
+// process first sees it, not at the SMS timestamp: a late delivery may still be receiving its parts.
+func (c *Client) waited(device Device, path dbus.ObjectPath, values map[string]dbus.Variant,
+	now time.Time) time.Duration {
 	key := incompleteKey{owner: device.owner, modem: device.Path, path: path}
 	if !isIncomplete(values) {
 		delete(c.incomplete, key)
-		return false
+		return 0
 	}
-	first, seen := c.incomplete[key]
+	sms, seen := c.incomplete[key]
 	if !seen {
 		if c.incomplete == nil {
-			c.incomplete = make(map[incompleteKey]time.Time)
+			c.incomplete = make(map[incompleteKey]incompleteSMS)
 		}
-		c.incomplete[key] = now
-		return false
+		c.incomplete[key] = incompleteSMS{since: now}
+		return 0
 	}
-	return now.Sub(first) > incompleteTTL
+	return now.Sub(sms.since)
+}
+
+// reportIncomplete hands over one notice about an incomplete SMS. The SMS itself follows when it is complete.
+func (c *Client) reportIncomplete(ctx context.Context, device Device, path dbus.ObjectPath,
+	values map[string]dbus.Variant, handle func(context.Context, Message) error) {
+	key := incompleteKey{owner: device.owner, modem: device.Path, path: path}
+	sms := c.incomplete[key]
+	if sms.reported {
+		return
+	}
+
+	// The notice is a source of its own, kept apart from the SMS and until it is delivered.
+	message := describe(c.bootID, device, path, values)
+	message.Kind, message.SourceKey = IncompleteSMS, message.SourceKey+"/incomplete"
+	c.mu.Lock()
+	c.keepNotice(message)
+	c.mu.Unlock()
+	if err := handle(ctx, message); err != nil {
+		c.mu.Lock()
+		delete(c.notices, message.SourceKey)
+		c.mu.Unlock()
+		c.log.Warn("notice about an incomplete SMS deferred", "modem", device.Path, "error", err)
+		return
+	}
+	sms.reported = true
+	c.incomplete[key] = sms
 }
 
 // forgetGone drops the first-seen times of a modem's SMS objects that no longer exist.

@@ -32,7 +32,7 @@ type Message struct {
 	SIMID     string
 	Sender    string
 	Text      string
-	Timestamp string
+	Timestamp time.Time
 }
 
 // Recipient snapshots the Telegram user an SMS goes to.
@@ -46,7 +46,7 @@ type Delivery struct {
 	MessageID int64
 	// SIMID is the SIM the notification came from, and Timestamp its time.
 	SIMID     string
-	Timestamp string
+	Timestamp time.Time
 	// Part counts the notification's chunks from zero.
 	Part     int
 	ChatID   string
@@ -169,7 +169,7 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 			return 0, false, ErrCapacity
 		}
 		charge = messageBytes + int64(len(msg.SourceKey)) + int64(len(msg.SIMID)) +
-			int64(len(msg.Sender)) + int64(len(msg.Text)) + int64(len(msg.Timestamp))
+			int64(len(msg.Sender)) + int64(len(msg.Text))
 	}
 	remaining := q.maxBytes - q.bytes
 	if charge > remaining {
@@ -228,7 +228,7 @@ func (q *Queue) Accept(msg Message, recipients []Recipient, parts []string) (int
 	return existing.id, created, nil
 }
 
-// Due returns at most one ready chunk per bot/chat, ordered by due time then task ID.
+// Due returns at most one ready chunk per chat, its oldest, in the order they were accepted.
 // A nil ready accepts every candidate; otherwise it filters candidates before the limit.
 // ready runs under the queue lock and must not block or call queue methods.
 func (q *Queue) Due(now time.Time, limit int, ready func(Delivery) bool) []Delivery {
@@ -419,12 +419,8 @@ func head(route *route) *task {
 	return nil
 }
 
-func earlier(a, b *task) bool {
-	if a.nextAt.Equal(b.nextAt) {
-		return a.value.ID < b.value.ID
-	}
-	return a.nextAt.Before(b.nextAt)
-}
+// earlier orders tasks that are due. One that was tried before goes ahead of those accepted since.
+func earlier(a, b *task) bool { return a.value.ID < b.value.ID }
 
 func complete(message *message) bool {
 	if message == nil || len(message.routes) == 0 {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,8 +14,8 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-func TestWaitedTooLong(t *testing.T) {
-	// Only an incoming multipart SMS still receiving a day after it was first seen is removed; its timestamp
+func TestIncompleteSMSWaits(t *testing.T) {
+	// Only an incoming multipart SMS still receiving is waiting, from when it was first seen; its timestamp
 	// does not matter.
 	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
 	device := Device{Path: root + "/Modem/0", owner: ":1.2"}
@@ -23,23 +24,21 @@ func TestWaitedTooLong(t *testing.T) {
 		name  string
 		state uint32
 		kind  uint32
-		later time.Duration
-		stale bool
+		want  time.Duration
 	}{
-		{"seen for more than a day", smsReceiving, pduDeliver, 25 * time.Hour, true},
-		{"seen for less than a day", smsReceiving, pduDeliver, 23 * time.Hour, false},
-		{"complete", smsReceived, pduDeliver, 25 * time.Hour, false},
-		{"status report", smsReceiving, 3, 25 * time.Hour, false},
+		{"incomplete", smsReceiving, pduDeliver, 25 * time.Hour},
+		{"complete", smsReceived, pduDeliver, 0},
+		{"status report", smsReceiving, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Client{}
 			values := map[string]dbus.Variant{"State": dbus.MakeVariant(tc.state), "PduType": dbus.MakeVariant(tc.kind),
 				"Timestamp": dbus.MakeVariant("2026-10-01T00:00:00+00")}
-			if c.waitedTooLong(device, path, values, now) {
-				t.Fatal("removed when first seen")
+			if got := c.waited(device, path, values, now); got != 0 {
+				t.Fatalf("waited %v when first seen", got)
 			}
-			if got := c.waitedTooLong(device, path, values, now.Add(tc.later)); got != tc.stale {
-				t.Fatalf("waitedTooLong = %t, want %t", got, tc.stale)
+			if got := c.waited(device, path, values, now.Add(25*time.Hour)); got != tc.want {
+				t.Fatalf("waited %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -47,9 +46,9 @@ func TestWaitedTooLong(t *testing.T) {
 	// An object that is gone is forgotten, so a reused path starts a new wait.
 	c := &Client{}
 	values := map[string]dbus.Variant{"State": dbus.MakeVariant(smsReceiving), "PduType": dbus.MakeVariant(pduDeliver)}
-	c.waitedTooLong(device, path, values, now)
+	c.waited(device, path, values, now)
 	c.forgetGone(device, nil)
-	if len(c.incomplete) != 0 || c.waitedTooLong(device, path, values, now.Add(25*time.Hour)) {
+	if len(c.incomplete) != 0 || c.waited(device, path, values, now.Add(25*time.Hour)) != 0 {
 		t.Fatal("a gone object kept its first-seen time")
 	}
 }
@@ -82,10 +81,69 @@ func TestReconcileRemovesStaleIncompleteSMS(t *testing.T) {
 	}
 
 	// Age the observation past the limit.
-	for key, first := range c.incomplete {
-		c.incomplete[key] = first.Add(-25 * time.Hour)
-	}
+	c.age(25 * time.Hour)
 	reconcile(1)
+}
+
+// age makes every incomplete SMS first seen that much earlier.
+func (c *Client) age(by time.Duration) {
+	for key, sms := range c.incomplete {
+		sms.since = sms.since.Add(-by)
+		c.incomplete[key] = sms
+	}
+}
+
+func TestIncompleteSMSIsReportedOnceAndStillFollows(t *testing.T) {
+	ctx, c, manager := smsFixture(t)
+	manager.stamp.Store("2026-10-22T12:00:00+08")
+	var got []Message
+	deliver := false
+	reconcile := func(want ...Kind) {
+		t.Helper()
+		got = nil
+		if err := c.reconcile(ctx, func(ctx context.Context, message Message) error {
+			got = append(got, message)
+			if deliver {
+				return c.Delete(ctx, message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		kinds := make([]Kind, 0, len(got))
+		for _, message := range got {
+			kinds = append(kinds, message.Kind)
+		}
+		if !slices.Equal(kinds, want) {
+			t.Fatalf("handed over %v, want %v", kinds, want)
+		}
+	}
+
+	// Parts may take a while; only after an hour is the SMS reported, with its time and without a text.
+	reconcile()
+	c.age(59 * time.Minute)
+	reconcile()
+	c.age(2 * time.Minute)
+	reconcile(IncompleteSMS, IncompleteSMS) // When found, and with the notices that wait for delivery.
+	report := got[0]
+	if report.Text != "" || report.Timestamp.Unix() != time.Date(2026, 10, 22, 4, 0, 0, 0, time.UTC).Unix() || report.SIMID == "" {
+		t.Fatalf("report %+v", report)
+	}
+
+	// It is offered until delivered, then not again, and leaves the SMS alone.
+	deliver = true
+	reconcile(IncompleteSMS)
+	reconcile()
+	if len(c.notices) != 0 || manager.deletes.Load() != 0 {
+		t.Fatalf("notices %v, deletes %d", c.notices, manager.deletes.Load())
+	}
+
+	// The SMS itself follows as its own source once it is complete.
+	manager.state.Store(smsReceived)
+	reconcile(SMS)
+	if got[0].Text == "" || got[0].SourceKey == report.SourceKey || manager.deletes.Load() != 1 {
+		t.Fatalf("SMS %+v, deletes %d", got[0], manager.deletes.Load())
+	}
 }
 
 func smsFixture(t *testing.T) (context.Context, *Client, *fakeManager) {

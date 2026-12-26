@@ -69,7 +69,7 @@ func TestUnknownAndUnsupportedSMSRemainAbsent(t *testing.T) {
 	}
 	values["Text"] = dbus.MakeVariant("known text")
 	message, ready := incoming("boot", Device{}, root+"/SMS/0", values)
-	if !ready || message.SIMID != "" || message.Sender != "" || message.Timestamp != "" {
+	if !ready || message.SIMID != "" || message.Sender != "" || !message.Timestamp.IsZero() {
 		t.Fatal("unknown metadata was invented")
 	}
 }

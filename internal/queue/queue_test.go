@@ -12,7 +12,7 @@ import (
 func TestSourceIdentityAndAssignmentAreStable(t *testing.T) {
 	// Identical SMS with distinct modem identities remain separate active messages.
 	q := newQueue(t, 2, 1<<20)
-	msg := Message{SourceKey: "source-1", SIMID: "sim", Sender: "sender", Text: "same", Timestamp: "same time"}
+	msg := Message{SourceKey: "source-1", SIMID: "sim", Sender: "sender", Text: "same", Timestamp: time.Unix(1_800_000_000, 0)}
 	recipients := []Recipient{{ChatID: "chat"}}
 	parts := []string{"first", "second"}
 	id, created, err := q.Accept(msg, recipients, parts)
@@ -47,7 +47,7 @@ func TestSourceIdentityAndAssignmentAreStable(t *testing.T) {
 
 func TestByteBoundAndQuarantineAssignmentAreAtomic(t *testing.T) {
 	// Derive the public logical charge for the same SMS before and after assignment.
-	msg := Message{SourceKey: "unknown", SIMID: "sim", Sender: "sender", Text: strings.Repeat("中", 100), Timestamp: "time"}
+	msg := Message{SourceKey: "unknown", SIMID: "sim", Sender: "sender", Text: strings.Repeat("中", 100)}
 	recipients := []Recipient{{ChatID: "chat"}}
 	parts := []string{strings.Repeat("rendered", 50), "tail"}
 	probe := newQueue(t, 1, 1<<20)
@@ -245,6 +245,24 @@ func TestDueSharesBatchAcrossChatsAndHonorsRetry(t *testing.T) {
 	due = q.Due(now, 2, nil)
 	if len(due) != 2 || due[0].MessageID != ids[1] || due[0].Text != "second" {
 		t.Fatalf("acknowledgment did not unblock the next chunk: %+v", due)
+	}
+}
+
+func TestARetriedSMSStaysAheadOfLaterOnes(t *testing.T) {
+	q := newQueue(t, 2, 1<<20)
+	first := acceptOne(t, q, "first", "chat")
+	now := time.Now()
+	if err := q.Retry(q.Due(now, 1, nil)[0].ID, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	second := acceptOne(t, q, "second", "chat")
+	for _, step := range []struct {
+		at   time.Time
+		want int64
+	}{{now.Add(time.Second), second}, {now.Add(time.Minute), first}} {
+		if due := q.Due(step.at, 1, nil); len(due) != 1 || due[0].MessageID != step.want {
+			t.Fatalf("due %v after the failure: %+v, want message %d", step.at.Sub(now), due, step.want)
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ func TestIncomingCallRequiresExplicitRingingDirection(t *testing.T) {
 				return
 			}
 			if message.Kind != IncomingCall || message.Sender != "" || message.SIMID != device.SIMID ||
-				message.Timestamp != "2026-10-22T12:00:00+08:00" {
+				!message.Timestamp.Equal(observed) {
 				t.Fatalf("call metadata changed: %+v", message)
 			}
 
@@ -65,10 +65,17 @@ type fakeCalls struct {
 	state    atomic.Int32
 	omit     atomic.Bool
 	controls atomic.Int64
+	removals atomic.Int64
 	read     chan struct{}
 }
 
-func (f *fakeCalls) DeleteCall(dbus.ObjectPath) *dbus.Error {
+// DeleteCall takes a call that is over off the list; for a live one it would hang up.
+func (f *fakeCalls) DeleteCall(path dbus.ObjectPath) *dbus.Error {
+	if path == root+"/Call/0" && f.state.Load() == callTerminated {
+		f.removals.Add(1)
+		f.present.Store(false)
+		return nil
+	}
 	f.controls.Add(1)
 	return dbus.NewError("org.example.Forbidden", nil)
 }
@@ -203,7 +210,7 @@ func TestCallIntakeFailureDoesNotGrowDeduplicationState(t *testing.T) {
 	if err := c.reconcile(ctx, func(context.Context, Message) error { return queue.ErrCapacity }); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.calls) != 0 {
+	if len(c.notices) != 0 {
 		t.Fatal("rejected call retained an unbounded source record")
 	}
 
@@ -278,7 +285,7 @@ func TestDBusCallNoticeSurvivesRingingAndUsesNoCallControl(t *testing.T) {
 	if err := c.reconcile(ctx, handle); err != nil {
 		t.Fatal(err)
 	}
-	if stats := q.Stats(); stats.Messages != 0 || stats.Bytes != 0 || stats.Forwarded != 1 || len(c.calls) != 0 {
+	if stats := q.Stats(); stats.Messages != 0 || stats.Bytes != 0 || stats.Forwarded != 1 || len(c.notices) != 0 {
 		t.Fatalf("completed call notification did not release capacity: %+v", stats)
 	}
 	if voice.controls.Load() != 0 || manager.deletes.Load() != 0 {
@@ -299,7 +306,7 @@ func TestDBusAcknowledgedCallDoesNotNotifyOnEveryRing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if notices != 1 || len(c.calls) != 1 {
+	if notices != 1 || len(c.notices) != 1 {
 		t.Fatal("acknowledged ringing call was reintroduced")
 	}
 
@@ -316,14 +323,17 @@ func TestDBusAcknowledgedCallDoesNotNotifyOnEveryRing(t *testing.T) {
 		t.Fatal("missing Calls property caused duplicate delivery")
 	}
 
-	// Terminated call objects may remain in ModemManager without growing our cache or notifying again.
+	// A call that is over is taken off ModemManager's list, which would keep it, without notifying again.
 	voice.state.Store(callTerminated)
 	for range 2 {
 		if err := c.reconcile(ctx, handle); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if notices != 1 || len(c.calls) != 0 || voice.controls.Load() != 0 || manager.deletes.Load() != 0 {
+	if notices != 1 || len(c.notices) != 0 || voice.controls.Load() != 0 || manager.deletes.Load() != 0 {
 		t.Fatal("terminated call was retained, repeated or controlled")
+	}
+	if removals := voice.removals.Load(); removals != 1 {
+		t.Fatalf("terminated call removed %d times", removals)
 	}
 }

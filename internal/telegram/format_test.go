@@ -72,6 +72,16 @@ func TestFormatMMS(t *testing.T) {
 	}
 }
 
+func TestFormatIncomplete(t *testing.T) {
+	for language, want := range map[string]string{"zh-CN": "还没有收全", "en": "still missing parts"} {
+		text := FormatIncomplete(Message{Language: language, Label: "work", Sender: "10086"})
+		header, body, _ := strings.Cut(text, "\n\n")
+		if header != "10086 → work" || !strings.Contains(body, want) {
+			t.Errorf("%s: %q", language, text)
+		}
+	}
+}
+
 func TestEnglishWording(t *testing.T) {
 	// English notifications keep the same layout with translated titles and field names.
 	sms := Format(Message{Language: "en", Label: "+8613800000000", Sender: "10086", Text: "body"})
@@ -121,25 +131,21 @@ func TestFormatMetadata(t *testing.T) {
 }
 
 func TestAddTimeOnlyWhenItIsNotNow(t *testing.T) {
-	const at = "2026-10-22T12:00:00+08:00"
-	received, err := time.Parse(time.RFC3339, at)
-	if err != nil {
-		t.Fatal(err)
-	}
+	at := time.Date(2026, 10, 22, 12, 0, 0, 0, time.FixedZone("", 8*3600))
 	sms, call := Format(Message{Label: "work", Sender: "10086", Text: "时间: x\n\nbody"})[0], FormatCall(Call{Label: "work", Number: "10086"})
 	for _, test := range []struct {
-		name, language, notice, timestamp string
-		passed                            time.Duration
-		want                              string
+		name, language, notice string
+		at                     time.Time
+		passed                 time.Duration
+		want                   string
 	}{
 		{"just received", "zh-CN", sms, at, 4 * time.Minute, sms},
 		{"late SMS", "zh-CN", sms, at, 6 * time.Minute, "10086 → work\n时间: 2026-10-22 12:00 +08:00\n\n时间: x\n\nbody"},
 		{"clock running slow", "en", sms, at, -time.Hour, "10086 → work\nTime: 2026-10-22 12:00 +08:00\n\n时间: x\n\nbody"},
 		{"late call", "zh-CN", call, at, time.Hour, "来电 10086 → work\n时间: 2026-10-22 12:00 +08:00"},
-		{"unknown time", "zh-CN", sms, " ", time.Hour, sms},
-		{"unreadable time", "zh-CN", call, "yesterday\nnoon", 0, "来电 10086 → work\n时间: yesterday noon"},
+		{"unknown time", "zh-CN", sms, time.Time{}, time.Hour, sms},
 	} {
-		got := AddTime(test.language, test.notice, test.timestamp, received.Add(test.passed))
+		got := AddTime(test.language, test.notice, test.at, at.Add(test.passed).UTC())
 		if got != test.want {
 			t.Errorf("%s: %q, want %q", test.name, got, test.want)
 		}
@@ -175,7 +181,7 @@ func TestFormatPreservesUnicodeBody(t *testing.T) {
 				if !utf8.ValidString(part) {
 					t.Errorf("part %d split a UTF-8 rune", index)
 				}
-				late := AddTime("en", part, strings.Repeat("日", 10000), time.Now())
+				late := AddTime("en", part, time.Unix(0, 0), time.Now())
 				if size := len(utf16.Encode([]rune(late))); size > 4096 || part == "" {
 					t.Errorf("part %d has %d UTF-16 units", index, size)
 				}

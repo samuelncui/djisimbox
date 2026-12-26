@@ -21,6 +21,8 @@ import (
 
 const testSIM = "8901000000000000001"
 
+var noticeTime = time.Date(2026, 10, 22, 12, 0, 0, 0, time.FixedZone("", 8*3600))
+
 type testInbox struct {
 	queue   *queue.Queue
 	deletes int
@@ -155,7 +157,7 @@ func TestMMSNotificationUsesSMSLifecycle(t *testing.T) {
 	// An MMS notice is formatted from its metadata and released from the modem only after delivery.
 	w, inbox := fixture(t, 10)
 	message := modem.Message{Kind: modem.MMS, SourceKey: "mms-1", SIMID: testSIM, Sender: "10690000000",
-		Timestamp: "2026-01-07T12:00:00+08", MMS: modem.MMSNotice{Size: 675840, Expiry: "2026-01-10T12:00:00+08:00"}}
+		Timestamp: noticeTime, MMS: modem.MMSNotice{Size: 675840, Expiry: "2026-01-10T12:00:00+08:00"}}
 	if err := w.accept(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +177,18 @@ func TestMMSNotificationUsesSMSLifecycle(t *testing.T) {
 	}
 	if inbox.deletes != 1 || w.queue.Stats().Messages != 0 {
 		t.Fatalf("MMS source not released: deletes=%d stats=%+v", inbox.deletes, w.queue.Stats())
+	}
+}
+
+func TestIncompleteSMSIsReportedToTheRecipients(t *testing.T) {
+	w, _ := fixture(t, 10)
+	if err := w.accept(context.Background(), modem.Message{Kind: modem.IncompleteSMS, SourceKey: "sms/incomplete",
+		SIMID: testSIM, Sender: "10086", Timestamp: noticeTime}); err != nil {
+		t.Fatal(err)
+	}
+	ready := w.queue.Due(time.Now(), 1, nil)
+	if len(ready) != 1 || ready[0].Text != telegram.FormatIncomplete(telegram.Message{Label: "测试 SIM", Sender: "10086"}) {
+		t.Fatalf("notice %+v", ready)
 	}
 }
 
@@ -222,7 +236,7 @@ func TestIncomingCallUsesSIMRouteAndAcknowledgmentLifecycle(t *testing.T) {
 	// Call notices share the SIM's explicit recipients while using their own plain-text format.
 	w, inbox := fixture(t, 10)
 	message := modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-		Sender: "+1234", Timestamp: "2026-10-22T12:00:00+08:00"}
+		Sender: "+1234", Timestamp: noticeTime}
 	if err := w.accept(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +338,7 @@ func TestIncomingCallGoesToTheGatewayOnce(t *testing.T) {
 	calls := &recordingCalls{}
 	w.calls = calls
 	message := modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-		Sender: "+1234", Timestamp: "2026-10-22T12:00:00+08:00"}
+		Sender: "+1234", Timestamp: noticeTime}
 	for range 2 {
 		if err := w.accept(context.Background(), message); err != nil {
 			t.Fatal(err)
@@ -364,7 +378,7 @@ func TestSIMKeptOutOfPhoneCallsGetsOnlyTheNotice(t *testing.T) {
 		on := !off
 		w.config.Routes[0].Calls = &on
 		if err := w.accept(context.Background(), modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-			Sender: "+6591234567", Timestamp: "2026-10-22T12:00:00+08:00"}); err != nil {
+			Sender: "+6591234567", Timestamp: noticeTime}); err != nil {
 			t.Fatal(err)
 		}
 		if len(calls.rings) != 1 || calls.rings[0].NoticeOnly != off {
@@ -412,14 +426,14 @@ func TestOnlyTheFirstPartActsAsANotice(t *testing.T) {
 		want string
 	}{
 		{"just received", time.Now(), header + "\nbody"},
-		{"late", time.Date(2026, 10, 22, 12, 0, 0, 0, time.FixedZone("", 8*3600)), header + "时间: 2026-10-22 12:00 +08:00\n\nbody"},
+		{"late", noticeTime, header + "时间: 2026-10-22 12:00 +08:00\n\nbody"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// The rest of a long SMS may look like a notice of its own.
 			w, _ := fixture(t, 10)
 			sender := make(noticeSender, 2)
 			w.sender = sender
-			if _, _, err := w.queue.Accept(queue.Message{SourceKey: "source", SIMID: testSIM, Timestamp: test.at.Format(time.RFC3339)},
+			if _, _, err := w.queue.Accept(queue.Message{SourceKey: "source", SIMID: testSIM, Timestamp: test.at},
 				[]queue.Recipient{{ChatID: "123"}}, []string{header + "\nbody", more}); err != nil {
 				t.Fatal(err)
 			}
@@ -442,12 +456,11 @@ func TestOnlyTheFirstPartActsAsANotice(t *testing.T) {
 
 func TestNotificationTimeReachesTheQueue(t *testing.T) {
 	w, _ := fixture(t, 10)
-	const at = "2026-10-22T12:00:00+08:00"
 	if err := w.accept(context.Background(), modem.Message{SourceKey: "source", SIMID: testSIM, Sender: "+1234",
-		Timestamp: at, Text: strings.Repeat("a", 5000)}); err != nil {
+		Timestamp: noticeTime, Text: strings.Repeat("a", 5000)}); err != nil {
 		t.Fatal(err)
 	}
-	if ready := w.queue.Due(time.Now(), 1, nil); len(ready) != 1 || ready[0].Timestamp != at || ready[0].Part != 0 {
+	if ready := w.queue.Due(time.Now(), 1, nil); len(ready) != 1 || !ready[0].Timestamp.Equal(noticeTime) || ready[0].Part != 0 {
 		t.Fatalf("delivery %+v", ready)
 	}
 }

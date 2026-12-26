@@ -43,6 +43,8 @@ const (
 	SMS Kind = iota
 	IncomingCall
 	MMS
+	// IncompleteSMS says that a multipart SMS has been missing parts for a while; it carries no text.
+	IncompleteSMS
 )
 
 // Message belongs to one SIM and one ModemManager object lifetime.
@@ -53,7 +55,8 @@ type Message struct {
 	OwnNumber string
 	Sender    string
 	Text      string
-	Timestamp string
+	// Timestamp is when the network took the SMS, or when the call was first seen here; zero when unknown.
+	Timestamp time.Time
 	// MMS holds an MMS notification's metadata when Kind is MMS.
 	MMS     MMSNotice
 	Path    dbus.ObjectPath
@@ -90,9 +93,10 @@ type Client struct {
 	mu     sync.Mutex
 	// Ambiguous deletes stay in RAM until a same-owner snapshot confirms their outcome.
 	deletions map[string]Message
-	calls     map[string]callNotice
-	// incomplete records when each multipart SMS was first seen incomplete; only reconciliation uses it.
-	incomplete map[incompleteKey]time.Time
+	// notices are those that delete nothing on the modem once delivered: about calls and incomplete SMS.
+	notices map[string]localNotice
+	// incomplete holds the multipart SMS that still miss parts; only reconciliation uses it.
+	incomplete map[incompleteKey]incompleteSMS
 	// waitingSIM holds modems already reported as having no SIM, so the report is not repeated.
 	waitingSIM map[dbus.ObjectPath]bool
 }
@@ -407,16 +411,21 @@ func (c *Client) retryDeletions(ctx context.Context, device Device, paths []dbus
 
 // Delete releases an SMS source or acknowledges a call notice without controlling the call.
 func (c *Client) Delete(ctx context.Context, message Message) error {
-	// A call acknowledgment changes only local RAM; deleting a ModemManager Call could hang it up.
-	if message.Kind == IncomingCall {
+	// These acknowledgments change only local RAM: deleting a ModemManager Call could hang it up, and
+	// an incomplete SMS still waits for its parts.
+	if message.Kind == IncomingCall || message.Kind == IncompleteSMS {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		notice, found := c.calls[message.SourceKey]
+		notice, found := c.notices[message.SourceKey]
 		if !found {
-			return errors.New("call notification source unavailable")
+			return errors.New("notification source unavailable")
+		}
+		if message.Kind == IncompleteSMS {
+			delete(c.notices, message.SourceKey)
+			return nil
 		}
 		notice.acknowledged = true
-		c.calls[message.SourceKey] = notice
+		c.notices[message.SourceKey] = notice
 		return nil
 	}
 	if message.Kind != SMS && message.Kind != MMS {
@@ -469,18 +478,7 @@ func incoming(boot string, device Device, path dbus.ObjectPath, values map[strin
 		return Message{}, false
 	}
 
-	// Object identity deduplicates only within the owner lifetime, never by SMS text or time.
-	message := Message{SIMID: device.SIMID, OwnNumber: device.OwnNumber, Path: path, Modem: device.Path,
-		owner: device.owner, SourceKey: sourceKey(boot, device, path)}
-	if value, ok := values["Number"]; ok {
-		_ = value.Store(&message.Sender)
-	}
-	if value, ok := values["Timestamp"]; ok {
-		_ = value.Store(&message.Timestamp)
-	}
-	if received, ok := parseSMSTime(message.Timestamp); ok {
-		message.Timestamp = received.Format(time.RFC3339) // ModemManager may shorten the UTC offset.
-	}
+	message := describe(boot, device, path, values)
 
 	// Binary SMS qualify only as MMS notifications, whose MMS sender replaces the push gateway number.
 	if data, ok := values["Data"].Value().([]byte); ok && len(data) > 0 {
@@ -522,4 +520,18 @@ func safeError(operation string, err error) error {
 		return fmt.Errorf("%s: %s", operation, failure.Name)
 	}
 	return fmt.Errorf("%s: bus operation failed", operation)
+}
+
+// describe reads what an SMS object says about itself besides its content.
+func describe(boot string, device Device, path dbus.ObjectPath, values map[string]dbus.Variant) Message {
+	// Object identity deduplicates only within the owner lifetime, never by SMS text or time.
+	message := Message{SIMID: device.SIMID, OwnNumber: device.OwnNumber, Path: path, Modem: device.Path,
+		owner: device.owner, SourceKey: sourceKey(boot, device, path)}
+	if value, ok := values["Number"]; ok {
+		_ = value.Store(&message.Sender)
+	}
+	if value, ok := values["Timestamp"].Value().(string); ok {
+		message.Timestamp = parseSMSTime(value)
+	}
+	return message
 }

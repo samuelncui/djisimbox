@@ -3,11 +3,14 @@ package modem
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
 
-const mmsReceived = "2026-01-07T12:00:00+08"
+const mmsStamp = "2026-01-07T12:00:00+08"
+
+var mmsReceived = parseSMSTime(mmsStamp)
 
 // mmsPush builds a WAP Push SMS payload around MMS header fields, mirroring carrier notifications.
 func mmsPush(contentType []byte, fields ...[]byte) []byte {
@@ -58,7 +61,7 @@ func TestParseMMSNotificationVariants(t *testing.T) {
 		name        string
 		contentType []byte
 		fields      [][]byte
-		received    string
+		received    time.Time
 		sender      string
 		notice      MMSNotice
 	}{
@@ -69,7 +72,7 @@ func TestParseMMSNotificationVariants(t *testing.T) {
 		{"absolute expiry in SMS zone", textContentType, [][]byte{notificationType, absoluteExpiry},
 			mmsReceived, "", MMSNotice{Expiry: "2026-01-10T12:00:00+08:00"}},
 		{"relative expiry without SMS time", textContentType, [][]byte{notificationType, relativeExpiry},
-			"", "", MMSNotice{}},
+			time.Time{}, "", MMSNotice{}},
 		{"inserted sender", textContentType, [][]byte{notificationType, insertAddress}, mmsReceived, "", MMSNotice{}},
 		{"unsupported charset", textContentType, [][]byte{notificationType, unknownSubject}, mmsReceived, "",
 			MMSNotice{SubjectUndisplayable: true}},
@@ -128,14 +131,14 @@ func TestIncomingMMSNotification(t *testing.T) {
 	values := map[string]dbus.Variant{
 		"State": dbus.MakeVariant(smsReceived), "PduType": dbus.MakeVariant(pduDeliver),
 		"Text": dbus.MakeVariant(""), "Data": dbus.MakeVariant(data),
-		"Number": dbus.MakeVariant("10655"), "Timestamp": dbus.MakeVariant(mmsReceived),
+		"Number": dbus.MakeVariant("10655"), "Timestamp": dbus.MakeVariant(mmsStamp),
 	}
 	message, ready := incoming("boot", device, root+"/SMS/0", values)
 	if !ready || message.Kind != MMS || message.Sender != "10690000000" || message.Text != "" {
 		t.Fatalf("ready=%t message=%+v", ready, message)
 	}
-	if message.Timestamp != "2026-01-07T12:00:00+08:00" {
-		t.Fatalf("timestamp %q is not RFC 3339", message.Timestamp)
+	if got := message.Timestamp.Format(time.RFC3339); got != "2026-01-07T12:00:00+08:00" {
+		t.Fatalf("received at %s", got)
 	}
 	if message.MMS.Size != 675840 || message.MMS.Expiry != "2026-01-10T12:00:00+08:00" ||
 		message.OwnNumber != device.OwnNumber || message.SourceKey == "" {

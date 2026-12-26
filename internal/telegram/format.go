@@ -15,7 +15,7 @@ const MaxTextUnits = 4096
 const maxHeaderFieldUnits = 256
 
 // maxPartUnits leaves room in every part of an SMS for the line AddTime may add.
-const maxPartUnits = MaxTextUnits - maxHeaderFieldUnits - 16
+const maxPartUnits = MaxTextUnits - 64
 
 // lateAfter is how far a notice's time may be from the moment it is sent before it states
 // its time; Telegram itself shows when the message was sent.
@@ -26,7 +26,7 @@ const arrow = " → "
 
 // wording holds the fixed notification text for one language.
 type wording struct {
-	call, mms, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, iccidEnding string
+	call, mms, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, incomplete, iccidEnding string
 	// from precedes the number in notices of v0.2.0 and older, which can still be replied to.
 	from string
 	// Call records after the phone gateway handled a call.
@@ -42,7 +42,8 @@ var wordings = map[string]wording{
 	"zh-CN": {call: "来电", mms: "彩信", from: "号码: ", time: "时间: ",
 		unknownNumber: "未知号码", subject: "主题: ", unreadable: "（无法显示）", size: "大小: ", expiry: "有效期至: ",
 		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
-		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
+		incomplete: "这条长短信还没有收全，已经等了 1 小时。收全后会照常转发；等满一天还不全，就从模块里删除。",
+		record:     "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
 		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通",
 		callBack: "回拨", replySMS: "回短信", hangUp: "挂断", inCall: "通话中", keypadHint: "点按键发送按键音。",
 		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
@@ -52,7 +53,9 @@ var wordings = map[string]wording{
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
 		iccidEnding:   "ICCID ending ",
-		record:        "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
+		incomplete: "This long SMS is still missing parts after an hour. It will be forwarded once it is complete, " +
+			"or deleted from the modem if that takes more than a day.",
+		record: "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
 		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect",
 		callBack: "Call back", replySMS: "Reply by SMS", hangUp: "Hang up", inCall: "On a call",
 		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text.",
@@ -234,6 +237,12 @@ func Format(message Message) []string {
 	return append(parts, text[start:])
 }
 
+// FormatIncomplete renders the notice about a long SMS whose parts have not all arrived.
+func FormatIncomplete(message Message) string {
+	w := wordingFor(message.Language)
+	return formatHeader(w, "", message.Label, message.Sender) + "\n\n" + w.incomplete
+}
+
 // formatHeader renders a notice's first line, which ParseHeader reads back: the other party,
 // said to be unknown when there is none, and the SIM. An SMS has no title.
 func formatHeader(w wording, title, label, number string) string {
@@ -251,20 +260,17 @@ func formatHeader(w wording, title, label, number string) string {
 }
 
 // AddTime puts a notice's time under its first line when now is not close to it, as for an
-// SMS that waited for the network or arrived while the box was off. timestamp is RFC 3339;
-// an unknown time stays absent, and one that cannot be read is shown as it is.
-func AddTime(language, notice, timestamp string, now time.Time) string {
+// SMS that waited for the network or arrived while the box was off. A zero time is unknown and
+// stays absent.
+func AddTime(language, notice string, at, now time.Time) string {
 	// A box without a clock battery can also run slow after a start, so either side counts.
-	shown := headerValue(timestamp)
-	if at, err := time.Parse(time.RFC3339, timestamp); err == nil {
-		if now.Sub(at).Abs() < lateAfter {
-			return notice
-		}
-		shown = at.Format("2006-01-02 15:04 -07:00")
-	}
-	if shown == "" {
+	if at.IsZero() || now.Sub(at).Abs() < lateAfter {
 		return notice
 	}
+
+	// A time taken here, as a call's is, may come from before the clock was set; how long ago it
+	// was still holds, and gives the right time by the present clock.
+	shown := now.Add(-now.Sub(at)).In(at.Location()).Format("2006-01-02 15:04 -07:00")
 
 	// Keep the rest of the notice as it is.
 	header, rest, more := strings.Cut(notice, "\n")

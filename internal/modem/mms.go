@@ -79,7 +79,7 @@ var mmsCharsets = map[int64]encoding.Encoding{
 
 // parseMMSNotification decodes a WAP Push SMS carrying an MMS M-Notification.ind. It returns the
 // sender from the MMS From field (empty when absent) and false for any other or malformed payload.
-func parseMMSNotification(data []byte, received string) (string, MMSNotice, bool) {
+func parseMMSNotification(data []byte, received time.Time) (string, MMSNotice, bool) {
 	// The WSP push header must declare the MMS content type.
 	push := wspReader{data: data}
 	if _, ok := push.next(); !ok {
@@ -191,33 +191,34 @@ func isMMSContentType(headers []byte) bool {
 	return ok && text == mmsContentType
 }
 
-func expiryTime(token byte, value int64, received string) string {
+func expiryTime(token byte, value int64, received time.Time) string {
 	// Absolute expiry is seconds since the epoch; relative expiry counts from the SMS timestamp.
 	switch token {
 	case mmsAbsoluteTime:
 		zone := time.UTC
-		if base, ok := parseSMSTime(received); ok {
-			zone = base.Location()
+		if !received.IsZero() {
+			zone = received.Location()
 		}
 		return time.Unix(value, 0).In(zone).Format(time.RFC3339)
 	case mmsRelativeTime:
-		base, ok := parseSMSTime(received)
-		if !ok {
+		if received.IsZero() {
 			return ""
 		}
-		return base.Add(time.Duration(value) * time.Second).Format(time.RFC3339)
+		return received.Add(time.Duration(value) * time.Second).Format(time.RFC3339)
 	default:
 		return ""
 	}
 }
 
-func parseSMSTime(value string) (time.Time, bool) {
+// parseSMSTime reads ModemManager's time of an SMS, whose UTC offset may be shortened to hours;
+// zero when there is none.
+func parseSMSTime(value string) time.Time {
 	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05-07", "2006-01-02T15:04:05-0700"} {
 		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed, true
+			return parsed
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}
 }
 
 // wspReader decodes WAP binary (WSP/MMS) values with bounds checks on every read.
