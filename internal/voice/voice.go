@@ -47,11 +47,23 @@ type Path struct {
 // ADB runs the adb client; tests replace it.
 type ADB func(ctx context.Context, args ...string) ([]byte, error)
 
-// RunADB runs the adb client found in PATH.
+// adbServer names the server of djisimbox-adb.service by address. For its default, the same
+// server by name, the client starts a server of its own when none answers. That one could not
+// open the modems, and would keep the service's from coming back.
+const adbServer = "ADB_SERVER_SOCKET=tcp:127.0.0.1:5037"
+
+// adbCommand prepares the adb client found in PATH.
+func adbCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "adb", args...)
+	cmd.Env = append(os.Environ(), adbServer)
+	return cmd
+}
+
+// RunADB runs the adb client.
 func RunADB(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, adbTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "adb", args...).Output()
+	out, err := adbCommand(ctx, args...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("adb %s: %w", args[0], err)
 	}
@@ -163,7 +175,7 @@ type Route struct {
 // tells when the card can be used. The route lasts until Close, also when Wait fails.
 func (p Path) StartRoute() (*Route, error) {
 	r := &Route{transport: strconv.Itoa(p.Transport), ready: make(chan struct{}), done: make(chan struct{})}
-	r.cmd = exec.Command("adb", "-t", r.transport, "shell", bridge, "--voice-route-session")
+	r.cmd = adbCommand(context.Background(), "-t", r.transport, "shell", bridge, "--voice-route-session")
 	out, err := r.cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

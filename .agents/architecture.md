@@ -25,7 +25,7 @@ flowchart LR
 | `internal/app` | 协调接收、独立投递循环，以及机器人轮询、打电话账号连接和电话网关等任务，网络等待不阻塞接收。 |
 | `cmd/djisimbox` | 生命周期、tmpfs 检查、单实例锁及私有状态 socket。 |
 
-主要的直接 Go 依赖为 `github.com/godbus/dbus/v5`、`go.yaml.in/yaml/v3` 和 `github.com/gotd/td`，完整列表见 `go.mod`/`go.sum`；程序没有短信数据库。唯一写盘的运行状态是打电话账号的会话文件（默认 `/var/lib/djisimbox/telegram-session.json`，由 systemd `StateDirectory` 提供），只在登录信息变化时写入。
+主要的直接 Go 依赖为 `github.com/godbus/dbus/v5`、`go.yaml.in/yaml/v3` 和 `github.com/gotd/td`，完整列表见 `go.mod`/`go.sum`；程序没有短信数据库。唯一写盘的运行状态是打电话账号的会话文件（默认 `/var/lib/djisimbox/telegram-session.json`，由 systemd `StateDirectory` 提供），每次连上 Telegram 都会重写，用整体替换（`internal/atomicfile`），断电时不会写坏。
 
 ## 短信生命周期
 
@@ -40,7 +40,7 @@ flowchart LR
 
 每个 modem 存有短信期间需固定 SIM：短信接口没有历史接收 ICCID。换卡前排空原件，避免把旧短信归给新卡。多个同时在线 modem 可各自固定 SIM，仍需完成硬件验收。
 
-重启清空内存投递记录；未删除原件会重新读取，可能再次发给已成功的目标。丢失 Telegram 响应、ModemManager 更换 owner 也可能导致重复。该行为依赖 modem 保留原件，无法保证只投递一次或无限等待断网。modem 消失、SIM 身份变化或 ModemManager owner 变化会让进程退出，由 systemd 重启并重建队列。
+重启清空内存投递记录；未删除原件会重新读取，可能再次发给已成功的目标。丢失 Telegram 响应、ModemManager 更换 owner 也可能导致重复。该行为依赖 modem 保留原件，无法保证只投递一次或无限等待断网。modem 消失、SIM 身份变化或 ModemManager owner 变化会让进程退出，由 systemd 重启并重建队列；ModemManager 停着时每 10 秒重试，等它回来。
 
 ## 来电通知
 

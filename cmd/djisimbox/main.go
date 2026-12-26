@@ -183,8 +183,9 @@ func runSetup(args []string, logger *slog.Logger) error {
 		return errors.New("run with sudo")
 	}
 
-	// Wire the guide to the real terminal, modems, Telegram and systemd.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	// Wire the guide to the real terminal, modems, Telegram and systemd. Losing the terminal, as
+	// when SSH drops, ends the guide like the others do, so that it starts a service it had stopped.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt, syscall.SIGHUP)
 	defer stop()
 	err := setup.Run(ctx, opts, setup.Env{
 		In:  os.Stdin,

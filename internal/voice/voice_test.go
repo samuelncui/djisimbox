@@ -107,9 +107,11 @@ func TestPairWithoutRuntime(t *testing.T) {
 
 // fakeBridge puts an adb on PATH that plays the modem's bridge: the route session
 // prints its output and runs until killall sends it SIGTERM. FAKE_ROUTE=fail makes
-// the session fail before the route is active.
+// the session fail before the route is active. Like adb, it would start a server of its own
+// unless it is given one by address.
 const fakeBridge = `#!/bin/sh
 dir=$(dirname "$0")
+case "$ADB_SERVER_SOCKET" in tcp:127.0.0.1:*) ;; *) echo "started a server" >> "$dir/calls";; esac
 echo "$*" >> "$dir/calls"
 case "$*" in
 *--voice-route-session)
