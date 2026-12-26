@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -464,6 +467,8 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	requests []string
 	handlers map[string]func(body map[string]json.RawMessage) string
+	// date is the Date header of every answer, unless it is zero.
+	date time.Time
 }
 
 func (f *fakeAPI) bot(t *testing.T) *Bot {
@@ -480,7 +485,11 @@ func (f *fakeAPI) bot(t *testing.T) *Bot {
 		if handler == nil {
 			return response(http.StatusOK, `{"ok":true,"result":true}`), nil
 		}
-		return response(http.StatusOK, handler(body)), nil
+		answer := response(http.StatusOK, handler(body))
+		if !f.date.IsZero() {
+			answer.Header = http.Header{"Date": {f.date.UTC().Format(http.TimeFormat)}}
+		}
+		return answer, nil
 	})})
 	if err != nil {
 		t.Fatal(err)
@@ -598,6 +607,170 @@ func TestPoll(t *testing.T) {
 	// The first request does not wait; later ones confirm what came before.
 	if strings.Join(offsets[:3], " ") != "/0 4/25 9/25" {
 		t.Fatalf("offsets %v", offsets)
+	}
+}
+
+// failedPoll is a batch that is an error instead.
+const failedPoll = "error"
+
+// pollBatches has a bot poll the batches, one per request, and returns the texts and press IDs
+// it acted on. before, when set, runs as each request arrives.
+func pollBatches(t *testing.T, api *fakeAPI, now func() time.Time, before func(), batches ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api.handlers = map[string]func(map[string]json.RawMessage) string{
+		"getUpdates": func(body map[string]json.RawMessage) string {
+			if before != nil {
+				before()
+			}
+			if string(body["limit"]) != "10" {
+				t.Errorf("limit %s", body["limit"])
+			}
+			if len(batches) == 0 {
+				cancel()
+				return `{"ok":true,"result":[]}`
+			}
+			batch := batches[0]
+			batches = batches[1:]
+			if batch == failedPoll {
+				return `{"ok":false,"error_code":500}`
+			}
+			return `{"ok":true,"result":[` + batch + `]}`
+		},
+	}
+	bot := api.bot(t)
+	bot.now, bot.retry = now, time.Millisecond
+	var got []string
+	if err := bot.Poll(ctx, slog.New(slog.DiscardHandler), func(_ context.Context, m Incoming) { got = append(got, m.Text) },
+		func(_ context.Context, p Press) { got = append(got, p.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(got, " ")
+}
+
+func testMessage(id int, date time.Time, text string) string {
+	return fmt.Sprintf(`{"update_id":%d,"message":{"message_id":1,"from":{"id":5},"chat":{"id":5,"type":"private"},"date":%d,"text":%q}}`,
+		id, date.Unix(), text)
+}
+
+func testPress(id int) string {
+	return fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"p%d","from":{"id":5},"data":"call",`+
+		`"message":{"message_id":1,"chat":{"id":5,"type":"private"},"date":1,"text":"x"}}}`, id, id)
+}
+
+func TestAgeCountsFromTelegramsClock(t *testing.T) {
+	// The box was off for hours and its clock still shows when that began, before both messages.
+	sent := time.Unix(1_800_000_000, 0)
+	slow := func() time.Time { return sent.Add(-4 * time.Hour) }
+	if got := pollBatches(t, &fakeAPI{date: sent}, slow, nil,
+		testMessage(1, sent.Add(-3*time.Hour), "old")+","+testMessage(2, sent.Add(-5*time.Second), "new")); got != "new" {
+		t.Fatalf("acted on %q", got)
+	}
+}
+
+func TestPressesThatWaitedAreDropped(t *testing.T) {
+	// What waited can fill several batches.
+	at := time.Unix(1_800_000_000, 0)
+	now := func() time.Time { return at }
+	full := make([]string, updatesLimit)
+	for i := range full {
+		full[i] = testPress(i + 1)
+	}
+	api := &fakeAPI{}
+	if got := pollBatches(t, api, now, nil, strings.Join(full, ","), testPress(20), testPress(21)); got != "p21" {
+		t.Fatalf("after the start: acted on %q", got)
+	}
+	if holds := pollHolds(api); holds != "0 0 25 25" {
+		t.Fatalf("after the start: held requests open for %s seconds", holds)
+	}
+
+	// Two minutes without an answer have the same effect, for one batch.
+	requests := 0
+	outage := func() {
+		if requests++; requests == 3 {
+			at = at.Add(2 * time.Minute)
+		}
+	}
+	api = &fakeAPI{}
+	if got := pollBatches(t, api, now, outage, "", failedPoll, testPress(2), testPress(3)); got != "p3" {
+		t.Fatalf("after an outage: acted on %q", got)
+	}
+
+	// What waited is asked for by itself, so that a press made since is not taken for it.
+	if holds := pollHolds(api); holds != "0 25 0 25 25" {
+		t.Fatalf("after an outage: held requests open for %s seconds", holds)
+	}
+}
+
+// pollHolds lists for how long each request asked Telegram to wait for updates.
+func pollHolds(api *fakeAPI) string {
+	var holds []string
+	for _, request := range api.sent() {
+		_, rest, _ := strings.Cut(request, `"timeout":`)
+		hold, _, _ := strings.Cut(rest, ",")
+		holds = append(holds, hold)
+	}
+	return strings.Join(holds, " ")
+}
+
+func TestASilentConnectionIsReplaced(t *testing.T) {
+	// The API is behind a relay that can go silent on its open connections and still take new ones.
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("request over %s", r.Proto)
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	var silent atomic.Pointer[chan struct{}]
+	first := make(chan struct{})
+	silent.Store(&first)
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+		return &relayedConn{Conn: conn, silent: *silent.Load()}, err
+	}
+
+	// Requests are tried again as the delivery loop and the poll do.
+	transport := newTransport(100 * time.Millisecond)
+	transport.DialContext, transport.TLSClientConfig = dial, server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	defer transport.CloseIdleConnections()
+	bot, err := NewBot("1234:FAKE_TOKEN", &http.Client{Transport: transport, Timeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bot.Send(context.Background(), "5", "before", nil); err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan struct{})
+	silent.Store(&second)
+	close(first)
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		_, err := bot.Send(context.Background(), "5", "after", nil)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still on the silent connection: %v", err)
+		}
+	}
+}
+
+// relayedConn passes nothing on in either direction once silent is closed, and reports no error.
+type relayedConn struct {
+	net.Conn
+	silent chan struct{}
+}
+
+func (c *relayedConn) Write(data []byte) (int, error) {
+	select {
+	case <-c.silent:
+		return len(data), nil
+	default:
+		return c.Conn.Write(data)
 	}
 }
 

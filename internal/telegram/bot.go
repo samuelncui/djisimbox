@@ -18,9 +18,15 @@ import (
 const (
 	apiURL           = "https://api.telegram.org/bot"
 	maxResponseBytes = 64 * 1024
-	// getUpdates carries message bodies, so it needs a larger bound than a send result.
+	// getUpdates carries message bodies, so it needs a larger bound than a send result. An update
+	// takes up to about 70 KB: a message of full length and the one it replies to, both escaped.
+	// A batch beyond the bound could never be confirmed, and would come back until Telegram
+	// drops it after a day.
 	maxUpdatesBytes = 1 << 20
-	updatesTimeout  = 10 * time.Second
+	updatesLimit    = 10
+	// maxRecentBytes is the same bound for the 100 updates the setup guide reads at once.
+	maxRecentBytes = 8 << 20
+	updatesTimeout = 10 * time.Second
 	// pollSeconds is how long Telegram holds a getUpdates request open; the HTTP
 	// timeout (requestTimeout) must exceed it.
 	pollSeconds = 25
@@ -29,6 +35,10 @@ const (
 	// staleMessage is the age past which a message is not acted on: a command sent
 	// while the service was down must not run long afterwards.
 	staleMessage = time.Minute
+	// pingAfter is how long a connection may be silent before it is checked, and how long the
+	// check may take. Requests share one HTTP/2 connection; when the network drops it without
+	// a word, as a restarted router does, they would fail on it for about 15 minutes.
+	pingAfter = 15 * time.Second
 )
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
@@ -93,6 +103,9 @@ func NewBot(token string, client *http.Client) (*Bot, error) {
 	if client != nil {
 		httpClient = *client
 	}
+	if httpClient.Transport == nil {
+		httpClient.Transport = newTransport(pingAfter)
+	}
 	if httpClient.Timeout <= 0 || httpClient.Timeout > requestTimeout {
 		httpClient.Timeout = requestTimeout
 	}
@@ -100,6 +113,13 @@ func NewBot(token string, client *http.Client) (*Bot, error) {
 		return http.ErrUseLastResponse
 	}
 	return &Bot{base: apiURL + token + "/", http: &httpClient, now: time.Now, retry: pollRetry}, nil
+}
+
+// newTransport is the default transport, which also gives up a connection that stays silent.
+func newTransport(ping time.Duration) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: ping, PingTimeout: ping}
+	return transport
 }
 
 // Send sends validated UTF-8 text without markup interpretation or link previews,
@@ -188,17 +208,18 @@ func (b *Bot) SetCommands(ctx context.Context, commands []Command) error {
 
 // Poll receives messages and button presses from private chats until ctx ends,
 // handing each to onMessage or onPress in order. Messages older than a minute are
-// skipped, and so are presses that waited from before Poll started. Failed requests
+// skipped, and so are presses that waited from before Poll started or while requests
+// failed for more than a minute, because a press does not say when it was made. Failed requests
 // are retried, and logger hears of each change between working and failing; Poll
 // returns an error only when Telegram rejects the token.
 func (b *Bot) Poll(ctx context.Context, logger *slog.Logger, onMessage func(context.Context, Incoming),
 	onPress func(context.Context, Press)) error {
 	// The first request takes what waited without holding the connection open.
-	offset, wait, waited := int64(0), 0, true
+	offset, wait, waited, last := int64(0), 0, true, b.now()
 	// The failure already reported, so that retries do not repeat it.
 	failing, failingCode := false, 0
 	for {
-		updates, err := b.updates(ctx, offset, wait)
+		updates, answered, err := b.updates(ctx, offset, wait)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -216,6 +237,9 @@ func (b *Bot) Poll(ctx context.Context, logger *slog.Logger, onMessage func(cont
 				reportPoll(logger, code, err)
 				failing, failingCode = true, code
 			}
+
+			// Then ask first for what waited, apart from what comes after it.
+			wait = 0
 			select {
 			case <-ctx.Done():
 				return nil
@@ -227,11 +251,20 @@ func (b *Bot) Poll(ctx context.Context, logger *slog.Logger, onMessage func(cont
 			logger.Info("bot updates working again")
 			failing = false
 		}
+
+		// Ages count from Telegram's own time: a box without a clock battery starts with a slow
+		// clock, for which everything sent while it was off would be new.
+		now := b.now()
+		waited = waited || now.Sub(last) > staleMessage
+		last = now
+		if answered.IsZero() {
+			answered = now
+		}
 		for _, update := range updates {
 			offset = max(offset, update.ID+1)
 			switch {
 			case update.Message != nil:
-				if m, ok := update.Message.incoming(b.now()); ok {
+				if m, ok := update.Message.incoming(answered); ok {
 					onMessage(ctx, m)
 				}
 			case update.Press != nil && !waited:
@@ -240,7 +273,12 @@ func (b *Bot) Poll(ctx context.Context, logger *slog.Logger, onMessage func(cont
 				}
 			}
 		}
-		wait, waited = pollSeconds, false
+		// A full batch leaves more of what waited for the next one.
+		if waited = waited && len(updates) == updatesLimit; waited {
+			wait = 0
+		} else {
+			wait = pollSeconds
+		}
 	}
 }
 
@@ -312,15 +350,18 @@ func (p *botPress) press() (Press, bool) {
 	return Press{From: p.From.ID, ID: p.ID, Data: p.Data, MessageID: p.Message.ID, Message: p.Message.Text}, true
 }
 
-// updates confirms everything before offset and waits up to wait seconds for more.
-func (b *Bot) updates(ctx context.Context, offset int64, wait int) ([]botUpdate, error) {
+// updates confirms everything before offset and waits up to wait seconds for more. It also
+// returns when Telegram answered, by its own clock.
+func (b *Bot) updates(ctx context.Context, offset int64, wait int) ([]botUpdate, time.Time, error) {
 	var updates []botUpdate
-	err := b.call(ctx, "getUpdates", struct {
+	answered, err := b.exchange(ctx, "getUpdates", struct {
 		Offset  int64    `json:"offset,omitempty"`
+		Limit   int      `json:"limit"`
 		Timeout int      `json:"timeout"`
 		Allowed []string `json:"allowed_updates"`
-	}{Offset: offset, Timeout: wait, Allowed: []string{"message", "callback_query"}}, maxUpdatesBytes, &updates)
-	return updates, err
+	}{Offset: offset, Limit: updatesLimit, Timeout: wait, Allowed: []string{"message", "callback_query"}},
+		maxUpdatesBytes, &updates)
+	return updates, answered, err
 }
 
 // validChatID accepts a person's chat: a positive 64-bit user ID.
@@ -387,7 +428,7 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 		Timeout int `json:"timeout"`
 		Limit   int `json:"limit"`
 	}{Limit: 100}
-	if err := b.call(ctx, "getUpdates", params, maxUpdatesBytes, &updates); err != nil {
+	if err := b.call(ctx, "getUpdates", params, maxRecentBytes, &updates); err != nil {
 		return nil, err
 	}
 
@@ -416,33 +457,41 @@ func (b *Bot) RecentChats(ctx context.Context) ([]Chat, error) {
 // call posts one method and decodes its result. Its error never contains the bot
 // token, the request or Telegram's description; a flood limit carries its wait.
 func (b *Bot) call(ctx context.Context, method string, params any, limit int64, result any) error {
+	_, err := b.exchange(ctx, method, params, limit, result)
+	return err
+}
+
+// exchange is call that also returns the time of the answer by Telegram's clock, zero when
+// the answer does not say.
+func (b *Bot) exchange(ctx context.Context, method string, params any, limit int64, result any) (time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return transportError("request canceled", err)
+		return time.Time{}, transportError("request canceled", err)
 	}
 
 	// Build and send the request.
 	body, err := json.Marshal(params)
 	if err != nil {
-		return &Error{Permanent: true, kind: "encode request failed"}
+		return time.Time{}, &Error{Permanent: true, kind: "encode request failed"}
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, b.base+method, bytes.NewReader(body))
 	if err != nil {
-		return &Error{Permanent: true, kind: "create request failed"}
+		return time.Time{}, &Error{Permanent: true, kind: "create request failed"}
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := b.http.Do(request)
 	if err != nil {
-		return transportError("request failed", err)
+		return time.Time{}, transportError("request failed", err)
 	}
 	defer response.Body.Close()
+	answered, _ := http.ParseTime(response.Header.Get("Date"))
 
 	// Bound untrusted response data before decoding; never retain its description.
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return transportError("read response failed", err)
+		return answered, transportError("read response failed", err)
 	}
 	if int64(len(data)) > limit {
-		return statusError(response.StatusCode, "response too large")
+		return answered, statusError(response.StatusCode, "response too large")
 	}
 	var envelope struct {
 		OK         bool            `json:"ok"`
@@ -453,7 +502,7 @@ func (b *Bot) call(ctx context.Context, method string, params any, limit int64, 
 		} `json:"parameters"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return statusError(response.StatusCode, "invalid response")
+		return answered, statusError(response.StatusCode, "invalid response")
 	}
 
 	// Treat both HTTP status and the API envelope as authoritative failure boundaries.
@@ -467,10 +516,10 @@ func (b *Bot) call(ctx context.Context, method string, params any, limit int64, 
 			seconds := min(envelope.Parameters.RetryAfter, int64((1<<63-1)/time.Second))
 			failure.RetryAfter = time.Duration(seconds) * time.Second
 		}
-		return failure
+		return answered, failure
 	}
 	if err := json.Unmarshal(envelope.Result, result); err != nil {
-		return statusError(response.StatusCode, "invalid result")
+		return answered, statusError(response.StatusCode, "invalid result")
 	}
-	return nil
+	return answered, nil
 }
