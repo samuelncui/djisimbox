@@ -40,7 +40,7 @@ flowchart LR
 
 每个 modem 存有短信期间需固定 SIM：短信接口没有历史接收 ICCID。换卡前排空原件，避免把旧短信归给新卡。多个同时在线 modem 可各自固定 SIM，仍需完成硬件验收。
 
-重启清空内存投递记录；未删除原件会重新读取，可能再次发给已成功的目标。丢失 Telegram 响应、ModemManager 更换 owner 也可能导致重复。该行为依赖 modem 保留原件，无法保证只投递一次或无限等待断网。modem 消失、SIM 身份变化或 ModemManager owner 变化会让进程退出，由 systemd 重启并重建队列；ModemManager 停着时每 10 秒重试，等它回来。
+重启清空内存投递记录；未删除原件会重新读取，可能再次发给已成功的目标。丢失 Telegram 响应、ModemManager 更换 owner 也可能导致重复。该行为依赖 modem 保留原件，无法保证只投递一次或无限等待断网。modem 消失、SIM 身份变化或 ModemManager owner 变化会让进程退出，由 systemd 重启并重建队列；ModemManager 停着时进程照常运行，等它回来。
 
 ## 来电通知
 

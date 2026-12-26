@@ -2,9 +2,9 @@
 Description=Receive SMS and forward to configured Telegram chats
 Wants=network-online.target
 After=network-online.target ModemManager.service systemd-networkd.service djisimbox-adb.service
-# ModemManager starts by itself. Requires= would stop this service with it and not start it again;
-# Wants= would start ModemManager on each retry of this service, also while a tool that needs the
-# modem's serial port has stopped it.
+# ModemManager starts by itself. Requires= would stop this service with it and not start it again.
+# This service restarts when ModemManager goes away; Wants= would then start ModemManager, also when
+# a tool that needs the modem's serial port has stopped it.
 
 [Service]
 Type=simple
