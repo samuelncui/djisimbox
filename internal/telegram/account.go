@@ -18,6 +18,7 @@ import (
 	gotd "github.com/gotd/td/telegram"
 
 	"github.com/gotd/log/logslog"
+	tdclock "github.com/gotd/td/clock"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/dcs"
@@ -174,6 +175,22 @@ func (s *sessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
 	return data, err
 }
 
+// steadyClock tells the time as the system clock did at start, advanced by the time that
+// has passed since, so it does not jump when the system clock is set. gotd notes once how
+// far the server's time is ahead of its clock, and only ever raises that. A board without a
+// clock battery starts slow and is set right by NTP once it is online; with the system clock,
+// the noted difference would then put every message of the server too far in the past, and
+// gotd would drop them all, up to the one that could correct it.
+type steadyClock struct {
+	tdclock.Clock
+	start time.Time
+}
+
+func newSteadyClock() steadyClock { return steadyClock{Clock: tdclock.System, start: time.Now()} }
+
+// Now relies on the monotonic reading that start carries.
+func (c steadyClock) Now() time.Time { return c.start.Add(time.Since(c.start)) }
+
 // newClient builds a client; handler receives updates and changed the state of the
 // connection. Both are nil for short connections.
 func (a *Account) newClient(handler gotd.UpdateHandler, changed func(gotd.ConnectionState)) *gotd.Client {
@@ -182,6 +199,7 @@ func (a *Account) newClient(handler gotd.UpdateHandler, changed func(gotd.Connec
 		UpdateHandler:     handler,
 		OnConnectionState: changed,
 		Resolver:          a.resolver,
+		Clock:             newSteadyClock(),
 		// Stop as soon as any request shows that the login is gone, so that Run can say so.
 		OnAuthLost: func(_ context.Context, err error) error { return err },
 		Device: gotd.DeviceConfig{
