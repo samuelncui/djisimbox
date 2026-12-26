@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	gotd "github.com/gotd/td/telegram"
@@ -26,6 +27,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/samuelncui/djisimbox/internal/atomicfile"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 )
 
@@ -163,8 +165,8 @@ func NewAccount(creds Credentials, sessionFile string, logger *slog.Logger) *Acc
 	return a
 }
 
-// sessionStorage is gotd's session file, with an unreadable one taken for none: a write cut short
-// by a power failure leaves nothing to sign in with.
+// sessionStorage is gotd's session file, with an unreadable one taken for none: there is nothing
+// in it to sign in with.
 type sessionStorage struct{ session.FileStorage }
 
 func (s *sessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
@@ -173,6 +175,19 @@ func (s *sessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
 		return nil, session.ErrNotFound
 	}
 	return data, err
+}
+
+// StoreSession replaces the file in one step. gotd stores the session on every new connection, and
+// rewriting the file in place would lose the login when the power fails at that moment.
+func (s *sessionStorage) StoreSession(_ context.Context, data []byte) error {
+	// The setup guide runs as root; the file then stays with the service account that owns it.
+	uid, gid := -1, -1
+	if info, err := os.Stat(s.Path); err == nil && os.Geteuid() == 0 {
+		if owner, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(owner.Uid), int(owner.Gid)
+		}
+	}
+	return atomicfile.Write(s.Path, data, uid, gid)
 }
 
 // steadyClock tells the time as the system clock did at start, advanced by the time that

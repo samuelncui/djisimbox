@@ -46,7 +46,8 @@ type Config struct {
 	Language    string `yaml:"language,omitempty"`
 	RuntimeDir  string `yaml:"runtime_dir"`
 	SecretsFile string `yaml:"secrets_file"`
-	// SessionFile keeps the phone-call account's login; the service must be able to write it.
+	// SessionFile keeps the phone-call account's login; the service must be able to
+	// write in its directory, where the file is replaced in one step.
 	SessionFile string  `yaml:"session_file"`
 	MaxPending  int     `yaml:"max_pending"`
 	MaxBytes    int64   `yaml:"max_bytes"`

@@ -273,6 +273,27 @@ func TestUnreadableSessionReadsAsNone(t *testing.T) {
 	}
 }
 
+func TestSessionIsReplacedInOneStep(t *testing.T) {
+	// A second name for the first file shows that the next session did not go into it.
+	dir := t.TempDir()
+	path, first := filepath.Join(dir, "session.json"), filepath.Join(dir, "first")
+	storage := &sessionStorage{session.FileStorage{Path: path}}
+	if err := storage.StoreSession(context.Background(), []byte(`{"Version":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.StoreSession(context.Background(), []byte(`{"Version":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{path: `{"Version":2}`, first: `{"Version":1}`} {
+		if got, err := os.ReadFile(name); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", filepath.Base(name), got, err, want)
+		}
+	}
+}
+
 func TestCallError(t *testing.T) {
 	declined := &tgcalls.DiscardedError{Reason: tgcalls.DiscardBusy, Known: true}
 	if !errors.Is(CallError(declined), declined) {

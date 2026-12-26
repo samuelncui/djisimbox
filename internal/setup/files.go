@@ -12,6 +12,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/samuelncui/djisimbox/internal/atomicfile"
 	"github.com/samuelncui/djisimbox/internal/config"
 )
 
@@ -145,40 +146,13 @@ func ensureDir(dir string) error {
 	return nil
 }
 
+// writeAtomic replaces a file the service reads, and gives it to the service account.
 func writeAtomic(path string, data []byte) error {
-	// Stage next to the target so rename stays on one filesystem.
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return fmt.Errorf("create temporary file: %w", err)
+	uid, gid, ok := serviceIDs()
+	if !ok {
+		uid, gid = -1, -1
 	}
-	staged := file.Name()
-	defer os.Remove(staged)
-	defer file.Close()
-
-	// Make the staged file private and owned by the service before it becomes visible.
-	if err := file.Chmod(0600); err != nil {
-		return fmt.Errorf("set file mode: %w", err)
-	}
-	if uid, gid, ok := serviceIDs(); ok {
-		if err := file.Chown(uid, gid); err != nil {
-			return fmt.Errorf("set file owner: %w", err)
-		}
-	}
-	if _, err := file.Write(data); err != nil {
-		return fmt.Errorf("write temporary file: %w", err)
-	}
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("sync temporary file: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close temporary file: %w", err)
-	}
-
-	// Publish the complete file.
-	if err := os.Rename(staged, path); err != nil {
-		return fmt.Errorf("replace file: %w", err)
-	}
-	return nil
+	return atomicfile.Write(path, data, uid, gid)
 }
 
 // prepareSessionDir creates the session file's directory, private to the service account.
