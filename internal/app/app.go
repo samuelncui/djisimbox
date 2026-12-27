@@ -131,7 +131,7 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 	if created {
 		w.log.Info("notification queued in memory", "message_id", id, "sim_suffix", simSuffix(message.SIMID),
 			"kind", message.Kind, "destinations", len(recipients))
-		w.forwardCall(message, route, label, id)
+		w.forwardCall(message, route, label)
 	}
 	select {
 	case w.wake <- struct{}{}:
@@ -247,7 +247,7 @@ func (w *worker) deliver(ctx context.Context) error {
 
 // forwardCall hands a new incoming call to the gateway, which rings the route's first
 // recipient unless the SIM is kept out of phone calls.
-func (w *worker) forwardCall(message modem.Message, route config.Route, label string, notice int64) {
+func (w *worker) forwardCall(message modem.Message, route config.Route, label string) {
 	if w.calls == nil || message.Kind != modem.IncomingCall {
 		return
 	}
@@ -255,12 +255,7 @@ func (w *worker) forwardCall(message modem.Message, route config.Route, label st
 	if err != nil {
 		return
 	}
-	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, Notice: notice, NoticeOnly: route.CallsOff()})
-}
-
-// NoticeSent reports whether a queued notice was delivered: complete, or already released.
-func NoticeSent(pending *queue.Queue) func(int64) bool {
-	return func(id int64) bool { return pending.Complete(id) || !pending.Active(id) }
+	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, NoticeOnly: route.CallsOff()})
 }
 
 // retryDelay grows from 5 to 15 seconds. New notifications wait for it as well when Telegram does not

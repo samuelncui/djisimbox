@@ -348,7 +348,7 @@ func TestIncomingCallGoesToTheGatewayOnce(t *testing.T) {
 		t.Fatalf("rings = %+v", calls.rings)
 	}
 	ring := calls.rings[0]
-	if ring.User != 123 || ring.Label != "测试 SIM" || ring.Notice == 0 || ring.Call.Sender != "+1234" {
+	if ring.User != 123 || ring.Label != "测试 SIM" || ring.Call.Sender != "+1234" {
 		t.Fatalf("ring = %+v", ring)
 	}
 

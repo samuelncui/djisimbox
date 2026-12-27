@@ -40,7 +40,9 @@ type words struct {
 	smsDelivered, smsRetrying, smsUndelivered, seconds, minutes, hours string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
 	noMedia, phoneStopped string
-	callReasons           map[telegram.Reason]string
+	// What to say when a SIM stops receiving, with noModem, noNetwork or seeLog as the reason, and when it is back.
+	simLost, simBack, noNetwork string
+	callReasons                 map[telegram.Reason]string
 	// help is the command list: its SMS part, the part that needs phone calls, and the SIM selector.
 	helpTitle, helpSMS, helpCalls, helpSIMs string
 	// menu describes the commands in the bot's command menu.
@@ -82,6 +84,9 @@ var replies = map[string]words{
 		noModem:      "SIM 卡不在任何已连接的模块上",
 		noAudio:      "这个模块的通话音频还没有就绪",
 		seeLog:       "详情见日志",
+		simLost:      "%s 已经 %d 分钟收不到短信和电话：%s。恢复后会告诉你。",
+		simBack:      "%s 已恢复，可以收短信和电话了。",
+		noNetwork:    "没有连上运营商的网络",
 		noMedia:      "Telegram 电话已接起，但声音没有接通。请检查设备所在的网络是否允许 UDP。",
 		phoneStopped: "电话功能已停用：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。短信照常收发。",
 		callReasons: map[telegram.Reason]string{
@@ -128,10 +133,13 @@ var replies = map[string]words{
 		smsRetrying:    "The SMS to %s has not arrived yet; the carrier keeps trying.",
 		smsUndelivered: "The SMS to %s was not delivered, and the carrier has given up.",
 		seconds:        "%d s", minutes: "%d min", hours: "%d h",
-		noModem: "the SIM is not in a connected modem",
-		noAudio: "call audio is not ready for this modem",
-		seeLog:  "details in the log",
-		noMedia: "You answered the Telegram call, but the sound did not connect. Check that the device's network allows UDP.",
+		noModem:   "the SIM is not in a connected modem",
+		noAudio:   "call audio is not ready for this modem",
+		seeLog:    "details in the log",
+		simLost:   "%s has not been able to receive SMS or calls for %d minutes: %s. You will be told when it can again.",
+		simBack:   "%s can receive SMS and calls again.",
+		noNetwork: "it is not on a carrier's network",
+		noMedia:   "You answered the Telegram call, but the sound did not connect. Check that the device's network allows UDP.",
 		phoneStopped: "Phone calls are off: the phone-call account has to sign in again. Run sudo djisimbox setup " +
 			"on the device. SMS keep working.",
 		callReasons: map[telegram.Reason]string{
@@ -293,24 +301,33 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 		return g.picked(ctx, p, ask, iccid, header.Number, routes)
 	}
 
-	// Call back and reply by SMS act on the number of the message carrying the button.
-	if header.Number == "" {
+	// The other buttons call or write to a number: one of those offered, or that of the message with the button.
+	ask, number := telegram.ParseContact(p.Data)
+	if ask == telegram.AskNothing {
+		number = header.Number
+	}
+	if p.Data == telegram.ActionCall {
+		ask = telegram.AskCallNumber
+	}
+	if number == "" {
 		return ""
 	}
 	route, err := g.routeByLabel(ctx, routes, header.SIM)
 	if err != nil {
 		return g.simProblem(err, header.SIM)
 	}
-	switch p.Data {
-	case telegram.ActionCall:
-		if reply := g.begin(ctx, p.From, telegram.AskCallNumber, header.Number, []config.Route{route}); reply != "" {
-			return reply
-		}
-		return g.words().calling
-	case telegram.ActionSMS:
-		g.prompt(ctx, p.From, telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, header.Number, true))
+	switch {
+	case p.Data == telegram.ActionSMS:
+		g.prompt(ctx, p.From, telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, number, true))
+		return ""
+	case ask == telegram.AskNothing:
+		return ""
 	}
-	return ""
+	reply := g.begin(ctx, p.From, ask, number, []config.Route{route})
+	if reply == "" && ask == telegram.AskCallNumber {
+		return g.words().calling
+	}
+	return reply
 }
 
 // picked goes on with a call or an SMS from the SIM the user picked, and returns the text to show briefly.
@@ -474,9 +491,7 @@ func (g *Gateway) begin(ctx context.Context, user int64, ask telegram.Ask, numbe
 	case len(routes) > 1:
 		g.tasks.Go(func() { g.askSIM(ctx, user, ask, number, routes) })
 	case number == "":
-		g.tasks.Go(func() {
-			g.prompt(ctx, user, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, routes[0]), ask))
-		})
+		g.tasks.Go(func() { g.askNumber(ctx, user, ask, g.labelFor(ctx, routes[0])) })
 	case call:
 		if !g.submit(job{dial: &dial{user: user, route: routes[0], number: number}}) {
 			return g.words().busy
@@ -485,6 +500,19 @@ func (g *Gateway) begin(ctx context.Context, user int64, ask telegram.Ask, numbe
 		g.tasks.Go(func() { g.askSMSText(ctx, user, g.labelFor(ctx, routes[0]), number) })
 	}
 	return ""
+}
+
+// askNumber asks for the number to call or send an SMS to, from the SIM label names, and offers those the user
+// was in touch with. Telegram takes buttons and an opened reply only in separate messages.
+func (g *Gateway) askNumber(ctx context.Context, user int64, ask telegram.Ask, label string) {
+	g.mu.Lock()
+	contacts := g.contacts[user]
+	g.mu.Unlock()
+	if len(contacts) > 0 {
+		text, keyboard := telegram.FormatContacts(g.cfg.Language, label, ask, contacts)
+		g.sendWith(ctx, user, text, keyboard)
+	}
+	g.prompt(ctx, user, telegram.FormatNumberPrompt(g.cfg.Language, label, ask))
 }
 
 // askSIM asks from which SIM to call or send an SMS.
@@ -587,6 +615,7 @@ func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, n
 	default:
 		g.log.Info("SMS sent", "modem", devices[i].Path, "seconds", time.Since(started).Seconds())
 		id = g.sendWith(ctx, user, fmt.Sprintf(g.words().smsSent, number), nil)
+		g.contacted(user, number)
 	}
 }
 

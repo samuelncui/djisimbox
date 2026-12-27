@@ -68,7 +68,7 @@ type Chat interface {
 // Peer is a connected Telegram call carrying Opus audio.
 type Peer interface {
 	Send(opus []byte) error
-	Receive() <-chan []byte
+	Receive() <-chan Packet
 	// Done is closed when the call ends on the Telegram side.
 	Done() <-chan struct{}
 	// Route reports the media's network path and round-trip time once connected.
@@ -99,8 +99,6 @@ type Ring struct {
 	// User is the Telegram user to ring: the first recipient of the SIM's route.
 	User  int64
 	Label string
-	// Notice is the queue ID of the text notice, sent before the Telegram call rings.
-	Notice int64
 	// NoticeOnly leaves the call to its text notice: the SIM is kept out of phone calls.
 	NoticeOnly bool
 }
@@ -148,14 +146,15 @@ type Gateway struct {
 	phone Phone
 	chat  Chat
 	audio Audio
-	// noticeSent reports whether the text notice with a queue ID was delivered.
-	noticeSent func(id int64) bool
-	log        *slog.Logger
-	requests   chan job
+	log   *slog.Logger
+	// requests hands calls to the Run loop.
+	requests chan job
 
 	mu      sync.Mutex
 	active  *session
 	callers map[int64]caller
+	// contacts are the numbers each user was in touch with, the latest first.
+	contacts map[int64][]string
 	// tasks tracks replies and SMS sent outside the call loop; Run waits for them.
 	tasks sync.WaitGroup
 
@@ -164,23 +163,24 @@ type Gateway struct {
 
 	// Timing, shortened by tests.
 	prepareEvery time.Duration
-	noticeWait   time.Duration
-	ringTimeout  time.Duration
-	dialTimeout  time.Duration
-	poll         time.Duration
-	answerWait   time.Duration
+	// simLost is how long a SIM must have been unable to receive before its recipients are told. A modem that
+	// restarts, or a network that is gone for a moment, is back sooner.
+	watchEvery, simLost time.Duration
+	ringTimeout         time.Duration
+	dialTimeout         time.Duration
+	poll                time.Duration
+	answerWait          time.Duration
 	// smsWait is how long a send stays silent: most report within seconds, and a user
 	// who hears nothing for much longer is likely to send the message again.
 	smsWait time.Duration
 }
 
 // New builds a gateway; phone is nil when phone calls are not set up, which leaves
-// the commands that need no call. noticeSent reports whether a queued text notice
-// was delivered.
-func New(cfg *config.Config, m Modem, phone Phone, chat Chat, audio Audio, noticeSent func(int64) bool, logger *slog.Logger) *Gateway {
-	return &Gateway{cfg: cfg, modem: m, phone: phone, chat: chat, audio: audio, noticeSent: noticeSent, log: logger,
-		requests: make(chan job), callers: map[int64]caller{}, prepared: map[dbus.ObjectPath]string{},
-		prepareEvery: 15 * time.Second, noticeWait: 2 * time.Second, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
+// the commands that need no call.
+func New(cfg *config.Config, m Modem, phone Phone, chat Chat, audio Audio, logger *slog.Logger) *Gateway {
+	return &Gateway{cfg: cfg, modem: m, phone: phone, chat: chat, audio: audio, log: logger,
+		requests: make(chan job), callers: map[int64]caller{}, contacts: map[int64][]string{}, prepared: map[dbus.ObjectPath]string{},
+		prepareEvery: 15 * time.Second, watchEvery: 30 * time.Second, simLost: 5 * time.Minute, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 5 * time.Second, smsWait: 40 * time.Second}
 }
 
@@ -228,6 +228,21 @@ func (g *Gateway) Callback(c Callback) bool {
 	return g.submit(job{callback: &c})
 }
 
+// maxContacts is how many numbers are offered when a user is asked for one.
+const maxContacts = 5
+
+// contacted remembers that a user called, was called by, or wrote to a number.
+func (g *Gateway) contacted(user int64, number string) {
+	if number = normalize(number); !dialable.MatchString(number) {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	numbers := slices.DeleteFunc(slices.Clone(g.contacts[user]), func(n string) bool { return n == number })
+	numbers = slices.Insert(numbers, 0, number)
+	g.contacts[user] = numbers[:min(len(numbers), maxContacts)]
+}
+
 // PhoneStopped tells every recipient once that phone calls are off until the account
 // signs in again; SMS and the other commands keep working.
 func (g *Gateway) PhoneStopped(ctx context.Context) {
@@ -252,6 +267,7 @@ func (g *Gateway) PhoneStopped(ctx context.Context) {
 // Run handles calls until ctx ends, and keeps the voice runtime loaded in every modem.
 func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()
+	g.tasks.Go(func() { g.watchSIMs(ctx) })
 	if g.phone != nil {
 		g.tasks.Go(func() { g.keepPrepared(ctx) })
 	}
@@ -343,8 +359,7 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 		return
 	}
 
-	// The notice carries the caller's number, which the Telegram call cannot show.
-	g.waitNotice(ctx, ring.Notice)
+	// The text notice, sent meanwhile, carries the caller's number, which the Telegram call cannot show.
 	record := telegram.CallRecord{Language: g.cfg.Language, Label: ring.Label, Number: call.Sender}
 	problem := ""
 	defer func() { g.sendRecord(ctx, ring.User, record, problem) }()
@@ -436,6 +451,7 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	end := sync.OnceFunc(func() { g.endCalls(ctx, modem.Message{Modem: device.Path, Path: callPath}) })
 	defer end()
 	g.setCall(callPath)
+	g.contacted(g.activeUser(), number)
 	g.log.Info("dialing; playing ringback on Telegram", "modem", device.Path)
 
 	// Let the user hear the call ring until the far end answers or the call ends.
@@ -483,18 +499,6 @@ func (g *Gateway) lineFor(ctx context.Context, match func(modem.Device) bool) (m
 		}
 	}
 	return modem.Device{}, voice.Path{}, errNoModem
-}
-
-// waitNotice waits briefly for the text notice so it reaches the phone before the call.
-func (g *Gateway) waitNotice(ctx context.Context, id int64) {
-	deadline := time.Now().Add(g.noticeWait)
-	for !g.noticeSent(id) && time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(g.poll / 2):
-		}
-	}
 }
 
 // ring calls the user on Telegram while the SIM call rings. It returns the connected
@@ -607,6 +611,7 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 		return 0, telegram.Failed
 	}
 	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
+	g.contacted(g.activeUser(), call.Sender)
 	defer g.keypad(ctx, g.activeUser(), label, call.Sender)()
 	reason, duration, stats := g.bridge(ctx, line, peer, call.Path, end)
 	g.report(call.Modem, reason, duration, stats)

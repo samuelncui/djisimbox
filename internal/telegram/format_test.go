@@ -312,6 +312,26 @@ func TestSIMChoice(t *testing.T) {
 	}
 }
 
+func TestContacts(t *testing.T) {
+	// A button names its number and what for; an answer in writing is read like that to the question for a number.
+	for _, language := range []string{"zh-CN", "en"} {
+		for _, ask := range []Ask{AskCallNumber, AskSMSNumber} {
+			text, keyboard := FormatContacts(language, "work", ask, []string{"+6591234567", "1800"})
+			if got := ParseHeader(text); got != (Header{SIM: "work", Ask: ask}) {
+				t.Errorf("%q: %+v", text, got)
+			}
+			for i, want := range []string{"+6591234567", "1800"} {
+				if gotAsk, number := ParseContact(keyboard[i][0].Data); gotAsk != ask || number != want || keyboard[i][0].Text != want {
+					t.Errorf("button %+v", keyboard[i][0])
+				}
+				if gotAsk, _ := ParseSIMChoice(keyboard[i][0].Data); gotAsk != AskNothing {
+					t.Errorf("button %+v picks a SIM", keyboard[i][0])
+				}
+			}
+		}
+	}
+}
+
 func TestNumberPrompts(t *testing.T) {
 	for _, language := range []string{"zh-CN", "en"} {
 		for _, ask := range []Ask{AskCallNumber, AskSMSNumber} {

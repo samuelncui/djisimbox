@@ -83,9 +83,28 @@ sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 
 断网后会重试，短信在所有收件人收到后才从模块删除；长期断网可能用满模块存储。重启可能重复转发尚未删除的短信，也可能丢失待发来电提醒；停机期间的来电也可能漏报。
 
-长短信分成几段到达。如果有分段一直没到，这条短信就拼不起来，也无法转发。等了 1 小时还没到齐，机器人会告诉收件人一次；之后到齐了照常转发，等满 24 小时仍不全就从模块删除，腾出存储。服务重启后会重新计时，也可能再通知一次。
+长短信分成几段到达。1 分钟后还不全，服务会让 ModemManager 把模块停用再启用一次，重新读取存着的短信，因为 ModemManager 有时会漏掉已经到达的分段；这几秒钟里打来的电话可能没有提醒。如果有分段一直没到，这条短信就拼不起来，也无法转发。等了 1 小时还没到齐，机器人会告诉收件人一次；之后到齐了照常转发，等满 24 小时仍不全就从模块删除，腾出存储。服务重启后会重新计时，也可能再通知一次。
 
 换 SIM 前先等 `queue.Messages` 变为 `0`，再用 `sudo mmcli -m MODEM_ID --messaging-list-sms` 确认模块没有旧短信；有旧短信时先处理，避免发给新卡的收件人。
+
+## 掉线提醒
+
+一张卡连续 5 分钟收不到短信和电话时，机器人会告诉它的收件人，恢复后再说一次。原因可能是模块断开、卡被取出，或者没有连上运营商的网络。不再使用的卡要从配置里删掉，否则服务每次启动 5 分钟后都会提醒。
+
+主机断电或断网时，机器人发不出这条提醒。
+
+## 死机后自动重启
+
+长期无人看管的主机，可以打开硬件看门狗：系统卡死时由硬件强制重启。先确认主机有看门狗（`/dev/watchdog0` 存在），再运行：
+
+```sh
+sudo mkdir -p /etc/systemd/system.conf.d
+printf '[Manager]\nRuntimeWatchdogSec=15s\n' | sudo tee /etc/systemd/system.conf.d/watchdog.conf
+sudo systemctl daemon-reexec
+sudo journalctl -b -o cat | grep "hardware timeout"
+```
+
+最后一条命令应显示 `Watchdog running with a hardware timeout of`，后面是实际生效的秒数；没有显示时，硬件可能不支持这么长的时间，改用更小的值再试。要关闭，删掉这个文件，再运行一次 `sudo systemctl daemon-reexec`。这是整台主机的设置，安装器不会改它。
 
 ## 升级或停用
 

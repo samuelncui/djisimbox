@@ -318,6 +318,58 @@ func TestUserPicksTheSIM(t *testing.T) {
 	}
 }
 
+func TestRecentNumbersAreOffered(t *testing.T) {
+	// An SMS, a call out and an answered call make a number a recent one, for that user only.
+	h := newHarness(t).callingFromOneSIM()
+	h.tg.answer = newFakePeer(t)
+	close(h.tg.answer.done)
+	h.modem.dialTo = modem.CallTerminated
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.gw.Incoming(Ring{User: user, Label: "+6581234567", Call: modem.Message{Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}})
+	h.waitFor("incoming call", func() bool { return len(h.tg.records()) == 1 && !h.gw.busy() })
+	h.message(user, "/call +6590000001")
+	h.waitFor("call", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 1 && !h.gw.busy() })
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi",
+		Replied: telegram.FormatSMSPrompt(config.LanguageEnglish, "work", "+6590000002", false)})
+	h.waitFor("SMS", func() bool { h.gw.mu.Lock(); defer h.gw.mu.Unlock(); return len(h.gw.contacts[user]) == 3 })
+	if got := h.gw.contacts; !slices.Equal(got[user], []string{"+6590000002", "+6590000001", "+6591234567"}) || len(got) != 1 {
+		t.Fatalf("contacts %v", got)
+	}
+
+	// Asking for a number offers them, above the question.
+	offered := len(h.tg.records())
+	h.message(user, "/sms @work")
+	h.waitFor("question", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	text, keyboard := h.tg.records()[offered], h.tg.keyboards[offered]
+	if !strings.Contains(text, "Recent numbers:") || len(keyboard) != 3 || keyboard[1][0].Text != "+6590000001" {
+		t.Fatalf("offered %q with %+v", text, keyboard)
+	}
+
+	// A tap goes on with the number, from the SIM of the question; so does one for a call.
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: keyboard[1][0].Data, Message: text})
+	h.waitFor("text prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 2 })
+	if _, prompts, _, _ := h.tg.shown(); telegram.ParseHeader(prompts[1]) != (telegram.Header{SIM: "work", Number: "+6590000001"}) {
+		t.Fatalf("prompt %q", prompts[1])
+	}
+	text, keyboard = telegram.FormatContacts(config.LanguageEnglish, "+6581234567", telegram.AskCallNumber, []string{"+6590000002"})
+	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "2", Data: keyboard[0][0].Data, Message: text})
+	h.waitFor("call", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 2 })
+	if dialed, _, _ := h.modem.snapshot(); dialed[1] != string(modemPath)+" +6590000002" {
+		t.Fatalf("dialed %q", dialed)
+	}
+}
+
+func TestContactsAreFewAndUnique(t *testing.T) {
+	h := newHarness(t)
+	for _, number := range []string{"100", "101", "102", "103", "104", "105", "103", "DBS", ""} {
+		h.gw.contacted(user, number)
+	}
+	if got := h.gw.contacts[user]; !slices.Equal(got, []string{"103", "105", "104", "102", "101"}) {
+		t.Fatalf("contacts %v", got)
+	}
+}
+
 func TestStrangersAreIgnored(t *testing.T) {
 	h := newHarness(t)
 	h.run()
@@ -476,7 +528,7 @@ func TestNoticeButtons(t *testing.T) {
 
 func TestWithoutPhoneCalls(t *testing.T) {
 	h := newHarness(t)
-	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, func(int64) bool { return true },
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.run()
 	h.message(user, "/call +6591234567")
@@ -545,7 +597,7 @@ func TestCommandsAskForWhatIsMissing(t *testing.T) {
 
 	// Without phone calls, /call says so instead of asking.
 	h = newHarness(t)
-	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, func(int64) bool { return true },
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.run()
 	h.message(user, "/call")

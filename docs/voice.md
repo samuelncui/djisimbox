@@ -12,7 +12,7 @@ Status: verified on an Orange Pi Zero 2W (Armbian / Debian 13) with modem firmwa
 
 ## How calls work
 
-**Incoming call.** The bot's text notice comes first, with the caller's number and the SIM. Then the phone-call account calls the first person among that SIM's recipients on Telegram.
+**Incoming call.** The bot sends a text notice with the caller's number and the SIM. At the same time the phone-call account calls the first person among that SIM's recipients on Telegram; now and then the call is there before the notice.
 
 - Answer: djisimbox answers the SIM call and connects the audio.
 - Decline: the SIM call is hung up, so the caller hears it end.
@@ -24,7 +24,7 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 
 | Command | What happens |
 | --- | --- |
-| `/call`, `/call NUMBER`, or just the number | The phone-call account calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up. `/call` alone, as the menu sends it, asks for the number: reply with it or share a contact |
+| `/call`, `/call NUMBER`, or just the number | The phone-call account calls you first; once you answer, it dials the number and plays a ringback tone until the other side picks up. `/call` alone, as the menu sends it, asks for the number: reply with it, share a contact, or tap a recent number |
 | Share a contact from your address book | Same as `/call` with its number |
 | Reply to a notice or call log | Reply `/call` to call that number back, or any other text to send it to that number as an SMS, from the same SIM |
 | Call the phone-call account on Telegram | It calls back your last caller |

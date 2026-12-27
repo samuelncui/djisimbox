@@ -83,9 +83,28 @@ After successful delivery, `queue.Messages` should return to `0`. Check status a
 
 Delivery is retried after a network outage. SMS messages are deleted from the modem only after all recipients receive them; modem storage may fill up during a long outage. A restart may resend messages that have not yet been deleted and lose pending call alerts; calls during downtime may also be missed.
 
-A long SMS arrives in several parts. If some parts never arrive, it cannot be put together or forwarded. After an hour the bot tells the recipients once. The message is still forwarded if the rest arrives later; after 24 hours it is deleted from the modem to free its storage. A restart of the service starts both waits again, so the notice may come twice.
+A long SMS arrives in several parts. When some are still missing after a minute, the service has ModemManager disable and enable the modem once to read the stored messages again, because ModemManager sometimes misses a part that has arrived; a call in these few seconds may go without a notice. If some parts never arrive, it cannot be put together or forwarded. After an hour the bot tells the recipients once. The message is still forwarded if the rest arrives later; after 24 hours it is deleted from the modem to free its storage. A restart of the service starts both waits again, so the notice may come twice.
 
 Before changing a SIM, wait for `queue.Messages` to reach `0`, then use `sudo mmcli -m MODEM_ID --messaging-list-sms` to confirm the modem has no old SMS messages. Deal with any old messages first so they are not sent to the new SIM's recipients.
+
+## Notice when a SIM is offline
+
+When a SIM has not been able to receive SMS or calls for 5 minutes, the bot tells its recipients, and tells them again when it is back. The modem may be disconnected, the SIM taken out, or not on a carrier's network. Remove a SIM you no longer use from the configuration; otherwise the notice comes 5 minutes after every start of the service.
+
+When the host itself has no power or no network, the bot cannot send this notice.
+
+## Restart after a crash of the host
+
+A host that runs unattended can use its hardware watchdog, which restarts it when the system hangs. Check that it has one (`/dev/watchdog0` exists), then run:
+
+```sh
+sudo mkdir -p /etc/systemd/system.conf.d
+printf '[Manager]\nRuntimeWatchdogSec=15s\n' | sudo tee /etc/systemd/system.conf.d/watchdog.conf
+sudo systemctl daemon-reexec
+sudo journalctl -b -o cat | grep "hardware timeout"
+```
+
+The last command should show `Watchdog running with a hardware timeout of` and the seconds in effect; if it shows nothing, the hardware may not support that much, so try a smaller value. To turn it off, delete the file and run `sudo systemctl daemon-reexec` again. This is a setting of the whole host, so the installer leaves it alone.
 
 ## Upgrade or stop
 

@@ -18,11 +18,6 @@ const (
 	opusBitrate = 24000
 	// frameTime is one frame of voice.FrameSamples.
 	frameTime = 20 * time.Millisecond
-	// playoutMax bounds the Telegram audio waiting for the sound card. A burst beyond
-	// it, such as the audio queued while the far end was ringing or after a network
-	// stall, is cut back to playoutTrim by dropping the oldest samples.
-	playoutMax  = voice.SampleRate * 240 / 1000
-	playoutTrim = voice.SampleRate * 120 / 1000
 	// maxCatchUp frames are written at once after the writer fell behind; more would
 	// only add latency in the card's buffer.
 	maxCatchUp = 2
@@ -42,6 +37,12 @@ type audioStats struct {
 	tgSamples    int64
 	tgSquares    float64
 	tgDropped    int64
+	// Packets that never came or came too late, the sound made up for them, and the pauses left out to
+	// catch up after jitter.
+	tgLost      int64
+	tgLate      int64
+	tgConcealed int64
+	tgShortened int64
 	// playoutSum adds up the queued samples at each of playoutFrames frames played.
 	playoutSum    int64
 	playoutFrames int64
@@ -62,6 +63,8 @@ func (s *audioStats) attrs() []any {
 		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples), "telegram_send_errors", s.sendErrors,
 		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
 		"telegram_rms", rms(s.tgSquares, s.tgSamples), "telegram_dropped_ms", s.tgDropped * 1000 / voice.SampleRate,
+		"telegram_lost_packets", s.tgLost, "telegram_late_packets", s.tgLate,
+		"telegram_concealed_ms", s.tgConcealed * 1000 / voice.SampleRate, "playout_shortened_ms", s.tgShortened * 1000 / voice.SampleRate,
 		"playout_ms", s.playoutSum * 1000 / voice.SampleRate / max(s.playoutFrames, 1),
 		"telegram_route", s.route, "telegram_rtt_ms", s.rtt.Milliseconds(),
 	}
@@ -176,13 +179,11 @@ func uplink(line Line, peer Peer, stats *audioStats) string {
 }
 
 func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) string {
-	dec, err := opus.NewDecoder(voice.SampleRate, 1)
+	receiver, err := newReceiver()
 	if err != nil {
 		return fmt.Sprintf("Opus decoder: %v", err)
 	}
-	pcm := make([]int16, voice.SampleRate*120/1000) // the longest Opus packet, 120 ms
 	frame := make([]int16, voice.FrameSamples)
-	var queue playout
 	ticker := time.NewTicker(frameTime)
 	defer ticker.Stop()
 	start, written := time.Now(), 0
@@ -190,54 +191,22 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 		select {
 		case <-ctx.Done():
 			return "stopped"
-		case payload, ok := <-peer.Receive():
+		case packet, ok := <-peer.Receive():
 			if !ok {
 				return "Telegram audio ended"
 			}
-			stats.tgPackets++
-			n, err := dec.Decode(payload, pcm)
-			if err != nil || n <= 0 {
-				stats.tgBadPackets++
-				continue // A damaged packet is skipped; the next one resynchronizes.
-			}
-			for _, s := range pcm[:n] {
-				stats.tgSquares += float64(s) * float64(s)
-			}
-			stats.tgSamples += int64(n)
-			stats.tgDropped += int64(queue.push(pcm[:n]))
+			receiver.take(packet, stats)
 		case <-ticker.C:
 			due := int(time.Since(start) / frameTime)
 			written = max(written, due-maxCatchUp)
 			for ; written < due; written++ {
-				stats.playoutSum += int64(len(queue.queue))
+				stats.playoutSum += int64(len(receiver.queue.queue))
 				stats.playoutFrames++
-				queue.pop(frame)
+				stats.tgShortened += int64(receiver.queue.pop(frame))
 				if err := line.Write(frame); err != nil {
 					return fmt.Sprintf("SIM audio: %v", err)
 				}
 			}
 		}
 	}
-}
-
-// playout is the decoded Telegram audio waiting for the sound card.
-type playout struct{ queue []int16 }
-
-// push queues decoded audio and reports how many of the oldest samples it dropped
-// to keep the queue within playoutMax.
-func (p *playout) push(pcm []int16) int {
-	p.queue = append(p.queue, pcm...)
-	if len(p.queue) <= playoutMax {
-		return 0
-	}
-	dropped := len(p.queue) - playoutTrim
-	p.queue = append(p.queue[:0], p.queue[dropped:]...)
-	return dropped
-}
-
-// pop fills frame with the oldest queued audio and pads it with silence.
-func (p *playout) pop(frame []int16) {
-	n := copy(frame, p.queue)
-	clear(frame[n:])
-	p.queue = append(p.queue[:0], p.queue[n:]...)
 }

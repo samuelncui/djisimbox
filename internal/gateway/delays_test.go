@@ -129,7 +129,7 @@ while [ -e "$dir/started" ] && [ ! -e "$dir/stop" ]; do sleep 0.02; done
 func TestBothCallsEndBeforeAFailedRouteIsCleanedUp(t *testing.T) {
 	number := "+6591234567"
 	for name, j := range map[string]job{
-		"incoming": {ring: &Ring{User: user, Notice: 1, Call: modem.Message{Modem: modemPath, Path: callPath, Sender: number}}},
+		"incoming": {ring: &Ring{User: user, Call: modem.Message{Modem: modemPath, Path: callPath, Sender: number}}},
 		"outgoing": {dial: &dial{user: user, number: number}},
 	} {
 		t.Run(name, func(t *testing.T) {

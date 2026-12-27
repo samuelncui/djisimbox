@@ -35,8 +35,8 @@ type wording struct {
 	callBack, replySMS, hangUp, inCall, keypadHint, smsPrompt, smsAsk string
 	// Prompts that ask for a number: to call, or to send an SMS to.
 	callPrompt, callAsk, newSMS, smsNumberAsk string
-	// simAsk asks which SIM to call or send from, above a button for each.
-	simAsk string
+	// simAsk asks which SIM to call or send from, above a button for each, and recent does the same with numbers.
+	simAsk, recent string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -51,7 +51,7 @@ var wordings = map[string]wording{
 		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
 		callPrompt: "打电话", callAsk: "直接回复这条消息，写下要拨的号码，或分享一个联系人。",
 		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。",
-		simAsk: "用哪张卡？"},
+		simAsk: "用哪张卡？", recent: "最近联系的号码："},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
@@ -64,7 +64,7 @@ var wordings = map[string]wording{
 		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text.",
 		callPrompt: "Call", callAsk: "Reply to this message with the number to call, or share a contact.",
 		newSMS: "Send an SMS", smsNumberAsk: "Reply to this message with the recipient's number, or share a contact; the text comes next.",
-		simAsk: "From which SIM?"},
+		simAsk: "From which SIM?", recent: "Recent numbers:"},
 }
 
 func wordingFor(language string) wording {
@@ -295,6 +295,9 @@ const (
 	// actionCallFrom and actionSMSFrom are followed by the ICCID of the SIM to use; ParseSIMChoice reads them.
 	actionCallFrom = "call-from:"
 	actionSMSFrom  = "sms-from:"
+	// actionCallTo and actionSMSTo are followed by a number; ParseContact reads them.
+	actionCallTo = "call-to:"
+	actionSMSTo  = "sms-to:"
 )
 
 // replyable is a number that calls and SMS can go to, once spaces and dashes are removed.
@@ -349,14 +352,23 @@ func FormatSMSPrompt(language, label, number string, reply bool) string {
 // the number to call, or the number to send an SMS to. ParseHeader reads back which.
 func FormatNumberPrompt(language, label string, ask Ask) string {
 	w := wordingFor(language)
-	title, question := w.callPrompt, w.callAsk
+	question := w.callAsk
 	if ask == AskSMSNumber {
-		title, question = w.newSMS, w.smsNumberAsk
+		question = w.smsNumberAsk
+	}
+	return askTitle(w, label, ask) + "\n\n" + question
+}
+
+// askTitle renders the lines that say what a number is asked for, and for which SIM.
+func askTitle(w wording, label string, ask Ask) string {
+	title := w.callPrompt
+	if ask == AskSMSNumber {
+		title = w.newSMS
 	}
 	if label = headerValue(label); label != "" {
 		title += "\nSIM: " + label
 	}
-	return title + "\n\n" + question
+	return title
 }
 
 // SIM is one choice of FormatSIMChoice.
@@ -384,11 +396,35 @@ func FormatSIMChoice(language string, ask Ask, number string, sims []SIM) (strin
 
 // ParseSIMChoice reads a button of FormatSIMChoice; AskNothing means it is another button.
 func ParseSIMChoice(data string) (ask Ask, iccid string) {
-	if iccid, ok := strings.CutPrefix(data, actionCallFrom); ok {
-		return AskCallNumber, iccid
+	return parseChoice(data, actionCallFrom, actionSMSFrom)
+}
+
+// FormatContacts renders numbers to call or send an SMS to, as ask says, from the SIM label names, with a
+// button for each. ParseHeader reads back the SIM and what is asked for, as from FormatNumberPrompt.
+func FormatContacts(language, label string, ask Ask, numbers []string) (string, Keyboard) {
+	w := wordingFor(language)
+	action := actionCallTo
+	if ask == AskSMSNumber {
+		action = actionSMSTo
 	}
-	if iccid, ok := strings.CutPrefix(data, actionSMSFrom); ok {
-		return AskSMSNumber, iccid
+	var keyboard Keyboard
+	for _, number := range numbers {
+		keyboard = append(keyboard, []Button{{Text: number, Data: action + number}})
+	}
+	return askTitle(w, label, ask) + "\n\n" + w.recent, keyboard
+}
+
+// ParseContact reads a button of FormatContacts; AskNothing means it is another button.
+func ParseContact(data string) (ask Ask, number string) {
+	return parseChoice(data, actionCallTo, actionSMSTo)
+}
+
+func parseChoice(data, call, sms string) (Ask, string) {
+	if choice, ok := strings.CutPrefix(data, call); ok {
+		return AskCallNumber, choice
+	}
+	if choice, ok := strings.CutPrefix(data, sms); ok {
+		return AskSMSNumber, choice
 	}
 	return AskNothing, ""
 }

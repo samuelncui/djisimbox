@@ -53,8 +53,8 @@ func (m *fakeModem) Devices(ctx context.Context) ([]modem.Device, error) {
 		return nil, err
 	}
 	return []modem.Device{
-		{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1", SIMID: iccidA, OwnNumber: "+6581234567"},
-		{Path: modemB, Sysfs: "/sys/devices/usb4/4-1", SIMID: iccidB},
+		{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1", SIMID: iccidA, OwnNumber: "+6581234567", State: 8},
+		{Path: modemB, Sysfs: "/sys/devices/usb4/4-1", SIMID: iccidB, State: 8},
 	}, nil
 }
 
@@ -237,12 +237,12 @@ func (t *fakeTelegram) records() []string {
 type fakePeer struct {
 	mu       sync.Mutex
 	got      [][]byte
-	incoming chan []byte
+	incoming chan Packet
 	done     chan struct{}
 }
 
 func newFakePeer(t *testing.T) *fakePeer {
-	p := &fakePeer{incoming: make(chan []byte, 100), done: make(chan struct{})}
+	p := &fakePeer{incoming: make(chan Packet, 100), done: make(chan struct{})}
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: 48000, Channels: 1, Bitrate: 32000})
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +257,7 @@ func newFakePeer(t *testing.T) *fakePeer {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.incoming <- append([]byte(nil), packet[:n]...)
+		p.incoming <- Packet{Sequence: uint16(i), Opus: append([]byte(nil), packet[:n]...)}
 	}
 	return p
 }
@@ -269,7 +269,7 @@ func (p *fakePeer) Send(opus []byte) error {
 	return nil
 }
 
-func (p *fakePeer) Receive() <-chan []byte { return p.incoming }
+func (p *fakePeer) Receive() <-chan Packet { return p.incoming }
 func (p *fakePeer) Done() <-chan struct{}  { return p.done }
 
 func (p *fakePeer) Route() (string, time.Duration, bool) {
@@ -341,27 +341,25 @@ type harness struct {
 	tg    *fakeTelegram
 	audio *fakeAudio
 	gw    *Gateway
-	sent  func(int64) bool
 }
 
 func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, modem: &fakeModem{state: modem.CallRingingIn, acceptTo: modem.CallActive},
 		tg: &fakeTelegram{rang: make(chan time.Time, 4)}, audio: &fakeAudio{line: newFakeLine()}}
-	h.sent = func(int64) bool { return true }
 	cfg := &config.Config{Language: config.LanguageEnglish, Routes: []config.Route{
 		{ICCID: iccidA, Recipients: []string{"700000001"}},
 		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
 	}}
-	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio, func(id int64) bool { return h.sent(id) },
+	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
-	h.gw.poll, h.gw.ringTimeout, h.gw.noticeWait, h.gw.answerWait, h.gw.dialTimeout =
-		5*time.Millisecond, 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
+	h.gw.poll, h.gw.ringTimeout, h.gw.answerWait, h.gw.dialTimeout =
+		5*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
 	return h
 }
 
 // ring hands over an incoming SIM call and handles it on the test's goroutine.
 func (h *harness) ring() {
-	ring := Ring{User: user, Label: "SIM 5678", Notice: 1,
+	ring := Ring{User: user, Label: "SIM 5678",
 		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}}
 	h.gw.Incoming(ring) // No call loop takes it here; the hand-over records the caller.
 	h.gw.incoming(context.Background(), ring)
@@ -537,27 +535,6 @@ func TestUnansweredCallKeepsRinging(t *testing.T) {
 	}
 	if record := h.record(); !strings.Contains(record, "Missed") {
 		t.Fatalf("record: %q", record)
-	}
-}
-
-func TestNoticeComesFirst(t *testing.T) {
-	h := newHarness(t)
-	h.tg.decline = true
-	ready := time.Now().Add(80 * time.Millisecond)
-	h.sent = func(int64) bool { return time.Now().After(ready) }
-	h.ring()
-	if rang := <-h.tg.rang; rang.Before(ready) {
-		t.Fatal("rang before the notice was delivered")
-	}
-
-	// A notice that never arrives delays the call by at most noticeWait.
-	h = newHarness(t)
-	h.tg.decline = true
-	h.sent = func(int64) bool { return false }
-	start := time.Now()
-	h.ring()
-	if rang := <-h.tg.rang; rang.Sub(start) > h.gw.noticeWait+100*time.Millisecond {
-		t.Fatalf("waited %v for the notice", rang.Sub(start))
 	}
 }
 

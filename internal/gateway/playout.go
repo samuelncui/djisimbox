@@ -1,0 +1,172 @@
+package gateway
+
+import (
+	"math"
+	"time"
+
+	"github.com/tphakala/go-opus/opus"
+
+	"github.com/samuelncui/djisimbox/internal/voice"
+)
+
+const (
+	// playoutMax bounds the Telegram audio waiting for the sound card. A burst beyond
+	// it, such as the audio queued while the far end was ringing or after a network
+	// stall, is cut back to playoutTrim by dropping the oldest samples.
+	playoutMax  = voice.SampleRate * 240 / 1000
+	playoutTrim = voice.SampleRate * 120 / 1000
+	// playoutSpare is what stays in reserve when unused audio is taken out of the queue.
+	playoutSpare = voice.SampleRate * 20 / 1000
+	// playoutWatch is half of the time over which the queue must not have needed its reserve.
+	playoutWatch = int(5 * time.Second / frameTime)
+	// concealMax bounds the sound made up for lost packets; a longer gap would only drone.
+	concealMax = voice.SampleRate * 120 / 1000
+	// A packet up to lateMax behind is late or a repetition, and one up to gapMax ahead follows lost
+	// ones; anything else is a new count (RFC 3550, A.1).
+	lateMax = 100
+	gapMax  = 3000
+)
+
+// Packet is one Opus packet of a Telegram call with its RTP sequence number.
+type Packet struct {
+	Sequence uint16
+	Opus     []byte
+}
+
+// receiver decodes the packets of a Telegram call into the playout queue.
+type receiver struct {
+	dec   *opus.Decoder
+	queue playout
+	pcm   []int16
+	// next is the sequence number expected next, and last how many samples the last packet had; 0 before the first.
+	next uint16
+	last int
+}
+
+func newReceiver() (*receiver, error) {
+	dec, err := opus.NewDecoder(voice.SampleRate, 1)
+	if err != nil {
+		return nil, err
+	}
+	return &receiver{dec: dec, pcm: make([]int16, voice.SampleRate*120/1000)}, nil // The longest Opus packet, 120 ms.
+}
+
+// take queues one packet, after sound made up for those lost before it.
+func (r *receiver) take(p Packet, stats *audioStats) {
+	// Leave out what comes too late: its place is already filled.
+	stats.tgPackets++
+	ahead := int(int16(p.Sequence - r.next))
+	if r.last > 0 && ahead < 0 && ahead >= -lateMax {
+		stats.tgLate++
+		return
+	}
+	if r.last > 0 && ahead > 0 && ahead <= gapMax {
+		stats.tgLost += int64(ahead)
+		r.conceal(ahead, p.Opus, stats)
+	}
+	r.next = p.Sequence + 1
+
+	// A damaged packet is skipped; the next one resynchronizes.
+	n, err := r.dec.Decode(p.Opus, r.pcm)
+	if err != nil || n <= 0 {
+		stats.tgBadPackets++
+		return
+	}
+	r.last = n
+	for _, s := range r.pcm[:n] {
+		stats.tgSquares += float64(s) * float64(s)
+	}
+	stats.tgSamples += int64(n)
+	stats.tgDropped += int64(r.queue.push(r.pcm[:n]))
+}
+
+// conceal makes up sound for lost packets, the last of them from what the next packet repeats of it, if it
+// does. It fills only the end of a long gap, and only what was not already played as silence: more would make
+// the call lag.
+func (r *receiver) conceal(lost int, next []byte, stats *audioStats) {
+	fill := min(lost*r.last-r.queue.starved, concealMax)
+	for chunk := (fill + r.last - 1) / r.last; chunk > 0; chunk-- {
+		decode, packet := r.dec.Decode, []byte(nil)
+		if chunk == 1 {
+			decode, packet = r.dec.DecodeFEC, next
+		}
+		n, err := decode(packet, r.pcm[:r.last])
+		if err != nil || n != r.last {
+			return
+		}
+		keep := min(n, fill-(chunk-1)*r.last)
+		stats.tgConcealed += int64(keep)
+		stats.tgDropped += int64(r.queue.push(r.pcm[n-keep : n]))
+	}
+}
+
+// playout is the decoded Telegram audio waiting for the sound card. How much waits is how far the call lags,
+// and also what a late packet can be bridged with. The queue grows by itself when packets come late, because
+// the silence played meanwhile pushes everything after it back; it shrinks in pauses of speech, once it has
+// not needed that much for a while.
+type playout struct {
+	queue []int16
+	// starved counts the silence played since the last push because nothing was queued.
+	starved int
+	// least and before are the fewest samples left after a frame, in the last watched frames and in the
+	// playoutWatch frames before those; watched counts up to playoutWatch.
+	least, before, watched int
+	// loud follows the loudest frames and falls slowly.
+	loud float64
+}
+
+// push queues decoded audio and reports how many of the oldest samples it dropped
+// to keep the queue within playoutMax.
+func (p *playout) push(pcm []int16) int {
+	p.starved = 0
+	p.queue = append(p.queue, pcm...)
+	if len(p.queue) <= playoutMax {
+		return 0
+	}
+	dropped := len(p.queue) - playoutTrim
+	p.discard(dropped)
+	p.before, p.watched = 0, 0 // What was watched is about a longer queue.
+	return dropped
+}
+
+// pop fills frame with the oldest queued audio and pads it with silence. It reports how many samples it left
+// out before that to make up for lag.
+func (p *playout) pop(frame []int16) int {
+	left := 0
+	if len(p.queue) >= len(frame) && p.quiet(p.queue[:len(frame)]) && p.unused() >= len(frame) {
+		left = len(frame)
+		p.discard(left)
+		p.least -= left
+		p.before -= left
+	}
+	n := copy(frame, p.queue)
+	clear(frame[n:])
+	p.discard(n)
+	p.starved += len(frame) - n
+
+	// Watch how low the queue gets.
+	if p.watched == playoutWatch {
+		p.before, p.watched = p.least, 0
+	}
+	if p.watched == 0 || len(p.queue) < p.least {
+		p.least = len(p.queue)
+	}
+	p.watched++
+	return left
+}
+
+// unused is how much of the queue has not been needed for at least playoutWatch frames, beyond a reserve.
+func (p *playout) unused() int { return min(p.least, p.before) - playoutSpare }
+
+// quiet reports whether the next frame is a pause in speech: well below the loudest recent ones.
+func (p *playout) quiet(frame []int16) bool {
+	sum := 0.0
+	for _, s := range frame {
+		sum += float64(s) * float64(s)
+	}
+	level := math.Sqrt(sum / float64(len(frame)))
+	p.loud = max(level, p.loud*0.999)
+	return level < max(100, p.loud/10)
+}
+
+func (p *playout) discard(n int) { p.queue = append(p.queue[:0], p.queue[n:]...) }

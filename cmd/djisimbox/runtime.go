@@ -136,7 +136,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 	}
 	calls := gateway.New(cfg, inbox, phone, chat,
 		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
-			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, app.NoticeSent(pending), logger)
+			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, logger)
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
 		return bot.Poll(ctx, logger, calls.Message, calls.Press)
