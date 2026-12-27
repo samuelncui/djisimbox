@@ -39,6 +39,13 @@ func (h *harness) dialedAfterBusy() []string {
 	return dialed
 }
 
+// callingFromOneSIM leaves only the first SIM for phone calls, so that no call asks which to use.
+func (h *harness) callingFromOneSIM() *harness {
+	off := false
+	h.gw.cfg.Routes[1].Calls = &off
+	return h
+}
+
 // waitFor polls until cond holds.
 func (h *harness) waitFor(what string, cond func() bool) {
 	h.t.Helper()
@@ -58,7 +65,7 @@ func (m *fakeModem) snapshot() (dialed, tones, sms []string) {
 }
 
 func TestOutgoingCallRingsTheUserThenDials(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t).callingFromOneSIM()
 	peer := newFakePeer(t)
 	h.tg.answer = peer
 	h.modem.dialTo = modem.CallRingingOut
@@ -107,7 +114,7 @@ func TestOutgoingCallRingsTheUserThenDials(t *testing.T) {
 }
 
 func TestOutgoingCallFarEndBusy(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t).callingFromOneSIM()
 	h.tg.answer = newFakePeer(t)
 	h.modem.dialTo = modem.CallTerminated
 	h.run()
@@ -179,6 +186,92 @@ func TestSMSCommand(t *testing.T) {
 	}
 }
 
+func TestUserPicksTheSIM(t *testing.T) {
+	const number = "+6591234567"
+	press := func(h *harness, i, row int) {
+		h.t.Helper()
+		h.waitFor("question", func() bool { return len(h.tg.records()) > i })
+		h.tg.mu.Lock()
+		text, button, first := h.tg.sent[i], h.tg.keyboards[i][row][0], h.tg.keyboards[i][0][0]
+		h.tg.mu.Unlock()
+		if first.Text != "+6581234567" {
+			h.t.Fatalf("the first SIM is called %q", first.Text)
+		}
+		h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: button.Data, MessageID: int64(i + 1), Message: text})
+	}
+
+	// /sms alone asks for the SIM, then for the number; a number given with it is not asked for again.
+	h := newHarness(t)
+	h.run()
+	h.message(user, "/sms")
+	h.waitFor("question", func() bool { return len(h.tg.records()) == 1 })
+	if text, keyboard := h.tg.records()[0], h.tg.keyboards[0]; !strings.Contains(text, "From which SIM?") || len(keyboard) != 2 ||
+		keyboard[0][0].Text != "+6581234567" || keyboard[1][0].Text != "work" {
+		t.Fatalf("question %q with %+v", text, keyboard)
+	}
+	press(h, 0, 1)
+	h.waitFor("number prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
+	h.message(user, "/sms "+number)
+	press(h, 1, 0)
+	h.waitFor("text prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 2 })
+	_, prompts, _, _ := h.tg.shown()
+	for i, want := range []telegram.Header{{SIM: "work", Ask: telegram.AskSMSNumber}, {SIM: "+6581234567", Number: number}} {
+		if got := telegram.ParseHeader(prompts[i]); got != want {
+			t.Errorf("prompt %q: %+v, want %+v", prompts[i], got, want)
+		}
+	}
+	// The buttons go away with the answer. An answer in writing picks nothing and sends nothing.
+	h.waitFor("buttons removed", func() bool { _, _, _, cleared := h.tg.shown(); return len(cleared) == 2 })
+	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", Replied: h.tg.records()[1]})
+	h.waitFor("hint", func() bool { return len(h.tg.records()) == 3 })
+	if _, _, sent := h.modem.snapshot(); len(sent) != 0 || !strings.Contains(h.tg.records()[2], "tap a button") {
+		t.Fatalf("sent %q, replied %q", sent, h.tg.records()[2])
+	}
+
+	// Every way of asking for a call asks for the SIM too, and the call goes out from the one picked.
+	for name, message := range map[string]telegram.Incoming{
+		"command": {Text: "/call " + number}, "number": {Text: number}, "contact": {Contact: number},
+		"contact as a reply": {Contact: number, Replied: "Commands: ..."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.tg.answer = newFakePeer(t)
+			h.modem.dialTo = modem.CallTerminated
+			h.run()
+			time.Sleep(10 * time.Millisecond)
+			message.From = user
+			h.gw.Message(context.Background(), message)
+			press(h, 0, 1)
+			h.waitFor("dial", func() bool { d, _, _ := h.modem.snapshot(); return len(d) == 1 })
+			if dialed, _, _ := h.modem.snapshot(); dialed[0] != string(modemB)+" "+number {
+				t.Fatalf("dialed %q", dialed)
+			}
+		})
+	}
+
+	// During another call the tap says so, and the buttons stay for another try.
+	h = newHarness(t)
+	h.run()
+	time.Sleep(10 * time.Millisecond)
+	h.message(user, "/call @5678 "+number)
+	<-h.tg.rang
+	h.message(user, "/call "+number)
+	press(h, 0, 1)
+	h.waitFor("busy", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
+	if _, _, answers, cleared := h.tg.shown(); answers[0] != "A call is in progress. Try again later." || len(cleared) != 0 {
+		t.Fatalf("answers %q, cleared %v", answers, cleared)
+	}
+
+	// A SIM that is not the user's cannot be picked, whatever the button says.
+	h = newHarness(t)
+	h.run()
+	h.gw.Press(context.Background(), telegram.Press{From: 42, ID: "1", Data: "sms-from:" + iccidA, Message: "x"})
+	h.waitFor("answer", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
+	if _, prompts, answers, _ := h.tg.shown(); len(prompts) != 0 || answers[0] != "No such SIM: ICCID ending 5678" {
+		t.Fatalf("prompts %q, answers %q", prompts, answers)
+	}
+}
+
 func TestStrangersAreIgnored(t *testing.T) {
 	h := newHarness(t)
 	h.run()
@@ -204,9 +297,9 @@ func TestSIMSelectorAndHelp(t *testing.T) {
 		}
 	}
 	// The ICCID's last digits select the second SIM.
-	route, rest, err := pickRoute(h.gw.routesFor(user), "@9999 +6591234567")
-	if err != nil || route.ICCID != iccidB || rest != "+6591234567" {
-		t.Fatalf("route %+v, rest %q, %v", route, rest, err)
+	routes, rest, err := pickRoutes(h.gw.routesFor(user), "@9999 +6591234567")
+	if err != nil || len(routes) != 1 || routes[0].ICCID != iccidB || rest != "+6591234567" {
+		t.Fatalf("routes %+v, rest %q, %v", routes, rest, err)
 	}
 }
 
@@ -231,7 +324,7 @@ func maxAbs(frame []int16) int {
 }
 
 func TestSharedContactDials(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t).callingFromOneSIM()
 	h.tg.answer = newFakePeer(t)
 	h.modem.dialTo = modem.CallTerminated
 	h.run()
@@ -362,7 +455,7 @@ func TestWithoutPhoneCalls(t *testing.T) {
 
 func TestCommandsAskForWhatIsMissing(t *testing.T) {
 	// /call alone asks for the number; the reply, or a contact shared as the reply, is dialed.
-	h := newHarness(t)
+	h := newHarness(t).callingFromOneSIM()
 	h.tg.answer = newFakePeer(t)
 	h.modem.dialTo = modem.CallTerminated
 	h.run()
@@ -386,7 +479,7 @@ func TestCommandsAskForWhatIsMissing(t *testing.T) {
 	// /sms alone asks for the number, then for the text; /sms with a number asks for the text.
 	h = newHarness(t)
 	h.run()
-	h.message(user, "/sms")
+	h.message(user, "/sms @5678")
 	h.waitFor("number prompt", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 1 })
 	_, prompts, _, _ = h.tg.shown()
 	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "+6591234567", Replied: prompts[0]})

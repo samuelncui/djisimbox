@@ -286,6 +286,32 @@ func TestNoticeButtonsAndPrompts(t *testing.T) {
 	}
 }
 
+func TestSIMChoice(t *testing.T) {
+	// A button names its SIM and what for; the text keeps the number, if there is one yet.
+	sims := []SIM{{ICCID: "89000000000000001111", Label: "work"}, {ICCID: "89000000000000002222", Label: "+6581234567"}}
+	for _, language := range []string{"zh-CN", "en"} {
+		for _, ask := range []Ask{AskCallNumber, AskSMSNumber} {
+			for number, want := range map[string]Header{"": {Ask: ask}, "+6591234567": {Number: "+6591234567"}} {
+				text, keyboard := FormatSIMChoice(language, ask, number, sims)
+				if got := ParseHeader(text); got != want {
+					t.Errorf("%q: %+v, want %+v", text, got, want)
+				}
+				for i, sim := range sims {
+					button := keyboard[i][0]
+					if gotAsk, iccid := ParseSIMChoice(button.Data); gotAsk != ask || iccid != sim.ICCID || button.Text != sim.Label {
+						t.Errorf("button %+v for %+v", button, sim)
+					}
+				}
+			}
+		}
+	}
+	for _, data := range []string{ActionCall, ActionSMS, ActionHangup, ActionTone + "5"} {
+		if ask, _ := ParseSIMChoice(data); ask != AskNothing {
+			t.Errorf("%q picks a SIM", data)
+		}
+	}
+}
+
 func TestNumberPrompts(t *testing.T) {
 	for _, language := range []string{"zh-CN", "en"} {
 		for _, ask := range []Ask{AskCallNumber, AskSMSNumber} {

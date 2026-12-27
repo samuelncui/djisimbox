@@ -33,7 +33,7 @@ var (
 
 // words holds the gateway's replies for one language.
 type words struct {
-	busy, noCall, noPhone, callsOff, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
+	busy, noCall, noPhone, callsOff, pickSIM, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
 	// Why an SMS or a SIM is not usable now.
 	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
@@ -56,11 +56,12 @@ var replies = map[string]words{
 			"通话中：用弹出的拨号盘按键或挂断，也可以直接发数字\n" +
 			"/hangup：挂断当前通话\n" +
 			"用 Telegram 打给通话账号：回拨最近一个来电",
-		helpSIMs:      "有多张卡时，在命令后加 @卡名或 ICCID 尾号，例如 /sms @5678 +6591234567",
+		helpSIMs:      "有多张卡可用时，会先问你用哪张；也可以在命令后加 @卡名或 ICCID 尾号直接指定，例如 /sms @5678 +6591234567",
 		busy:          "正在通话中，请稍后再试。",
 		noCall:        "当前没有进行中的通话。",
 		noPhone:       "没有设置电话功能。",
-		callsOff:      "这张卡设置为不打电话。要用别的卡，在 /call 后加 @卡名或 ICCID 尾号。",
+		callsOff:      "这张卡设置为不打电话。",
+		pickSIM:       "请先点那条消息下面的按钮，选一张卡；按钮没有了就重新发命令。",
 		unknownSIM:    "找不到这张卡：%s",
 		sharedName:    "有几张卡都叫 %s，分不清是哪张。请重新发命令，在后面加 @ 和 ICCID 末尾至少四位。",
 		badNumber:     "号码无效：%s",
@@ -100,11 +101,12 @@ var replies = map[string]words{
 			"During a call: tap the keypad that appears for tones or to hang up, or send digits\n" +
 			"/hangup: end the current call\n" +
 			"Call the phone-call account on Telegram: call back the last caller",
-		helpSIMs:      "With several SIMs, add @name or the ICCID's last digits after the command, such as /sms @5678 +6591234567",
+		helpSIMs:      "With several SIMs I ask which one to use; or name it after the command by @name or the ICCID's last digits, such as /sms @5678 +6591234567",
 		busy:          "A call is in progress. Try again later.",
 		noCall:        "No call is in progress.",
 		noPhone:       "Phone calls are not set up.",
-		callsOff:      "Phone calls are off for this SIM. To use another one, add @name or the ICCID's last digits after /call.",
+		callsOff:      "Phone calls are off for this SIM.",
+		pickSIM:       "First tap a button under that message to pick a SIM. If the buttons are gone, send the command again.",
 		unknownSIM:    "No such SIM: %s",
 		sharedName:    "Several SIMs are named %s. Send the command again with @ and the last four or more characters of the ICCID.",
 		badNumber:     "Not a phone number: %s",
@@ -184,7 +186,7 @@ func (g *Gateway) Message(ctx context.Context, m telegram.Incoming) {
 	case m.Replied != "":
 		g.tasks.Go(func() { g.reply(ctx, m, routes) })
 	case m.Contact != "":
-		g.requestDial(ctx, m.From, routes[0], m.Contact)
+		g.request(ctx, m.From, telegram.AskCallNumber, m.Contact, routes)
 	default:
 		g.command(ctx, m.From, m.Text, routes)
 	}
@@ -208,10 +210,14 @@ func (g *Gateway) reply(service context.Context, m telegram.Incoming, routes []c
 	header := telegram.ParseHeader(m.Replied)
 	if text == "" || (strings.HasPrefix(text, "/") && !call) || (header.Number == "" && header.Ask == telegram.AskNothing) {
 		if m.Contact != "" && m.Text == "" {
-			g.requestDial(ctx, m.From, routes[0], m.Contact)
+			g.request(ctx, m.From, telegram.AskCallNumber, m.Contact, routes)
 			return
 		}
 		g.command(service, m.From, m.Text, routes)
+		return
+	}
+	if header.SIM == "" && len(routes) > 1 {
+		g.send(ctx, m.From, g.words().pickSIM) // A question which SIM to use, answered in writing.
 		return
 	}
 	route, err := g.routeByLabel(ctx, routes, header.SIM)
@@ -221,14 +227,14 @@ func (g *Gateway) reply(service context.Context, m telegram.Incoming, routes []c
 	}
 	switch header.Ask {
 	case telegram.AskCallNumber:
-		g.requestDial(ctx, m.From, route, text)
+		g.request(ctx, m.From, telegram.AskCallNumber, text, []config.Route{route})
 		return
 	case telegram.AskSMSNumber:
 		g.askSMSText(ctx, m.From, header.SIM, text)
 		return
 	}
 	if call {
-		g.requestDial(ctx, m.From, route, header.Number)
+		g.request(ctx, m.From, telegram.AskCallNumber, header.Number, []config.Route{route})
 		return
 	}
 	number := normalize(header.Number)
@@ -271,8 +277,13 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 		return ""
 	}
 
-	// Call back and reply by SMS act on the number of the message carrying the button.
+	// A SIM picked for a call or an SMS goes on with the number of the question, if it had one.
 	header := telegram.ParseHeader(p.Message)
+	if ask, iccid := telegram.ParseSIMChoice(p.Data); ask != telegram.AskNothing {
+		return g.picked(ctx, p, ask, iccid, header.Number, routes)
+	}
+
+	// Call back and reply by SMS act on the number of the message carrying the button.
 	if header.Number == "" {
 		return ""
 	}
@@ -282,12 +293,33 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 	}
 	switch p.Data {
 	case telegram.ActionCall:
-		if reply := g.dial(p.From, route, header.Number); reply != "" {
+		if reply := g.begin(ctx, p.From, telegram.AskCallNumber, header.Number, []config.Route{route}); reply != "" {
 			return reply
 		}
 		return g.words().calling
 	case telegram.ActionSMS:
 		g.prompt(ctx, p.From, telegram.FormatSMSPrompt(g.cfg.Language, header.SIM, header.Number, true))
+	}
+	return ""
+}
+
+// picked goes on with a call or an SMS from the SIM the user picked, and returns the text to show briefly.
+func (g *Gateway) picked(ctx context.Context, p telegram.Press, ask telegram.Ask, iccid, number string,
+	routes []config.Route) string {
+	i := slices.IndexFunc(routes, func(r config.Route) bool { return r.ICCID == iccid })
+	if i < 0 {
+		return fmt.Sprintf(g.words().unknownSIM, telegram.SIMLabel(g.cfg.Language, "", "", iccid))
+	}
+	if reply := g.begin(ctx, p.From, ask, number, routes[i:i+1]); reply != "" {
+		return reply
+	}
+
+	// The question is answered; its buttons stay only when nothing came of it.
+	if err := g.chat.ClearKeyboard(ctx, strconv.FormatInt(p.From, 10), p.MessageID); err != nil {
+		g.log.Debug("choice of SIM not removed", "error", err)
+	}
+	if ask == telegram.AskCallNumber && number != "" {
+		return g.words().calling
 	}
 	return ""
 }
@@ -367,24 +399,16 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 	command := strings.ToLower(fields[0])
 	switch command {
 	case "/call", "/sms":
-		route, args, err := pickRoute(routes, text[len(fields[0]):])
-		switch {
-		case err != nil:
-			g.later(ctx, from, g.simProblem(err, args))
-		case command == "/sms":
-			g.smsCommand(ctx, from, route, args)
-		case g.phone == nil:
-			g.later(ctx, from, g.words().noPhone)
-		case route.CallsOff():
-			g.later(ctx, from, g.words().callsOff)
-		case args == "":
-			// Ask for the number, so the command menu's /call works on its own.
-			g.tasks.Go(func() {
-				g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskCallNumber))
-			})
-		default:
-			g.requestDial(ctx, from, route, strings.Join(strings.Fields(args), ""))
+		candidates, number, err := pickRoutes(routes, text[len(fields[0]):])
+		if err != nil {
+			g.later(ctx, from, g.simProblem(err, number))
+			return
 		}
+		ask := telegram.AskCallNumber
+		if command == "/sms" {
+			ask = telegram.AskSMSNumber
+		}
+		g.request(ctx, from, ask, number, candidates)
 	case "/hangup":
 		if !g.hangUp(from) {
 			g.later(ctx, from, g.words().noCall)
@@ -396,53 +420,71 @@ func (g *Gateway) command(ctx context.Context, from int64, text string, routes [
 			return
 		}
 		if dialable.MatchString(compact) {
-			g.requestDial(ctx, from, routes[0], compact)
+			g.request(ctx, from, telegram.AskCallNumber, compact, routes)
 			return
 		}
 		g.later(ctx, from, g.help(routes))
 	}
 }
 
-// smsCommand asks for what /sms still lacks. Only a number follows the command: a
-// text on the same line could not be told from a number typed with spaces.
-func (g *Gateway) smsCommand(ctx context.Context, from int64, route config.Route, args string) {
-	if args == "" {
-		g.tasks.Go(func() {
-			g.prompt(ctx, from, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, route), telegram.AskSMSNumber))
-		})
-		return
-	}
-	number := normalize(args)
-	if !dialable.MatchString(number) {
-		g.later(ctx, from, g.words().smsNumberOnly)
-		return
-	}
-	g.tasks.Go(func() { g.askSMSText(ctx, from, g.labelFor(ctx, route), number) })
-}
-
-// requestDial queues a call to number for user, or tells them why it cannot.
-func (g *Gateway) requestDial(ctx context.Context, user int64, route config.Route, number string) {
-	if reply := g.dial(user, route, number); reply != "" {
+// request is begin for a message, which is answered when nothing comes of it.
+func (g *Gateway) request(ctx context.Context, user int64, ask telegram.Ask, number string, routes []config.Route) {
+	if reply := g.begin(ctx, user, ask, number, routes); reply != "" {
 		g.later(ctx, user, reply)
 	}
 }
 
-// dial queues a call to number for user and returns why it could not, or "".
-func (g *Gateway) dial(user int64, route config.Route, number string) string {
-	if g.phone == nil {
+// begin starts a call or an SMS, as ask says, from one of routes. It asks for what is missing, one thing at a
+// time: the SIM when several can do it, then the number, then the text. It returns why it cannot, or "".
+func (g *Gateway) begin(ctx context.Context, user int64, ask telegram.Ask, number string, routes []config.Route) string {
+	// Leave out the SIMs that are kept out of phone calls.
+	call := ask == telegram.AskCallNumber
+	if call && g.phone == nil {
 		return g.words().noPhone
 	}
-	if route.CallsOff() {
+	if call {
+		routes = slices.DeleteFunc(slices.Clone(routes), config.Route.CallsOff)
+	}
+	if len(routes) == 0 {
 		return g.words().callsOff
 	}
+
+	// Only a number follows /sms: a text on the same line could not be told from a number typed with spaces.
 	number = normalize(number)
-	if !dialable.MatchString(number) {
-		return fmt.Sprintf(g.words().badNumber, number)
+	if number != "" && !dialable.MatchString(number) {
+		if call {
+			return fmt.Sprintf(g.words().badNumber, number)
+		}
+		return g.words().smsNumberOnly
 	}
-	if !g.submit(job{dial: &dial{user: user, route: route, number: number}}) {
-		return g.words().busy
+
+	// Ask for the next thing, or call. The question is put together after the message or tap that led to it is done with.
+	ctx = context.WithoutCancel(ctx)
+	switch {
+	case len(routes) > 1:
+		g.tasks.Go(func() { g.askSIM(ctx, user, ask, number, routes) })
+	case number == "":
+		g.tasks.Go(func() {
+			g.prompt(ctx, user, telegram.FormatNumberPrompt(g.cfg.Language, g.labelFor(ctx, routes[0]), ask))
+		})
+	case call:
+		if !g.submit(job{dial: &dial{user: user, route: routes[0], number: number}}) {
+			return g.words().busy
+		}
+	default:
+		g.tasks.Go(func() { g.askSMSText(ctx, user, g.labelFor(ctx, routes[0]), number) })
 	}
 	return ""
+}
+
+// askSIM asks from which SIM to call or send an SMS.
+func (g *Gateway) askSIM(ctx context.Context, user int64, ask telegram.Ask, number string, routes []config.Route) {
+	sims := make([]telegram.SIM, 0, len(routes))
+	for _, route := range routes {
+		sims = append(sims, telegram.SIM{ICCID: route.ICCID, Label: g.labelFor(ctx, route)})
+	}
+	text, keyboard := telegram.FormatSIMChoice(g.cfg.Language, ask, number, sims)
+	g.sendWith(ctx, user, text, keyboard)
 }
 
 // sendTones sends DTMF on the user's connected call; false means there is none.
@@ -539,16 +581,16 @@ var (
 	errSharedName = errors.New("several SIMs have this name")
 )
 
-// pickRoute reads the optional "@name" before a command's arguments and returns the
+// pickRoutes reads the optional "@name" before a command's arguments and returns the
 // SIM it selects and what follows. A name may contain spaces, so the longest name the
 // text starts with wins; otherwise the word ends the SIM's ICCID. Without a selector
-// the first SIM is used. When it selects none, the error is errNoSIM or errSharedName and
-// rest is what was typed.
-func pickRoute(routes []config.Route, args string) (_ config.Route, rest string, err error) {
+// every SIM is left to choose from. When it selects none, the error is errNoSIM or
+// errSharedName and rest is what was typed.
+func pickRoutes(routes []config.Route, args string) (_ []config.Route, rest string, err error) {
 	args = strings.Join(strings.Fields(args), " ") // As in configured names, any space is a plain one.
 	selector, found := strings.CutPrefix(args, "@")
 	if !found {
-		return routes[0], args, nil
+		return routes, args, nil
 	}
 	var named config.Route
 	same := 0
@@ -562,10 +604,10 @@ func pickRoute(routes []config.Route, args string) (_ config.Route, rest string,
 		same++
 	}
 	if same > 1 {
-		return config.Route{}, named.Name, errSharedName
+		return nil, named.Name, errSharedName
 	}
 	if named.Name != "" {
-		return named, strings.TrimSpace(selector[len(named.Name):]), nil
+		return []config.Route{named}, strings.TrimSpace(selector[len(named.Name):]), nil
 	}
 
 	// At least four characters of the ICCID, which may hold the letters A-F.
@@ -575,14 +617,14 @@ func pickRoute(routes []config.Route, args string) (_ config.Route, rest string,
 	}
 	rest = strings.TrimSpace(selector[len(word):])
 	if word == "" {
-		return routes[0], rest, nil
+		return routes, rest, nil
 	}
 	for _, route := range routes {
 		if len(word) >= 4 && strings.HasSuffix(strings.ToUpper(route.ICCID), strings.ToUpper(word)) {
-			return route, rest, nil
+			return []config.Route{route}, rest, nil
 		}
 	}
-	return config.Route{}, word, errNoSIM
+	return nil, word, errNoSIM
 }
 
 // startsWithName reports whether text begins with name, in any case, as whole words.

@@ -46,7 +46,10 @@ type fakeModem struct {
 	sendSMS func(context.Context) error
 }
 
-func (m *fakeModem) Devices(context.Context) ([]modem.Device, error) {
+func (m *fakeModem) Devices(ctx context.Context) ([]modem.Device, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return []modem.Device{
 		{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1", SIMID: iccidA, OwnNumber: "+6581234567"},
 		{Path: modemB, Sysfs: "/sys/devices/usb4/4-1", SIMID: iccidB},

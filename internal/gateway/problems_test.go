@@ -163,7 +163,7 @@ func TestSMSCommandTakesOnlyTheNumber(t *testing.T) {
 	// A number typed with separators is one number; the SIM stays selectable.
 	h := newHarness(t)
 	h.run()
-	h.message(user, "/sms 0412 345 678")
+	h.message(user, "/sms @5678 0412 345 678")
 	h.message(user, "/sms @work (65) 9123-4567")
 	h.waitFor("prompts", func() bool { _, prompts, _, _ := h.tg.shown(); return len(prompts) == 2 })
 	_, prompts, _, _ := h.tg.shown()
@@ -354,12 +354,12 @@ func TestShutdownEndsAPendingSMS(t *testing.T) {
 func TestSharedNameSelectsNoSIMByItself(t *testing.T) {
 	// Two of the user's SIMs have the same name: a command must not pick one of them silently.
 	routes := []config.Route{{ICCID: "89000000000000001111", Name: "Work"}, {ICCID: "89000000000000002222", Name: "work"}}
-	if _, typed, err := pickRoute(routes, "@work +6591234567"); !errors.Is(err, errSharedName) || !strings.EqualFold(typed, "work") {
+	if _, typed, err := pickRoutes(routes, "@work +6591234567"); !errors.Is(err, errSharedName) || !strings.EqualFold(typed, "work") {
 		t.Fatalf("err=%v, typed %q", err, typed)
 	}
-	route, rest, err := pickRoute(routes, "@2222 +6591234567")
-	if err != nil || route.ICCID != routes[1].ICCID || rest != "+6591234567" {
-		t.Fatalf("route %v, rest %q, err %v", route, rest, err)
+	picked, rest, err := pickRoutes(routes, "@2222 +6591234567")
+	if err != nil || len(picked) != 1 || picked[0].ICCID != routes[1].ICCID || rest != "+6591234567" {
+		t.Fatalf("routes %v, rest %q, err %v", picked, rest, err)
 	}
 
 	// A label that fits both, as two unnamed SIMs with one configured number, picks neither.

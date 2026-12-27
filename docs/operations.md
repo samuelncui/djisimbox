@@ -6,7 +6,7 @@
 
 The easiest way is the guide: run `sudo djisimbox setup`. It lists the connected SIMs and the people who recently wrote to the bot, lets you choose recipients and the language, and restarts the service. It rewrites `/etc/djisimbox/config.yaml`, so comments you added by hand are not kept.
 
-To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the people the bot sends its notifications to, by their Telegram user ID; groups are not supported. People listed here can also use the bot's buttons and commands; with phone calls set up, the first person is the one rung for incoming calls and must be a contact of the phone-call account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
+To edit by hand instead, open `/etc/djisimbox/config.yaml`. Each SIM has an entry in `routes`; that route's `recipients` lists the people the bot sends its notifications to, by their Telegram user ID; groups are not supported. People listed here can also use the bot's buttons and commands; with phone calls set up, the first person is the one rung for incoming calls. That person, and anyone else who wants to call through the bot, must be a contact of the phone-call account. This example sends the first SIM's notifications to two people and the second SIM's to another person. Replace all IDs. Comments start with `#`:
 
 ```yaml
 version: 2

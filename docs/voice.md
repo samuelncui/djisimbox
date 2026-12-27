@@ -32,7 +32,7 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 | `/hangup` | Ends the current call |
 | `/sms`, `/sms NUMBER` | Sends an SMS in two messages: first the number, then the text as a reply to the bot's question, which shows the number. The bot replies with the result. Works without phone calls too |
 
-With several SIMs, the first SIM you receive is used. Pick another by putting `@` and its name or the last four or more characters of its ICCID right after the command, for example `/call @Work SIM +6591234567` or `/sms @5678 +6591234567`. Any other message gets the list of commands.
+When you are a recipient of several SIMs, the bot first asks which one to use; tap its button. It does not ask when only one can do it, and replies to a notice and the buttons under it always use the SIM the notice is about. To skip the question, put `@` and the SIM's name or the last four or more characters of its ICCID right after the command, for example `/call @Work SIM +6591234567` or `/sms @5678 +6591234567`. Any other message gets the list of commands.
 
 ## Keep a SIM out of phone calls
 
@@ -42,7 +42,7 @@ For example a roaming SIM, whose calls cost extra. Add `calls: false` under its 
 - Nobody can call out from the SIM, its notices have no Call back button, and calling the phone-call account does not call back its callers.
 - SMS work as before.
 
-Running the guide again keeps this setting. When this SIM is the first one you receive, a bare number, a shared contact and `/call` without `@` are refused: use `/call @` and another SIM, or move this SIM further down in the configuration.
+Running the guide again keeps this setting. The SIM is not offered when you pick one for a call.
 
 ## Limits
 
