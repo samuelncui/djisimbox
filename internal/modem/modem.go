@@ -18,19 +18,20 @@ import (
 )
 
 const (
-	service       = "org.freedesktop.ModemManager1"
-	root          = dbus.ObjectPath("/org/freedesktop/ModemManager1")
-	modemIF       = service + ".Modem"
-	messagingIF   = modemIF + ".Messaging"
-	smsIF         = service + ".Sms"
-	simIF         = service + ".Sim"
-	propertiesIF  = "org.freedesktop.DBus.Properties"
-	objectsIF     = "org.freedesktop.DBus.ObjectManager"
-	stateDisabled = int32(3)
-	smsReceiving  = uint32(2)
-	smsReceived   = uint32(3)
-	pduDeliver    = uint32(1)
-	maxTextBytes  = 256 * 1024
+	service         = "org.freedesktop.ModemManager1"
+	root            = dbus.ObjectPath("/org/freedesktop/ModemManager1")
+	modemIF         = service + ".Modem"
+	messagingIF     = modemIF + ".Messaging"
+	smsIF           = service + ".Sms"
+	simIF           = service + ".Sim"
+	propertiesIF    = "org.freedesktop.DBus.Properties"
+	objectsIF       = "org.freedesktop.DBus.ObjectManager"
+	stateDisabled   = int32(3)
+	stateRegistered = int32(8)
+	smsReceiving    = uint32(2)
+	smsReceived     = uint32(3)
+	pduDeliver      = uint32(1)
+	maxTextBytes    = 256 * 1024
 )
 
 // ErrSourcesChanged asks the supervisor to rebuild RAM state from retained modem originals.
@@ -84,6 +85,9 @@ type Device struct {
 	owner     string
 }
 
+// Registered reports whether the modem is on a network, at home or roaming, so that its SIM can receive.
+func (d Device) Registered() bool { return d.State >= stateRegistered }
+
 // Client owns a private D-Bus connection; Close interrupts blocked bus operations.
 type Client struct {
 	conn   *dbus.Conn
@@ -97,6 +101,8 @@ type Client struct {
 	notices map[string]localNotice
 	// incomplete holds the multipart SMS that still miss parts; only reconciliation uses it.
 	incomplete map[incompleteKey]incompleteSMS
+	// reread holds the incomplete SMS of a modem whose messages are being read again, until they have been.
+	reread map[modemKey][]incompleteSMS
 	// sending counts the SMS being sent per modem, and sent holds those whose delivery may still be reported.
 	sending map[dbus.ObjectPath]int
 	sent    map[reportKey]sentSMS
