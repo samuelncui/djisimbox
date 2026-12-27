@@ -176,6 +176,19 @@ func (b *Bot) send(ctx context.Context, chatID string, text string, markup any) 
 	return result.MessageID, nil
 }
 
+// Edit replaces the text of a message the bot sent.
+func (b *Bot) Edit(ctx context.Context, chatID string, messageID int64, text string) error {
+	if !validChatID(chatID) {
+		return &Error{Permanent: true, kind: "invalid chat ID"}
+	}
+	var result json.RawMessage
+	return b.call(ctx, "editMessageText", struct {
+		ChatID    string `json:"chat_id"`
+		MessageID int64  `json:"message_id"`
+		Text      string `json:"text"`
+	}{ChatID: chatID, MessageID: messageID, Text: text}, maxResponseBytes, &result)
+}
+
 // ClearKeyboard removes the buttons under a message the bot sent.
 func (b *Bot) ClearKeyboard(ctx context.Context, chatID string, messageID int64) error {
 	if !validChatID(chatID) {

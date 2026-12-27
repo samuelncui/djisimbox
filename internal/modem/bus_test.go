@@ -34,6 +34,8 @@ type fakeManager struct {
 	voice   atomic.Bool
 	// stamp holds the SMS timestamp string; empty leaves the property absent.
 	stamp atomic.Value
+	// report makes the SMS object a delivery report with this TP-Status, about the SMS with reference 7.
+	report atomic.Pointer[uint32]
 }
 
 func (m *fakeManager) GetManagedObjects() (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, *dbus.Error) {
@@ -89,6 +91,10 @@ func fakeService(t *testing.T, address string, state uint32) *fakeManager {
 				"PduType": dbus.MakeVariant(pduDeliver), "Text": dbus.MakeVariant("你好 🌍")}
 			if stamp, _ := m.stamp.Load().(string); stamp != "" {
 				values["Timestamp"] = dbus.MakeVariant(stamp)
+			}
+			if status := m.report.Load(); status != nil {
+				values["PduType"], values["MessageReference"] = dbus.MakeVariant(pduStatusReport), dbus.MakeVariant(uint32(7))
+				values["DeliveryState"] = dbus.MakeVariant(*status)
 			}
 			select {
 			case m.read <- struct{}{}:

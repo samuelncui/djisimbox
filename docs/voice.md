@@ -30,7 +30,7 @@ While a call is connected, the bot shows a keypad: tap a key to send its tone, f
 | Call the phone-call account on Telegram | It calls back your last caller |
 | Digits during a call | Keypad tones, like the keypad's buttons |
 | `/hangup` | Ends the current call |
-| `/sms`, `/sms NUMBER` | Sends an SMS in two messages: first the number, then the text as a reply to the bot's question, which shows the number. The bot replies with the result. Works without phone calls too |
+| `/sms`, `/sms NUMBER` | Sends an SMS in two messages: first the number, then the text as a reply to the bot's question, which shows the number. The bot replies with the result; if the carrier supports delivery reports, that reply changes to "SMS delivered" and the time it took once the other phone has it. Works without phone calls too |
 
 When you are a recipient of several SIMs, the bot first asks which one to use; tap its button. It does not ask when only one can do it, and replies to a notice and the buttons under it always use the SIM the notice is about. To skip the question, put `@` and the SIM's name or the last four or more characters of its ICCID right after the command, for example `/call @Work SIM +6591234567` or `/sms @5678 +6591234567`. Any other message gets the list of commands.
 

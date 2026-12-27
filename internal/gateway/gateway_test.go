@@ -44,6 +44,8 @@ type fakeModem struct {
 	sms      []string
 	// sendSMS, when set, decides how a send ends.
 	sendSMS func(context.Context) error
+	// report tells the sender of the last SMS about its delivery.
+	report func(modem.DeliveryReport)
 }
 
 func (m *fakeModem) Devices(ctx context.Context) ([]modem.Device, error) {
@@ -71,10 +73,12 @@ func (m *fakeModem) SendDTMF(_ context.Context, call dbus.ObjectPath, digits str
 	return nil
 }
 
-func (m *fakeModem) SendSMS(ctx context.Context, device dbus.ObjectPath, number, text string) error {
+func (m *fakeModem) SendSMS(ctx context.Context, device dbus.ObjectPath, number, text string,
+	report func(modem.DeliveryReport)) error {
 	m.mu.Lock()
 	m.sms = append(m.sms, string(device)+" "+number+" "+text)
 	send := m.sendSMS
+	m.report = report
 	m.mu.Unlock()
 	if send != nil {
 		return send(ctx)
@@ -134,6 +138,8 @@ type fakeTelegram struct {
 	// ringErr fails every Telegram call; unreachable is a chat the bot cannot send to.
 	ringErr     error
 	unreachable string
+	// uneditable refuses changes to messages.
+	uneditable bool
 	// to is the chat of each message in sent.
 	to []string
 	// sent and keyboards are the messages other than the in-call keypad, which goes to keypads.
@@ -187,6 +193,16 @@ func (t *fakeTelegram) Prompt(_ context.Context, _ string, text string) (int64, 
 	defer t.mu.Unlock()
 	t.prompts = append(t.prompts, text)
 	return 50, nil
+}
+
+func (t *fakeTelegram) Edit(_ context.Context, _ string, id int64, text string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.uneditable || id < 1 || id > int64(len(t.sent)) {
+		return errors.New("message can't be edited")
+	}
+	t.sent[id-1] = text
+	return nil
 }
 
 func (t *fakeTelegram) ClearKeyboard(_ context.Context, _ string, id int64) error {

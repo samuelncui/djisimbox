@@ -50,6 +50,9 @@ type fakeMessaging struct{ v *fakeVoice }
 func (o fakeMessaging) Create(properties map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
 	number, _ := properties["number"].Value().(string)
 	text, _ := properties["text"].Value().(string)
+	if wanted, _ := properties["delivery-report-request"].Value().(bool); wanted {
+		text += " (report)"
+	}
 	o.v.record("Create:" + number + ":" + text)
 	return root + "/SMS/5", nil
 }
@@ -61,6 +64,8 @@ func (o fakeMessaging) Delete(path dbus.ObjectPath) *dbus.Error {
 
 type fakeSMS struct {
 	v *fakeVoice
+	// refuse makes the modem refuse the SMS.
+	refuse bool
 	// hold, when set, delays the answer to Send until it is closed.
 	hold chan struct{}
 }
@@ -69,6 +74,9 @@ func (o fakeSMS) Send() *dbus.Error {
 	o.v.record("Send")
 	if o.hold != nil {
 		<-o.hold
+	}
+	if o.refuse {
+		return dbus.NewError(service+".Error.Core.WrongState", nil)
 	}
 	return nil
 }
@@ -196,7 +204,7 @@ func TestCallControlContract(t *testing.T) {
 	if err := c.DeleteCall(ctx, modemPath, callPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SendSMS(ctx, modemPath, "+6591234567", "你好"); err != nil {
+	if err := c.SendSMS(ctx, modemPath, "+6591234567", "你好", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -237,7 +245,7 @@ func TestSendSMSWithoutAnswer(t *testing.T) {
 	// The caller gives up first.
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	err := c.SendSMS(ctx, modemPath, "+6591234567", "text")
+	err := c.SendSMS(ctx, modemPath, "+6591234567", "text", nil)
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
 	}

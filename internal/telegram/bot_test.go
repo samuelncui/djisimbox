@@ -515,6 +515,9 @@ func TestSendMarkup(t *testing.T) {
 	if _, err := bot.Prompt(context.Background(), "700000001", "text?"); err != nil {
 		t.Fatal(err)
 	}
+	if err := bot.Edit(context.Background(), "700000001", 7, "delivered"); err != nil {
+		t.Fatal(err)
+	}
 	if err := bot.ClearKeyboard(context.Background(), "700000001", 7); err != nil {
 		t.Fatal(err)
 	}
@@ -528,6 +531,7 @@ func TestSendMarkup(t *testing.T) {
 	for _, want := range []string{
 		`"reply_markup":{"inline_keyboard":[[{"text":"Call back","callback_data":"call"}]]}`,
 		`"reply_markup":{"force_reply":true}`,
+		`editMessageText {"chat_id":"700000001","message_id":7,"text":"delivered"}`,
 		`editMessageReplyMarkup {"chat_id":"700000001","message_id":7,"reply_markup":{"inline_keyboard":[]}}`,
 		`answerCallbackQuery {"callback_query_id":"press-1","text":"Calling you"}`,
 		`setMyCommands {"commands":[{"command":"call","description":"Call a number"}]}`,

@@ -155,7 +155,10 @@ func refused(err error) bool {
 // SendSMS sends a text from a modem's SIM and removes the sent message from the
 // modem's list afterwards; ModemManager splits long text into parts. When ctx ends
 // before ModemManager answers, or its answer does not tell, the error matches ErrOutcomeUnknown.
-func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string) error {
+// report hears later what the network says about the delivery, if it does; for a long text that is
+// about its last part. It is called from the goroutine that reads the modems, so it must not block.
+func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string,
+	report func(DeliveryReport)) error {
 	if number == "" || text == "" {
 		return errors.New("send SMS: number and text are required")
 	}
@@ -164,7 +167,8 @@ func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, tex
 	createCtx, cancel := context.WithTimeout(ctx, controlTimeout)
 	defer cancel()
 	var sms dbus.ObjectPath
-	properties := map[string]dbus.Variant{"number": dbus.MakeVariant(number), "text": dbus.MakeVariant(text)}
+	properties := map[string]dbus.Variant{"number": dbus.MakeVariant(number), "text": dbus.MakeVariant(text),
+		"delivery-report-request": dbus.MakeVariant(report != nil)}
 	err := c.conn.Object(service, modem).CallWithContext(createCtx, messagingIF+".Create", 0, properties).Store(&sms)
 	if err != nil {
 		return safeError("create SMS", err)
@@ -173,10 +177,13 @@ func (c *Client) SendSMS(ctx context.Context, modem dbus.ObjectPath, number, tex
 	// ModemManager bounds the sending of every part itself and always answers, so the call outlives ctx.
 	// The message is deleted only after that answer: one still being sent must stay on the modem.
 	answer := make(chan error, 1)
+	c.sendStarted(modem)
 	go func() {
 		background := context.WithoutCancel(ctx)
 		err := c.conn.Object(service, sms).CallWithContext(background, smsIF+".Send", 0).Err
+		c.sendEnded(background, modem, sms, err == nil, report)
 		_ = c.conn.Object(service, modem).CallWithContext(background, messagingIF+".Delete", 0, sms).Err
+		c.Wake() // For a delivery report that was held back meanwhile.
 		answer <- err
 	}()
 	select {

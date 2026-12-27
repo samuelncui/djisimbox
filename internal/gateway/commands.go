@@ -36,6 +36,8 @@ type words struct {
 	busy, noCall, noPhone, callsOff, pickSIM, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
 	// Why an SMS or a SIM is not usable now.
 	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
+	// What the network says later about an SMS, and how long that took.
+	smsDelivered, smsRetrying, smsUndelivered, seconds, minutes, hours string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
 	noMedia, phoneStopped string
 	callReasons           map[telegram.Reason]string
@@ -56,28 +58,32 @@ var replies = map[string]words{
 			"通话中：用弹出的拨号盘按键或挂断，也可以直接发数字\n" +
 			"/hangup：挂断当前通话\n" +
 			"用 Telegram 打给通话账号：回拨最近一个来电",
-		helpSIMs:      "有多张卡可用时，会先问你用哪张；也可以在命令后加 @卡名或 ICCID 尾号直接指定，例如 /sms @5678 +6591234567",
-		busy:          "正在通话中，请稍后再试。",
-		noCall:        "当前没有进行中的通话。",
-		noPhone:       "没有设置电话功能。",
-		callsOff:      "这张卡设置为不打电话。",
-		pickSIM:       "请先点那条消息下面的按钮，选一张卡；按钮没有了就重新发命令。",
-		unknownSIM:    "找不到这张卡：%s",
-		sharedName:    "有几张卡都叫 %s，分不清是哪张。请重新发命令，在后面加 @ 和 ICCID 末尾至少四位。",
-		badNumber:     "号码无效：%s",
-		unavailable:   "这张卡现在不能通话：%s",
-		noCallback:    "没有可以回拨的来电。",
-		smsSent:       "短信已发送到 %s",
-		smsFailed:     "短信没有发出：%s",
-		smsNumberOnly: "/sms 后面只写号码，短信内容在下一条消息里发。",
-		smsPending:    "发给 %s 的短信还没有结果。请先不要重发，有结果我会告诉你。",
-		smsUnknown:    "无法确定发给 %s 的短信是否已经发出。",
-		smsRefused:    "模块拒绝发送这条短信，详情见日志",
-		noModem:       "SIM 卡不在任何已连接的模块上",
-		noAudio:       "这个模块的通话音频还没有就绪",
-		seeLog:        "详情见日志",
-		noMedia:       "Telegram 电话已接起，但声音没有接通。请检查设备所在的网络是否允许 UDP。",
-		phoneStopped:  "电话功能已停用：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。短信照常收发。",
+		helpSIMs:       "有多张卡可用时，会先问你用哪张；也可以在命令后加 @卡名或 ICCID 尾号直接指定，例如 /sms @5678 +6591234567",
+		busy:           "正在通话中，请稍后再试。",
+		noCall:         "当前没有进行中的通话。",
+		noPhone:        "没有设置电话功能。",
+		callsOff:       "这张卡设置为不打电话。",
+		pickSIM:        "请先点那条消息下面的按钮，选一张卡；按钮没有了就重新发命令。",
+		unknownSIM:     "找不到这张卡：%s",
+		sharedName:     "有几张卡都叫 %s，分不清是哪张。请重新发命令，在后面加 @ 和 ICCID 末尾至少四位。",
+		badNumber:      "号码无效：%s",
+		unavailable:    "这张卡现在不能通话：%s",
+		noCallback:     "没有可以回拨的来电。",
+		smsSent:        "短信已发送到 %s",
+		smsFailed:      "短信没有发出：%s",
+		smsNumberOnly:  "/sms 后面只写号码，短信内容在下一条消息里发。",
+		smsPending:     "发给 %s 的短信还没有结果。请先不要重发，有结果我会告诉你。",
+		smsUnknown:     "无法确定发给 %s 的短信是否已经发出。",
+		smsRefused:     "模块拒绝发送这条短信，详情见日志",
+		smsDelivered:   "短信已送达 %s，用时 %s",
+		smsRetrying:    "发给 %s 的短信暂时没有送到，运营商还在重试。",
+		smsUndelivered: "发给 %s 的短信没有送到，运营商已不再重试。",
+		seconds:        "%d 秒", minutes: "%d 分钟", hours: "%d 小时",
+		noModem:      "SIM 卡不在任何已连接的模块上",
+		noAudio:      "这个模块的通话音频还没有就绪",
+		seeLog:       "详情见日志",
+		noMedia:      "Telegram 电话已接起，但声音没有接通。请检查设备所在的网络是否允许 UDP。",
+		phoneStopped: "电话功能已停用：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。短信照常收发。",
 		callReasons: map[telegram.Reason]string{
 			telegram.ReasonOther:      "Telegram 电话没有打通，详情见日志。",
 			telegram.ReasonNotContact: "Telegram 电话没有打通：通话账号和你还没有互加联系人。",
@@ -101,27 +107,31 @@ var replies = map[string]words{
 			"During a call: tap the keypad that appears for tones or to hang up, or send digits\n" +
 			"/hangup: end the current call\n" +
 			"Call the phone-call account on Telegram: call back the last caller",
-		helpSIMs:      "With several SIMs I ask which one to use; or name it after the command by @name or the ICCID's last digits, such as /sms @5678 +6591234567",
-		busy:          "A call is in progress. Try again later.",
-		noCall:        "No call is in progress.",
-		noPhone:       "Phone calls are not set up.",
-		callsOff:      "Phone calls are off for this SIM.",
-		pickSIM:       "First tap a button under that message to pick a SIM. If the buttons are gone, send the command again.",
-		unknownSIM:    "No such SIM: %s",
-		sharedName:    "Several SIMs are named %s. Send the command again with @ and the last four or more characters of the ICCID.",
-		badNumber:     "Not a phone number: %s",
-		unavailable:   "This SIM cannot make calls now: %s",
-		noCallback:    "There is no incoming call to call back.",
-		smsSent:       "SMS sent to %s",
-		smsFailed:     "SMS not sent: %s",
-		smsNumberOnly: "Put only the number after /sms; send the SMS text in the next message.",
-		smsPending:    "No result yet for the SMS to %s. Do not send it again; I will tell you the result.",
-		smsUnknown:    "It is unknown whether the SMS to %s was sent.",
-		smsRefused:    "the modem refused this SMS; details in the log",
-		noModem:       "the SIM is not in a connected modem",
-		noAudio:       "call audio is not ready for this modem",
-		seeLog:        "details in the log",
-		noMedia:       "You answered the Telegram call, but the sound did not connect. Check that the device's network allows UDP.",
+		helpSIMs:       "With several SIMs I ask which one to use; or name it after the command by @name or the ICCID's last digits, such as /sms @5678 +6591234567",
+		busy:           "A call is in progress. Try again later.",
+		noCall:         "No call is in progress.",
+		noPhone:        "Phone calls are not set up.",
+		callsOff:       "Phone calls are off for this SIM.",
+		pickSIM:        "First tap a button under that message to pick a SIM. If the buttons are gone, send the command again.",
+		unknownSIM:     "No such SIM: %s",
+		sharedName:     "Several SIMs are named %s. Send the command again with @ and the last four or more characters of the ICCID.",
+		badNumber:      "Not a phone number: %s",
+		unavailable:    "This SIM cannot make calls now: %s",
+		noCallback:     "There is no incoming call to call back.",
+		smsSent:        "SMS sent to %s",
+		smsFailed:      "SMS not sent: %s",
+		smsNumberOnly:  "Put only the number after /sms; send the SMS text in the next message.",
+		smsPending:     "No result yet for the SMS to %s. Do not send it again; I will tell you the result.",
+		smsUnknown:     "It is unknown whether the SMS to %s was sent.",
+		smsRefused:     "the modem refused this SMS; details in the log",
+		smsDelivered:   "SMS delivered to %s after %s",
+		smsRetrying:    "The SMS to %s has not arrived yet; the carrier keeps trying.",
+		smsUndelivered: "The SMS to %s was not delivered, and the carrier has given up.",
+		seconds:        "%d s", minutes: "%d min", hours: "%d h",
+		noModem: "the SIM is not in a connected modem",
+		noAudio: "call audio is not ready for this modem",
+		seeLog:  "details in the log",
+		noMedia: "You answered the Telegram call, but the sound did not connect. Check that the device's network allows UDP.",
 		phoneStopped: "Phone calls are off: the phone-call account has to sign in again. Run sudo djisimbox setup " +
 			"on the device. SMS keep working.",
 		callReasons: map[telegram.Reason]string{
@@ -534,9 +544,30 @@ func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, n
 		return
 	}
 
-	// Wait for the modem's report, saying once that it is still pending.
+	// A report of the delivery can come at any time from now on. It goes into the message that says how the
+	// send went, so it waits for that one; answered holds its ID.
+	var id int64
+	answered := make(chan int64, 1)
+	defer func() { answered <- id }()
+	retrying := false
+	report := func(r modem.DeliveryReport) {
+		// Someone who was told of trouble is also told that it is over, which a changed message would not do.
+		late := retrying
+		retrying = r.Outcome == modem.DeliveryRetrying
+		g.tasks.Go(func() {
+			id := <-answered
+			answered <- id
+			if late {
+				id = 0
+			}
+			g.smsReported(ctx, user, number, id, r)
+		})
+	}
+
+	// Wait for the modem's answer, saying once that it is still pending.
+	started := time.Now()
 	result := make(chan error, 1)
-	go func() { result <- g.modem.SendSMS(ctx, devices[i].Path, number, body) }()
+	go func() { result <- g.modem.SendSMS(ctx, devices[i].Path, number, body, report) }()
 	select {
 	case err = <-result:
 	case <-time.After(g.smsWait):
@@ -554,8 +585,49 @@ func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, n
 	case err != nil:
 		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().smsRefused))
 	default:
-		g.send(ctx, user, fmt.Sprintf(g.words().smsSent, number))
+		g.log.Info("SMS sent", "modem", devices[i].Path, "seconds", time.Since(started).Seconds())
+		id = g.sendWith(ctx, user, fmt.Sprintf(g.words().smsSent, number), nil)
 	}
+}
+
+// smsReported tells the user what became of an SMS after it was sent. A delivery only changes sent, the message
+// that said so, unless that is 0; anything else is news.
+func (g *Gateway) smsReported(ctx context.Context, user int64, number string, sent int64, r modem.DeliveryReport) {
+	g.log.Info("SMS delivery reported", "outcome", r.Outcome, "seconds", r.After.Seconds())
+	switch r.Outcome {
+	case modem.Delivered:
+		g.replace(ctx, user, sent, fmt.Sprintf(g.words().smsDelivered, number, g.elapsed(r.After)))
+	case modem.DeliveryRetrying:
+		g.send(ctx, user, fmt.Sprintf(g.words().smsRetrying, number))
+	case modem.Undelivered:
+		g.send(ctx, user, fmt.Sprintf(g.words().smsUndelivered, number))
+	}
+}
+
+// replace changes the text of a message to the user, or sends a new one when it cannot.
+func (g *Gateway) replace(ctx context.Context, user, id int64, text string) {
+	if id != 0 {
+		editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		err := g.chat.Edit(editCtx, strconv.FormatInt(user, 10), id, text)
+		if err == nil {
+			return
+		}
+		g.log.Warn("message not changed", "error", err)
+	}
+	g.send(ctx, user, text)
+}
+
+// elapsed words a duration in the largest unit that keeps it above one.
+func (g *Gateway) elapsed(d time.Duration) string {
+	w := g.words()
+	switch {
+	case d < 2*time.Minute:
+		return fmt.Sprintf(w.seconds, max(1, int(d.Round(time.Second)/time.Second)))
+	case d < 2*time.Hour:
+		return fmt.Sprintf(w.minutes, int(d/time.Minute))
+	}
+	return fmt.Sprintf(w.hours, int(d/time.Hour))
 }
 
 // later sends a reply without holding up the caller.

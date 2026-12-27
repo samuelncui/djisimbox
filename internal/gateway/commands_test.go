@@ -186,6 +186,52 @@ func TestSMSCommand(t *testing.T) {
 	}
 }
 
+func TestDeliveryReports(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		uneditable bool
+		reports    []modem.DeliveryReport
+		want       []string
+	}{
+		{"delivered", false, []modem.DeliveryReport{{Outcome: modem.Delivered, After: 2600 * time.Millisecond}},
+			[]string{"SMS delivered to +6591234567 after 3 s"}},
+		{"delivered after a while", false, []modem.DeliveryReport{{Outcome: modem.DeliveryRetrying, After: time.Minute},
+			{Outcome: modem.Delivered, After: 3 * time.Hour}},
+			[]string{"SMS sent to +6591234567", "The SMS to +6591234567 has not arrived yet; the carrier keeps trying.",
+				"SMS delivered to +6591234567 after 3 h"}},
+		{"not delivered", false, []modem.DeliveryReport{{Outcome: modem.Undelivered}},
+			[]string{"SMS sent to +6591234567", "The SMS to +6591234567 was not delivered, and the carrier has given up."}},
+		{"nothing known", false, []modem.DeliveryReport{{Outcome: modem.DeliveryUnconfirmed}}, []string{"SMS sent to +6591234567"}},
+		{"message gone", true, []modem.DeliveryReport{{Outcome: modem.Delivered, After: 5 * time.Minute}},
+			[]string{"SMS sent to +6591234567", "SMS delivered to +6591234567 after 5 min"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The first report comes before the answer to the user is out.
+			h := newHarness(t)
+			h.tg.uneditable = test.uneditable
+			h.modem.sendSMS = func(context.Context) error {
+				h.modem.mu.Lock()
+				report := h.modem.report
+				h.modem.mu.Unlock()
+				report(test.reports[0])
+				return nil
+			}
+			h.run()
+			h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi",
+				Replied: telegram.FormatSMSPrompt(config.LanguageEnglish, "work", "+6591234567", false)})
+			h.waitFor("answer", func() bool { return len(h.tg.records()) >= min(2, len(test.want)) })
+			for _, report := range test.reports[1:] {
+				h.modem.report(report)
+			}
+			h.waitFor("reports", func() bool { return slices.Equal(h.tg.records(), test.want) })
+			time.Sleep(20 * time.Millisecond)
+			if got := h.tg.records(); !slices.Equal(got, test.want) {
+				t.Fatalf("shown %q", got)
+			}
+		})
+	}
+}
+
 func TestUserPicksTheSIM(t *testing.T) {
 	const number = "+6591234567"
 	press := func(h *harness, i, row int) {

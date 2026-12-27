@@ -40,7 +40,7 @@ type Modem interface {
 	SendDTMF(ctx context.Context, call dbus.ObjectPath, digits string) error
 	CallState(ctx context.Context, call dbus.ObjectPath) (int32, error)
 	DeleteCall(ctx context.Context, modem, call dbus.ObjectPath) error
-	SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string) error
+	SendSMS(ctx context.Context, modem dbus.ObjectPath, number, text string, report func(modem.DeliveryReport)) error
 }
 
 // Phone is the Telegram user account that places and takes calls.
@@ -58,6 +58,8 @@ type Chat interface {
 	Send(ctx context.Context, chatID, text string, keyboard telegram.Keyboard) (int64, error)
 	// Prompt asks for text that comes back as a reply to the prompt.
 	Prompt(ctx context.Context, chatID, text string) (int64, error)
+	// Edit replaces the text of a message.
+	Edit(ctx context.Context, chatID string, messageID int64, text string) error
 	ClearKeyboard(ctx context.Context, chatID string, messageID int64) error
 	// Answer acknowledges a button press, showing text briefly when it is not empty.
 	Answer(ctx context.Context, pressID, text string) error

@@ -97,6 +97,9 @@ type Client struct {
 	notices map[string]localNotice
 	// incomplete holds the multipart SMS that still miss parts; only reconciliation uses it.
 	incomplete map[incompleteKey]incompleteSMS
+	// sending counts the SMS being sent per modem, and sent holds those whose delivery may still be reported.
+	sending map[dbus.ObjectPath]int
+	sent    map[reportKey]sentSMS
 	// waitingSIM holds modems already reported as having no SIM, so the report is not repeated.
 	waitingSIM map[dbus.ObjectPath]bool
 }

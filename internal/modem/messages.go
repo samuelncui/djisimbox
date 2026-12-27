@@ -39,6 +39,10 @@ func (c *Client) reconcileMessages(ctx context.Context, device Device,
 			c.log.Warn("SMS read deferred", "modem", device.Path, "error", err)
 			continue
 		}
+		if isReport(values) {
+			c.takeReport(ctx, device, path, values)
+			continue
+		}
 		waited := c.waited(device, path, values, time.Now())
 		if waited > incompleteTTL {
 			c.removeStale(ctx, device, path)
