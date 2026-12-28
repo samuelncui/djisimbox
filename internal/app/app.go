@@ -108,7 +108,8 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 				SubjectUndisplayable: message.MMS.SubjectUndisplayable,
 				Size:                 message.MMS.Size, Expiry: message.MMS.Expiry})}
 		case modem.IncompleteSMS:
-			parts = []string{telegram.FormatIncomplete(telegram.Message{Language: language, Label: label, Sender: message.Sender})}
+			parts = []string{telegram.FormatIncomplete(telegram.Message{Language: language, Label: label, Sender: message.Sender},
+				message.Leftover)}
 		default:
 			return errors.New("unsupported notification kind")
 		}

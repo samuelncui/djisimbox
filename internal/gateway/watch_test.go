@@ -51,10 +51,10 @@ func TestRecipientsHearOfASIMThatCannotReceive(t *testing.T) {
 	at(10, 0, searching)
 
 	// A lasting one is told once to every recipient of the SIM, by the number it had, with the reason.
-	gone := "+6581234567 has not been able to receive SMS or calls for 5 minutes: " +
-		"the SIM is not in a connected modem. You will be told when it can again."
-	silent := "work has not been able to receive SMS or calls for 5 minutes: " +
-		"it is not on a carrier's network. You will be told when it can again."
+	gone := "+6581234567 cannot receive SMS or calls. This started more than 5 minutes ago. Cause: " +
+		"no connected modem has this SIM. I will tell you when it works again."
+	silent := "work cannot receive SMS or calls. This started more than 5 minutes ago. Cause: " +
+		"this SIM is not connected to the network of its carrier. I will tell you when it works again."
 	at(11, 0, searching, gone, silent, silent)
 	if !slices.Equal(h.tg.to, []string{"700000001", "700000001", "42"}) {
 		t.Fatalf("told %q", h.tg.to)
@@ -62,8 +62,8 @@ func TestRecipientsHearOfASIMThatCannotReceive(t *testing.T) {
 	at(60, 0, searching)
 
 	// So is the end of it.
-	at(61, ok, searching, "+6581234567 can receive SMS and calls again.")
-	at(62, ok, ok, "work can receive SMS and calls again.", "work can receive SMS and calls again.")
+	at(61, ok, searching, "+6581234567 works again. It can receive SMS and calls.")
+	at(62, ok, ok, "work works again. It can receive SMS and calls.", "work works again. It can receive SMS and calls.")
 	at(63, ok, ok)
 }
 
@@ -138,8 +138,8 @@ func TestSIMNoticesAreTriedAgain(t *testing.T) {
 	h.tg.unreachable = ""
 	h.gw.checkSIMs(context.Background(), watched, now.Add(8*time.Minute))
 	h.gw.checkSIMs(context.Background(), watched, now.Add(9*time.Minute))
-	if want := []string{"ICCID ending 5678 has not been able to receive SMS or calls for 5 minutes: details in the log. " +
-		"You will be told when it can again.", "ICCID ending 5678 can receive SMS and calls again."}; !slices.Equal(h.tg.sent, want) {
+	if want := []string{"ICCID ending 5678 cannot receive SMS or calls. This started more than 5 minutes ago. Cause: unknown, but the log of the device has the details. " +
+		"I will tell you when it works again.", "ICCID ending 5678 works again. It can receive SMS and calls."}; !slices.Equal(h.tg.sent, want) {
 		t.Fatalf("sent %q", h.tg.sent)
 	}
 }

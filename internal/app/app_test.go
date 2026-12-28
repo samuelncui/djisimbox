@@ -163,7 +163,7 @@ func TestMMSNotificationUsesSMSLifecycle(t *testing.T) {
 	}
 	ready := w.queue.Due(time.Now(), 1, nil)
 	want := "彩信 10690000000 → 测试 SIM\n\n" +
-		"大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。"
+		"大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。"
 	if len(ready) != 1 || ready[0].Text != want || inbox.deletes != 0 {
 		t.Fatalf("unexpected MMS notification: %+v deletes=%d", ready, inbox.deletes)
 	}
@@ -187,7 +187,7 @@ func TestIncompleteSMSIsReportedToTheRecipients(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 1, nil)
-	if len(ready) != 1 || ready[0].Text != telegram.FormatIncomplete(telegram.Message{Label: "测试 SIM", Sender: "10086"}) {
+	if len(ready) != 1 || ready[0].Text != telegram.FormatIncomplete(telegram.Message{Label: "测试 SIM", Sender: "10086"}, false) {
 		t.Fatalf("notice %+v", ready)
 	}
 }

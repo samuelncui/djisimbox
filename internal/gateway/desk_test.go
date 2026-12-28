@@ -390,7 +390,7 @@ func TestTheUserIsRungWhenTheAssistantFails(t *testing.T) {
 	h.waitFor("sound on Telegram", func() bool { return peer.sent() > 10 })
 	close(peer.done)
 	records := h.finish()
-	if len(records) != 2 || !slices.ContainsFunc(records, func(r string) bool { return strings.HasPrefix(r, "The AI cannot take this call") }) ||
+	if len(records) != 2 || !slices.ContainsFunc(records, func(r string) bool { return strings.HasPrefix(r, "The AI cannot answer this call") }) ||
 		!slices.ContainsFunc(records, func(r string) bool { return strings.Contains(r, "Result: Answered, duration") }) {
 		t.Errorf("records %q", records)
 	}

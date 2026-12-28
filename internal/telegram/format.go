@@ -26,7 +26,9 @@ const arrow = " → "
 
 // wording holds the fixed notification text for one language.
 type wording struct {
-	call, mms, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, incomplete, iccidEnding string
+	call, mms, time, unknownNumber, subject, unreadable, size, expiry, notDownloaded, iccidEnding string
+	// incomplete is about a long SMS that still misses parts, and leftover about one so old that they do not come.
+	incomplete, leftover string
 	// from precedes the number in notices of v0.2.0 and older, which can still be replied to.
 	from string
 	// Call records after the phone gateway handled a call.
@@ -46,9 +48,12 @@ type wording struct {
 var wordings = map[string]wording{
 	"zh-CN": {call: "来电", mms: "彩信", from: "号码: ", time: "时间: ",
 		unknownNumber: "未知号码", subject: "主题: ", unreadable: "（无法显示）", size: "大小: ", expiry: "有效期至: ",
-		notDownloaded: "内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。", iccidEnding: "ICCID 尾号 ",
-		incomplete: "这条长短信还没有收全，已经等了 1 小时。收全后会照常转发；等满一天还不全，就从模块里删除。",
-		record:     "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
+		notDownloaded: "彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。", iccidEnding: "ICCID 尾号 ",
+		incomplete: "这条短信不完整。它分成几部分发送，有的部分还没有到。现在看不到内容。\n\n" +
+			"你不用操作。收齐后，我会把整条短信发给你。如果一天后还没有收齐，我会删除它。",
+		leftover: "这是一条旧短信的一部分。其他部分不在模块里。你看不到内容。\n\n" +
+			"你可能早就收到了整条短信。如果没有收到，请让对方再发一次。我会删除这一部分。",
+		record: "通话记录", incoming: "来电", outgoing: "去电", number: "号码: ", result: "结果: ",
 		answered: "已接通，时长 ", missed: "未接", declined: "已拒接", failed: "未能接通",
 		callBack: "回拨", replySMS: "回短信", hangUp: "挂断", inCall: "通话中", keypadHint: "点按键发送按键音。",
 		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
@@ -59,10 +64,12 @@ var wordings = map[string]wording{
 		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: "},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
-		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
+		notDownloaded: "The content of the MMS was not downloaded. The download needs the cellular data of this SIM, and the program does not use cellular data. If you need the content, ask the sender to send it in another way.",
 		iccidEnding:   "ICCID ending ",
-		incomplete: "This long SMS is still missing parts after an hour. It will be forwarded once it is complete, " +
-			"or deleted from the modem if that takes more than a day.",
+		incomplete: "This SMS is not complete. It was sent in parts, and some parts are not here yet. You cannot see the text now.\n\n" +
+			"You do not have to do anything. I will send you the full SMS when all parts are here. If parts are still missing after one day, I will delete it.",
+		leftover: "This is one part of an old SMS. The other parts are not on the modem. You cannot see the text.\n\n" +
+			"It is possible that you already received the full SMS. If you did not, ask the sender to send it again. I will delete this part.",
 		record: "Call log", incoming: "incoming", outgoing: "outgoing", number: "Number: ", result: "Result: ",
 		answered: "Answered, duration ", missed: "Missed", declined: "Declined", failed: "Could not connect",
 		callBack: "Call back", replySMS: "Reply by SMS", hangUp: "Hang up", inCall: "On a call",
@@ -307,10 +314,15 @@ func split(text string) []string {
 	return append(parts, text[start:])
 }
 
-// FormatIncomplete renders the notice about a long SMS whose parts have not all arrived.
-func FormatIncomplete(message Message) string {
+// FormatIncomplete renders the notice about a long SMS whose parts have not all arrived, or with leftover, whose
+// parts do not come any more.
+func FormatIncomplete(message Message, leftover bool) string {
 	w := wordingFor(message.Language)
-	return formatHeader(w, "", message.Label, message.Sender) + "\n\n" + w.incomplete
+	text := w.incomplete
+	if leftover {
+		text = w.leftover
+	}
+	return formatHeader(w, "", message.Label, message.Sender) + "\n\n" + text
 }
 
 // formatHeader renders a notice's first line, which ParseHeader reads back: the other party,

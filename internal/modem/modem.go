@@ -59,11 +59,13 @@ type Message struct {
 	// Timestamp is when the network took the SMS, or when the call was first seen here; zero when unknown.
 	Timestamp time.Time
 	// MMS holds an MMS notification's metadata when Kind is MMS.
-	MMS     MMSNotice
-	Path    dbus.ObjectPath
-	Modem   dbus.ObjectPath
-	owner   string
-	removed bool
+	MMS MMSNotice
+	// Leftover says of an IncompleteSMS that it is too old for its missing parts to come.
+	Leftover bool
+	Path     dbus.ObjectPath
+	Modem    dbus.ObjectPath
+	owner    string
+	removed  bool
 }
 
 func (m Message) belongsTo(device Device) bool {

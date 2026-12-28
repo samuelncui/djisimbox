@@ -160,7 +160,7 @@ func TestCallBackWithoutACaller(t *testing.T) {
 		Reject: func(context.Context) error { close(rejected); return nil }})
 	<-rejected
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
-	if reply := h.tg.records()[0]; !strings.Contains(reply, "no incoming call") {
+	if reply := h.tg.records()[0]; !strings.Contains(reply, "no caller to call back") {
 		t.Fatalf("reply %q", reply)
 	}
 	// Strangers cannot call the gateway at all.
@@ -181,7 +181,7 @@ func TestSMSCommand(t *testing.T) {
 	if len(sms) != 1 || sms[0] != string(modemB)+" +6591234567 你好\n第二行" {
 		t.Fatalf("sms %q", sms)
 	}
-	if reply := h.tg.records()[0]; reply != "SMS sent to +6591234567" {
+	if reply := h.tg.records()[0]; reply != "The SMS was sent to +6591234567." {
 		t.Fatalf("reply %q", reply)
 	}
 }
@@ -194,16 +194,16 @@ func TestDeliveryReports(t *testing.T) {
 		want       []string
 	}{
 		{"delivered", false, []modem.DeliveryReport{{Outcome: modem.Delivered, After: 2600 * time.Millisecond}},
-			[]string{"SMS delivered to +6591234567 after 3 s"}},
+			[]string{"The SMS was delivered to +6591234567. It took 3 s."}},
 		{"delivered after a while", false, []modem.DeliveryReport{{Outcome: modem.DeliveryRetrying, After: time.Minute},
 			{Outcome: modem.Delivered, After: 3 * time.Hour}},
-			[]string{"SMS sent to +6591234567", "The SMS to +6591234567 has not arrived yet; the carrier keeps trying.",
-				"SMS delivered to +6591234567 after 3 h"}},
+			[]string{"The SMS was sent to +6591234567.", "The SMS to +6591234567 is not delivered yet. The carrier will try again. You do not have to do anything.",
+				"The SMS was delivered to +6591234567. It took 3 h."}},
 		{"not delivered", false, []modem.DeliveryReport{{Outcome: modem.Undelivered}},
-			[]string{"SMS sent to +6591234567", "The SMS to +6591234567 was not delivered, and the carrier has given up."}},
-		{"nothing known", false, []modem.DeliveryReport{{Outcome: modem.DeliveryUnconfirmed}}, []string{"SMS sent to +6591234567"}},
+			[]string{"The SMS was sent to +6591234567.", "The SMS to +6591234567 was not delivered. The carrier stopped trying. Check the number, or send the SMS again later."}},
+		{"nothing known", false, []modem.DeliveryReport{{Outcome: modem.DeliveryUnconfirmed}}, []string{"The SMS was sent to +6591234567."}},
 		{"message gone", true, []modem.DeliveryReport{{Outcome: modem.Delivered, After: 5 * time.Minute}},
-			[]string{"SMS sent to +6591234567", "SMS delivered to +6591234567 after 5 min"}},
+			[]string{"The SMS was sent to +6591234567.", "The SMS was delivered to +6591234567. It took 5 min."}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// The first report comes before the answer to the user is out.
@@ -270,7 +270,7 @@ func TestUserPicksTheSIM(t *testing.T) {
 	h.waitFor("buttons removed", func() bool { _, _, _, cleared := h.tg.shown(); return len(cleared) == 2 })
 	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "On my way", Replied: h.tg.records()[1]})
 	h.waitFor("hint", func() bool { return len(h.tg.records()) == 3 })
-	if _, _, sent := h.modem.snapshot(); len(sent) != 0 || !strings.Contains(h.tg.records()[2], "tap a button") {
+	if _, _, sent := h.modem.snapshot(); len(sent) != 0 || !strings.Contains(h.tg.records()[2], "Tap a button") {
 		t.Fatalf("sent %q, replied %q", sent, h.tg.records()[2])
 	}
 
@@ -304,7 +304,7 @@ func TestUserPicksTheSIM(t *testing.T) {
 	h.message(user, "/call "+number)
 	press(h, 0, 1)
 	h.waitFor("busy", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
-	if _, _, answers, cleared := h.tg.shown(); answers[0] != "A call is in progress. Try again later." || len(cleared) != 0 {
+	if _, _, answers, cleared := h.tg.shown(); answers[0] != "A call is in progress. Wait until it ends. Then try again." || len(cleared) != 0 {
 		t.Fatalf("answers %q, cleared %v", answers, cleared)
 	}
 
@@ -313,7 +313,7 @@ func TestUserPicksTheSIM(t *testing.T) {
 	h.run()
 	h.gw.Press(context.Background(), telegram.Press{From: 42, ID: "1", Data: "sms-from:" + iccidA, Message: "x"})
 	h.waitFor("answer", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
-	if _, prompts, answers, _ := h.tg.shown(); len(prompts) != 0 || answers[0] != "No such SIM: ICCID ending 5678" {
+	if _, prompts, answers, _ := h.tg.shown(); len(prompts) != 0 || !strings.HasPrefix(answers[0], "There is no such SIM: ICCID ending 5678.") {
 		t.Fatalf("prompts %q, answers %q", prompts, answers)
 	}
 }
@@ -389,7 +389,7 @@ func TestSIMSelectorAndHelp(t *testing.T) {
 	h.message(user, "/hangup")
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
-	for _, want := range []string{"No such SIM: 1234", "Commands (", "No call is in progress."} {
+	for _, want := range []string{"no such SIM: 1234", "Commands (", "There is no call now."} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("replies lack %q:\n%s", want, joined)
 		}
@@ -454,7 +454,7 @@ func TestReplyToNotice(t *testing.T) {
 	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "hi", Replied: stale})
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 3 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
-	for _, want := range []string{"Commands", "No such SIM: old"} {
+	for _, want := range []string{"Commands", "no such SIM: old"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("replies lack %q:\n%s", want, joined)
 		}
@@ -505,7 +505,7 @@ func TestNoticeButtons(t *testing.T) {
 	h.waitFor("answers", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 3 })
 	time.Sleep(50 * time.Millisecond)
 	if _, _, answers, _ := h.tg.shown(); len(answers) != 3 || slices.Index(answers, "") < 0 ||
-		strings.Count(strings.Join(answers, "|"), "No call is in progress.") != 2 {
+		strings.Count(strings.Join(answers, "|"), "There is no call now.") != 2 {
 		t.Fatalf("answers %q", answers)
 	}
 
@@ -539,7 +539,7 @@ func TestWithoutPhoneCalls(t *testing.T) {
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 4 })
 	joined := strings.Join(h.tg.records(), "\n---\n")
 	if strings.Count(joined, "Phone calls are not set up.") != 2 || strings.Contains(joined, "/call") ||
-		!strings.Contains(joined, "SMS sent to +6591234567") {
+		!strings.Contains(joined, "The SMS was sent to +6591234567.") {
 		t.Fatalf("replies:\n%s", joined)
 	}
 	var names []string
@@ -602,7 +602,7 @@ func TestCommandsAskForWhatIsMissing(t *testing.T) {
 	h.run()
 	h.message(user, "/call")
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
-	if _, prompts, _, _ := h.tg.shown(); len(prompts) != 0 || h.tg.records()[0] != "Phone calls are not set up." {
+	if _, prompts, _, _ := h.tg.shown(); len(prompts) != 0 || !strings.HasPrefix(h.tg.records()[0], "Phone calls are not set up.") {
 		t.Fatalf("prompts %q, reply %q", prompts, h.tg.records())
 	}
 }
@@ -631,12 +631,12 @@ func TestSIMKeptOutOfPhoneCalls(t *testing.T) {
 	h.gw.Message(context.Background(), telegram.Incoming{From: user, Text: "/call", Replied: notice})
 	h.gw.Message(context.Background(), telegram.Incoming{From: 42, Contact: "+6591234567"})
 	h.waitFor("replies", func() bool { return len(h.tg.records()) == 5 }) // The first answers the call-back.
-	if joined := strings.Join(h.tg.records(), "\n"); strings.Count(joined, "Phone calls are off for this SIM.") != 4 {
+	if joined := strings.Join(h.tg.records(), "\n"); strings.Count(joined, "This SIM cannot make calls.") != 4 {
 		t.Fatalf("replies:\n%s", joined)
 	}
 	h.gw.Press(context.Background(), telegram.Press{From: user, ID: "1", Data: telegram.ActionCall, Message: notice})
 	h.waitFor("answer", func() bool { _, _, answers, _ := h.tg.shown(); return len(answers) == 1 })
-	if _, _, answers, _ := h.tg.shown(); !strings.Contains(answers[0], "Phone calls are off for this SIM.") {
+	if _, _, answers, _ := h.tg.shown(); !strings.Contains(answers[0], "This SIM cannot make calls.") {
 		t.Fatalf("answer %q", answers)
 	}
 

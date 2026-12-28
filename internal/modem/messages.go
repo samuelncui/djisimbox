@@ -46,11 +46,12 @@ func (c *Client) reconcileMessages(ctx context.Context, device Device,
 			continue
 		}
 		waited := c.waited(device, path, values, time.Now())
-		if waited > incompleteTTL {
+		known := c.incomplete[incompleteKey{device.owner, device.Path, path}] // Nothing for a complete one.
+		if waited > incompleteTTL || known.leftover != "" && !c.awaiting(known.leftover) {
 			c.removeStale(ctx, device, path)
 			continue
 		}
-		stuck = stuck || waited > rereadAfter && !c.incomplete[incompleteKey{device.owner, device.Path, path}].reread
+		stuck = stuck || waited > rereadAfter && !known.reread
 		if waited > incompleteAfter {
 			c.reportIncomplete(ctx, device, path, values, handle)
 			continue
@@ -81,7 +82,7 @@ func (c *Client) reconcileMessages(ctx context.Context, device Device,
 const incompleteTTL = 24 * time.Hour
 
 // incompleteAfter is when the recipients are told that a multipart SMS is still incomplete. Parts normally come
-// within seconds. telegram.FormatIncomplete words both times.
+// within seconds.
 const incompleteAfter = time.Hour
 
 // rereadAfter is when the stored messages are read again to complete a multipart SMS. ModemManager 1.24.0 reads
@@ -101,9 +102,18 @@ type incompleteSMS struct {
 	since time.Time
 	// reported is set once the notice about it is queued, and reread once the modem's list was read again.
 	reported, reread bool
+	// leftover is the source key of the notice that called it a leftover, which is removed once that is delivered.
+	leftover string
 	// sender and sent recognize it when reading again gives it a new object.
 	sender string
 	sent   time.Time
+}
+
+// old reports whether the SMS was sent so long ago that its missing parts do not come any more. Such a part is mostly
+// one that the network delivered twice: ModemManager completes the SMS without the second copy, which stays on the
+// modem when the SMS is deleted, and looks like a new SMS once the stored messages are read again.
+func (s incompleteSMS) old(now time.Time) bool {
+	return !s.sent.IsZero() && now.Sub(s.sent) > incompleteTTL
 }
 
 // waited tells how long an SMS has been seen incomplete, zero for a complete one. The wait starts when this
@@ -138,7 +148,7 @@ func (c *Client) reportIncomplete(ctx context.Context, device Device, path dbus.
 
 	// The notice is a source of its own, kept apart from the SMS and until it is delivered.
 	message := describe(c.bootID, device, path, values)
-	message.Kind, message.SourceKey = IncompleteSMS, message.SourceKey+"/incomplete"
+	message.Kind, message.SourceKey, message.Leftover = IncompleteSMS, message.SourceKey+"/incomplete", sms.old(time.Now())
 	c.mu.Lock()
 	c.keepNotice(message)
 	c.mu.Unlock()
@@ -150,7 +160,18 @@ func (c *Client) reportIncomplete(ctx context.Context, device Device, path dbus.
 		return
 	}
 	sms.reported = true
+	if message.Leftover {
+		sms.leftover = message.SourceKey
+	}
 	c.incomplete[key] = sms
+}
+
+// awaiting reports whether a local notice still waits for its delivery.
+func (c *Client) awaiting(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, found := c.notices[key]
+	return found
 }
 
 // idle reports whether nothing on a modem would suffer from disabling it for a moment.

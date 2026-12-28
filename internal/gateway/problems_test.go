@@ -220,7 +220,7 @@ func TestSIMSelectorWithSpacesAndLetters(t *testing.T) {
 	}
 	h.message(user, "/sms @workshop +6591234567")
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
-	if reply := h.tg.records()[0]; reply != "No such SIM: workshop" {
+	if reply := h.tg.records()[0]; !strings.HasPrefix(reply, "There is no such SIM: workshop.") {
 		t.Fatalf("reply %q", reply)
 	}
 }
@@ -290,7 +290,7 @@ func TestRepliesCarryNoRawErrors(t *testing.T) {
 		"unknown outcome": {func(h *harness) {
 			h.modem.sendSMS = func(context.Context) error { return modem.ErrOutcomeUnknown }
 			h.gw.sendSMS(context.Background(), user, h.gw.cfg.Routes[0], "+6591234567", "hi")
-		}, "unknown whether"},
+		}, "I do not know if the SMS"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -322,7 +322,7 @@ func TestSlowSMSIsReportedPendingThenFinal(t *testing.T) {
 	}
 	done()
 	h.waitFor("result", func() bool { return len(h.tg.records()) == 2 })
-	if result := h.tg.records()[1]; result != "SMS sent to +6591234567" {
+	if result := h.tg.records()[1]; result != "The SMS was sent to +6591234567." {
 		t.Fatalf("result %q", result)
 	}
 }
@@ -346,7 +346,7 @@ func TestShutdownEndsAPendingSMS(t *testing.T) {
 	h.waitFor("send", func() bool { _, _, sent := h.modem.snapshot(); return len(sent) == 1 })
 	cancel()
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
-	if reply := h.tg.records()[0]; !strings.Contains(reply, "unknown whether") {
+	if reply := h.tg.records()[0]; !strings.Contains(reply, "I do not know if the SMS") {
 		t.Fatalf("reply %q", reply)
 	}
 }

@@ -41,27 +41,27 @@ func TestFormatMMS(t *testing.T) {
 			mms: MMS{Label: "+8613800000001", Sender: "10690000000",
 				Subject: "账单", Size: 675840, Expiry: "2026-01-10T12:00:00+08:00"},
 			want: "彩信 10690000000 → +8613800000001\n\n" +
-				"主题: 账单\n大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+				"主题: 账单\n大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。",
 		},
 		{
 			name: "unknown optional metadata",
 			mms:  MMS{Sender: "10690000000", Subject: " \n"},
-			want: "彩信 10690000000\n\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+			want: "彩信 10690000000\n\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。",
 		},
 		{
 			name: "subject in an unknown charset",
 			mms:  MMS{Size: 900, SubjectUndisplayable: true},
-			want: "彩信 未知号码\n\n主题: （无法显示）\n大小: 900 B\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+			want: "彩信 未知号码\n\n主题: （无法显示）\n大小: 900 B\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。",
 		},
 		{
 			name: "small and large sizes",
 			mms:  MMS{Size: 900, Subject: "a\nb"},
-			want: "彩信 未知号码\n\n主题: a b\n大小: 900 B\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+			want: "彩信 未知号码\n\n主题: a b\n大小: 900 B\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。",
 		},
 		{
 			name: "megabytes",
 			mms:  MMS{Size: 3 * 1024 * 1024 / 2},
-			want: "彩信 未知号码\n\n大小: 1.5 MB\n内容未下载：彩信内容需要通过这张卡的蜂窝数据获取。",
+			want: "彩信 未知号码\n\n大小: 1.5 MB\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -73,11 +73,15 @@ func TestFormatMMS(t *testing.T) {
 }
 
 func TestFormatIncomplete(t *testing.T) {
-	for language, want := range map[string]string{"zh-CN": "还没有收全", "en": "still missing parts"} {
-		text := FormatIncomplete(Message{Language: language, Label: "work", Sender: "10086"})
+	for _, test := range []struct {
+		language string
+		leftover bool
+		want     string
+	}{{"zh-CN", false, "这条短信不完整。"}, {"zh-CN", true, "这是一条旧短信的一部分。"}, {"en", false, "This SMS is not complete."}, {"en", true, "This is one part of an old SMS."}} {
+		text := FormatIncomplete(Message{Language: test.language, Label: "work", Sender: "10086"}, test.leftover)
 		header, body, _ := strings.Cut(text, "\n\n")
-		if header != "10086 → work" || !strings.Contains(body, want) {
-			t.Errorf("%s: %q", language, text)
+		if header != "10086 → work" || !strings.HasPrefix(body, test.want) {
+			t.Errorf("%+v: %q", test, text)
 		}
 	}
 }
@@ -93,7 +97,7 @@ func TestEnglishWording(t *testing.T) {
 	}
 	got := FormatMMS(MMS{Language: "en", Sender: "1069", Size: 2048, Expiry: "e"})
 	want := "MMS 1069\n\nSize: 2 KB\nExpires: e\n" +
-		"Content not downloaded: MMS content can only be fetched over this SIM's cellular data."
+		"The content of the MMS was not downloaded. The download needs the cellular data of this SIM, and the program does not use cellular data. If you need the content, ask the sender to send it in another way."
 	if got != want {
 		t.Fatalf("English MMS = %q", got)
 	}

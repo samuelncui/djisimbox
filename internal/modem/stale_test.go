@@ -54,8 +54,8 @@ func TestIncompleteSMSWaits(t *testing.T) {
 }
 
 func TestReconcileRemovesStaleIncompleteSMS(t *testing.T) {
-	// An SMS is deleted from the modem only after a day of being observed incomplete, however old it is, and is
-	// never handed to the application.
+	// An SMS that nobody was told about is deleted from the modem only after a day of being observed incomplete,
+	// however old it is, and is never handed to the application.
 	ctx, c, manager := smsFixture(t)
 	manager.stamp.Store(time.Now().Add(-25 * time.Hour).Format(time.RFC3339))
 	devices, err := c.Devices(ctx)
@@ -95,7 +95,8 @@ func (c *Client) age(by time.Duration) {
 
 func TestIncompleteSMSIsReportedOnceAndStillFollows(t *testing.T) {
 	ctx, c, manager := smsFixture(t)
-	manager.stamp.Store("2026-10-22T12:00:00+08")
+	sent := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	manager.stamp.Store(sent.Format(time.RFC3339))
 	var got []Message
 	deliver := false
 	reconcile := func(want ...Kind) {
@@ -126,7 +127,7 @@ func TestIncompleteSMSIsReportedOnceAndStillFollows(t *testing.T) {
 	c.age(2 * time.Minute)
 	reconcile(IncompleteSMS, IncompleteSMS) // When found, and with the notices that wait for delivery.
 	report := got[0]
-	if report.Text != "" || report.Timestamp.Unix() != time.Date(2026, 10, 22, 4, 0, 0, 0, time.UTC).Unix() || report.SIMID == "" {
+	if report.Text != "" || !report.Timestamp.Equal(sent) || report.SIMID == "" || report.Leftover {
 		t.Fatalf("report %+v", report)
 	}
 
@@ -143,6 +144,106 @@ func TestIncompleteSMSIsReportedOnceAndStillFollows(t *testing.T) {
 	reconcile(SMS)
 	if got[0].Text == "" || got[0].SourceKey == report.SourceKey || manager.deletes.Load() != 1 {
 		t.Fatalf("SMS %+v, deletes %d", got[0], manager.deletes.Load())
+	}
+}
+
+func TestALeftoverPartIsReportedOnceAndRemoved(t *testing.T) {
+	// The network had delivered a part of a two days old SMS twice. It shows up when the stored messages are read again.
+	ctx, c, manager := smsFixture(t)
+	manager.stamp.Store(time.Now().Add(-48 * time.Hour).Format(time.RFC3339))
+	var got []Message
+	reconcile := func() {
+		t.Helper()
+		got = nil
+		if err := c.reconcile(ctx, func(ctx context.Context, message Message) error {
+			got = append(got, message)
+			return c.Delete(ctx, message)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// It could also be an SMS that waited in the network, so its parts get the same hour as others.
+	reconcile()
+	c.age(59 * time.Minute)
+	reconcile()
+	if len(got) != 0 || manager.deletes.Load() != 0 {
+		t.Fatalf("handed over %+v, deletes %d", got, manager.deletes.Load())
+	}
+	c.age(2 * time.Minute)
+	reconcile()
+	if len(got) != 1 || got[0].Kind != IncompleteSMS || !got[0].Leftover || manager.deletes.Load() != 0 {
+		t.Fatalf("handed over %+v, deletes %d", got, manager.deletes.Load())
+	}
+	reconcile()
+	if len(got) != 0 || manager.deletes.Load() != 1 {
+		t.Errorf("handed over %+v, deletes %d", got, manager.deletes.Load())
+	}
+}
+
+func TestALeftoverPartStaysUntilItsNoticeIsDelivered(t *testing.T) {
+	// Telegram cannot be reached at first, so the notice waits in the queue.
+	ctx, c, manager := smsFixture(t)
+	manager.stamp.Store(time.Now().Add(-48 * time.Hour).Format(time.RFC3339))
+	deliver := false
+	reconcile := func(deletes int64) {
+		t.Helper()
+		if err := c.reconcile(ctx, func(ctx context.Context, message Message) error {
+			if deliver {
+				return c.Delete(ctx, message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := manager.deletes.Load(); got != deletes {
+			t.Fatalf("%d deletes, want %d", got, deletes)
+		}
+	}
+	reconcile(0)
+	c.age(61 * time.Minute)
+	reconcile(0)
+	reconcile(0)
+	deliver = true
+	reconcile(0) // Delivers the notice.
+	reconcile(1)
+}
+
+func TestAnSMSAnnouncedAsIncompleteGetsItsDay(t *testing.T) {
+	// It waited in the network for most of a day, so its timestamp passes a day soon after the notice.
+	ctx, c, manager := smsFixture(t)
+	manager.stamp.Store(time.Now().Add(-23 * time.Hour).Format(time.RFC3339))
+	var got []Message
+	reconcile := func() {
+		t.Helper()
+		if err := c.reconcile(ctx, func(ctx context.Context, message Message) error {
+			got = append(got, message)
+			return c.Delete(ctx, message)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	c.age(61 * time.Minute)
+	reconcile()
+	if len(got) != 1 || got[0].Leftover {
+		t.Fatalf("handed over %+v", got)
+	}
+
+	// The notice said that the SMS has a day, so it stays although it is old by now.
+	for key, sms := range c.incomplete {
+		sms.sent = sms.sent.Add(-3 * time.Hour)
+		c.incomplete[key] = sms
+	}
+	c.age(3 * time.Hour)
+	reconcile()
+	if manager.deletes.Load() != 0 {
+		t.Fatal("deleted before its day was over")
+	}
+	c.age(21 * time.Hour)
+	reconcile()
+	if len(got) != 1 || manager.deletes.Load() != 1 {
+		t.Fatalf("handed over %+v, deletes %d", got, manager.deletes.Load())
 	}
 }
 
