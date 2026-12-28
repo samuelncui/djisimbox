@@ -342,6 +342,52 @@ func TestTheOtherEndStartsAgain(t *testing.T) {
 	}
 }
 
+func TestAProbeLeavesTheLinkAlone(t *testing.T) {
+	// A link stands, whose server would give it up for another client.
+	e := newEnds(t)
+	var replaced atomic.Int32
+	e.server.replaced = func() { replaced.Add(1) }
+	if s := e.server.Status(); s != (Status{}) {
+		t.Errorf("status %+v before the first connection", s)
+	}
+	e.dial(2, "ws://"+e.address())
+	waitFor(t, "connections", func() bool { return e.server.Status().Connections == 2 && e.client.Status().Connections == 2 })
+	if s := e.client.Status(); s.Delay <= 0 || s.Delay > time.Second {
+		t.Errorf("status %+v", s)
+	}
+
+	// The server is there and has the key.
+	if err := Probe(context.Background(), e.key, "ws://"+e.address()); err != nil {
+		t.Error(err)
+	}
+	waitFor(t, "the end of the probe", func() bool {
+		e.server.mu.Lock()
+		defer e.server.mu.Unlock()
+		return len(e.server.conns) == 2 && len(e.server.greeted) == 0
+	})
+	if replaced.Load() != 0 || e.client.Status().Connections != 2 {
+		t.Errorf("replaced %d times, status %+v", replaced.Load(), e.client.Status())
+	}
+
+	// Another key, something else that answers, and nobody at all. The errors do not have the address.
+	other := httptest.NewServer(http.NotFoundHandler())
+	defer other.Close()
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	for name, test := range map[string]struct {
+		key     Key
+		address string
+	}{"key": {NewKey(), e.http.URL}, "answer": {e.key, other.URL}, "nobody": {e.key, gone.URL}} {
+		err := Probe(context.Background(), test.key, strings.Replace(test.address, "http", "ws", 1)+"/secret-path")
+		if err == nil || strings.Contains(err.Error(), "secret-path") {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+	if Host("wss://server.example.com/secret-path") != "server.example.com" {
+		t.Error("the host of an address is wrong")
+	}
+}
+
 func TestOnlyWithTheKey(t *testing.T) {
 	e := newEnds(t)
 	e.client = New(Options{Key: NewKey(), Log: silent()})

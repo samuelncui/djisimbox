@@ -517,6 +517,22 @@ func TestBrokenConfigDeclined(t *testing.T) {
 	}
 }
 
+func TestSplitConfigIsLeftAlone(t *testing.T) {
+	// The guide would write it again without the role and the link.
+	h := newHarness(t)
+	document := "version: 2\nrole: modem\nlink:\n  connect: [\"wss://server.example.com\"]\nsecrets_file: " + h.secretsPath() + "\n"
+	secrets := "link_key: " + strings.Repeat("A", 42) + "Q=\n"
+	if err := errors.Join(os.WriteFile(h.configPath(), []byte(document), 0600), os.WriteFile(h.secretsPath(), []byte(secrets), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.run("", Options{Language: "en"}); err == nil || !strings.Contains(err.Error(), h.configPath()) {
+		t.Errorf("error %v", err)
+	}
+	if h.read(h.configPath()) != document || h.read(h.secretsPath()) != secrets {
+		t.Error("the configuration was changed")
+	}
+}
+
 func TestBrokenConfigStartOver(t *testing.T) {
 	h := newHarness(t)
 	// A file of an earlier format is replaced the same way as any unusable one.

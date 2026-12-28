@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -698,6 +699,68 @@ func TestAssistant(t *testing.T) {
 		"no unit":       {rules, "assistant:\n  limit: soon\n", secrets + key},
 	} {
 		if _, err := Parse(document("en", test.route, test.more), []byte(test.secrets)); err == nil || strings.Contains(err.Error(), "synthetic") {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+}
+
+func TestRoles(t *testing.T) {
+	key := strings.Repeat("A", 42) + "Q="
+	bot, linkKey := "telegram:\n  bot_token: \""+testToken+"\"\n", "link_key: \""+key+"\"\n"
+	const both = "version: 2\nlink:\n  listen: 127.0.0.1:8000\n  connect: [\"wss://server.example.com/secret-path\", \"ws://192.0.2.1:8000\"]\n"
+
+	// One file can serve every role, and the role given to LoadRole goes before that in the file.
+	dir := t.TempDir()
+	load := func(document, secrets, role string) (*Config, error) {
+		config, credentials := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "secrets.yaml")
+		if err := errors.Join(os.WriteFile(config, []byte(document+"secrets_file: "+credentials+"\n"), 0600), os.WriteFile(credentials, []byte(secrets), 0600)); err != nil {
+			t.Fatal(err)
+		}
+		return LoadRole(config, role)
+	}
+	for _, test := range []struct{ inFile, given, want string }{
+		{"", "", RoleAll}, {"role: modem\n", "", RoleModem}, {"role: server\n", "", RoleServer},
+		{"", RoleModem, RoleModem}, {"role: modem\n", RoleServer, RoleServer}, {"role: server\n", RoleAll, RoleAll},
+	} {
+		cfg, err := load(both+test.inFile, bot+linkKey, test.given)
+		if err != nil {
+			t.Errorf("%+v: %v", test, err)
+			continue
+		}
+		if cfg.Role != test.want || !cfg.Split() || len(cfg.Link.Connect) != 2 || cfg.Link.Connections != 4 {
+			t.Errorf("%+v: role %q, link %+v", test, cfg.Role, cfg.Link)
+		}
+
+		// The credentials stay with the role that uses them.
+		if (cfg.LinkKey.String() == key) != (test.want != RoleAll) || (cfg.BotToken == testToken) != (test.want != RoleModem) {
+			t.Errorf("%+v: wrong credentials", test)
+		}
+	}
+	if cfg, err := load("version: 2\n", bot, ""); err != nil || cfg.Role != RoleAll || cfg.Split() {
+		t.Errorf("without a role: %+v, %v", cfg, err)
+	}
+
+	// The machine with the modems needs only the way to the server.
+	if _, err := load("version: 2\nrole: modem\nlink:\n  connect: [\"wss://server.example.com\"]\n", linkKey, ""); err != nil {
+		t.Error(err)
+	}
+
+	// What a role lacks is refused, without a word of what may be secret.
+	for name, test := range map[string]struct{ document, secrets, role string }{
+		"unknown role":     {both, bot + linkKey, "synthetic"},
+		"nothing to dial":  {"version: 2\nlink:\n  listen: 127.0.0.1:8000\n", bot + linkKey, RoleModem},
+		"nowhere to be":    {"version: 2\nlink:\n  connect: [\"ws://192.0.2.1:8000\"]\n", bot + linkKey, RoleServer},
+		"modem's key":      {both, bot, RoleModem},
+		"server's key":     {both, bot, RoleServer},
+		"bad key":          {both, bot + "link_key: synthetic\n", RoleServer},
+		"server's bot":     {both, linkKey, RoleServer},
+		"not a socket":     {"version: 2\nlink:\n  connect: [\"https://server.example.com/secret-path\"]\n", bot + linkKey, RoleModem},
+		"no port":          {"version: 2\nlink:\n  listen: 127.0.0.1\n", bot + linkKey, ""},
+		"no connection":    {both + "  connections: 0\n", bot + linkKey, RoleModem},
+		"unknown settings": {both + "  board: synthetic\n", bot + linkKey, ""},
+	} {
+		_, err := load(test.document, test.secrets, test.role)
+		if err == nil || strings.Contains(err.Error(), "secret-path") || strings.Contains(err.Error(), "synthetic") || strings.Contains(err.Error(), key) {
 			t.Errorf("%s: error %v", name, err)
 		}
 	}

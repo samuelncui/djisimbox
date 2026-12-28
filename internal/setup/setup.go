@@ -325,8 +325,11 @@ func (s *session) chooseLanguage(existing *config.Config) (string, error) {
 }
 
 func (s *session) startingPoint(existing *config.Config, loadErr error) (*config.Config, error) {
-	// Edit a working configuration in place.
+	// Edit a working configuration in place. The whole file is written again, without what the guide does not know.
 	if existing != nil {
+		if existing.Split() {
+			return nil, errors.New("the guide cannot change a configuration with role or link yet; edit " + s.opts.ConfigPath + " instead")
+		}
 		next := *existing
 		next.Routes = slices.Clone(existing.Routes)
 		return &next, nil

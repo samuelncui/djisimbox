@@ -27,7 +27,7 @@ func ParseKey(text string) (Key, error) {
 	var k Key
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
 	if err != nil || len(raw) != len(k) {
-		return k, errors.New("the link key must be 32 bytes in base64, as djisimbox link-key writes it")
+		return k, errors.New("the link key must be 32 bytes in base64, as openssl rand -base64 32 writes them")
 	}
 	copy(k[:], raw)
 	return k, nil

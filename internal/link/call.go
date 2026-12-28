@@ -79,8 +79,8 @@ func (p *Peer) Call(ctx context.Context, method string, params, result any) erro
 	message = append([]byte{kindRequest}, message...)
 
 	// Send it, and again on the next connection when nobody takes it. Once it is taken, sending it again only
-	// fetches a result that got lost.
-	taken := c.taken
+	// fetches a result that got lost, so that is done less and less often.
+	taken, asked := c.taken, p.times.resend
 	for attempt := 0; ; attempt++ {
 		_, joined := p.current()
 		wait := p.times.resendMax
@@ -88,6 +88,7 @@ func (p *Peer) Call(ctx context.Context, method string, params, result any) erro
 			joined = nil
 			chosen := conns[attempt%len(conns)]
 			chosen.send(message)
+			wait = asked
 			if taken != nil {
 				trip := min(chosen.score(time.Now()), p.times.resendMax)
 				wait = min(max(p.times.resend, 2*trip)<<min(attempt/len(conns), 4), p.times.resendMax)
@@ -101,9 +102,12 @@ func (p *Peer) Call(ctx context.Context, method string, params, result any) erro
 				return finish(method, answer, result)
 			case <-taken:
 				taken = nil
-				timer.Reset(p.times.resendMax)
+				timer.Reset(asked)
 			case <-timer.C:
 				again = true
+				if taken == nil {
+					asked = min(2*asked, p.times.resendMax)
+				}
 			case <-joined:
 				again = true
 			case <-s.ctx.Done():

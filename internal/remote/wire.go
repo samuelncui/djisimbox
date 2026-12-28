@@ -1,7 +1,7 @@
-// Package remote lets the program run in two parts: a board with the modems, and a hub that does everything
-// else, with a link between them. The hub sees the modems of the board through the same interfaces as its own.
+// Package remote lets the program run in two parts: a modem side with the modems, and a server that does everything
+// else, with a link between them. The server sees the modems of the modem side through the same interfaces as its own.
 //
-// The board decides nothing. What must not get lost stays with it until the hub has confirmed it: an SMS on its
+// The modem side decides nothing. What must not get lost stays with it until the server has confirmed it: an SMS on its
 // modem, and the notice of a call in memory.
 package remote
 
@@ -16,14 +16,14 @@ import (
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
-// Methods of the hub, which the board calls.
+// Methods of the server, which the modem side calls.
 const (
 	methodMessage = "message"
 	methodReport  = "report"
 	methodEnded   = "sound-ended"
 )
 
-// Methods of the board, which the hub calls.
+// Methods of the modem side, which the server calls.
 const (
 	methodDelete     = "delete"
 	methodWake       = "wake"
@@ -42,9 +42,9 @@ const (
 )
 
 const (
-	// controlTimeout bounds what the hub asks of the board; the board bounds the same things itself.
+	// controlTimeout bounds what the server asks of the modem side; the modem side bounds the same things itself.
 	controlTimeout = 25 * time.Second
-	// offerTimeout bounds how long the board waits for the hub to take a notice; it is offered again later.
+	// offerTimeout bounds how long the modem side waits for the server to take a notice; it is offered again later.
 	offerTimeout = 10 * time.Second
 	// patience is how long a call goes on without any sound from the other end.
 	patience = 5 * time.Second
@@ -84,14 +84,14 @@ type soundParams struct {
 	Error string `json:"error,omitempty"`
 }
 
-// known are the errors that the hub tells apart, by the code they travel under.
+// known are the errors that the server tells apart, by the code they travel under.
 var known = map[string]error{
 	"no-runtime":      voice.ErrNoRuntime,
 	"no-adb":          voice.ErrNoADB,
 	"outcome-unknown": modem.ErrOutcomeUnknown,
 }
 
-// failed prepares an error for the way to the hub.
+// failed prepares an error for the way to the server.
 func failed(err error) error {
 	if err == nil {
 		return nil
@@ -104,7 +104,7 @@ func failed(err error) error {
 	return err
 }
 
-// arrived restores at the hub what failed prepared.
+// arrived restores at the server what failed prepared.
 func arrived(err error) error {
 	var failure *link.Error
 	if errors.As(err, &failure) && known[failure.Code] != nil {

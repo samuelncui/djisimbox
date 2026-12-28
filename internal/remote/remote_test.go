@@ -195,8 +195,8 @@ type setup struct {
 	key    link.Key
 	modems *fakeModems
 	audio  *fakeAudio
-	hub    atomic.Pointer[Hub]
-	server *httptest.Server
+	server atomic.Pointer[Server]
+	web    *httptest.Server
 	stop   context.CancelFunc
 	ended  chan error
 	// cut refuses connections.
@@ -206,27 +206,27 @@ type setup struct {
 func start(t *testing.T, messages ...modem.Message) *setup {
 	s := &setup{t: t, key: link.NewKey(), modems: newModems(messages...),
 		audio: &fakeAudio{line: &fakeLine{closed: make(chan struct{})}, cleanup: make(chan struct{})}, ended: make(chan error, 1)}
-	s.hub.Store(NewHub(s.key, quiet()))
-	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.server.Store(NewServer(s.key, quiet()))
+	s.web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.cut.Load() {
 			http.Error(w, "", http.StatusBadGateway)
 			return
 		}
-		s.hub.Load().ServeHTTP(w, r)
+		s.server.Load().ServeHTTP(w, r)
 	}))
-	t.Cleanup(s.server.Close)
-	s.board()
+	t.Cleanup(s.web.Close)
+	s.modemSide()
 	return s
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-// board runs a board until the test ends or stop is called.
-func (s *setup) board() {
+// modemSide runs the modem side until the test ends or stop is called.
+func (s *setup) modemSide() {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stop = cancel
-	board := NewBoard(s.key, s.modems, s.audio, quiet())
-	go func() { s.ended <- board.Run(ctx, []string{"ws://" + strings.TrimPrefix(s.server.URL, "http://")}, 2) }()
+	side := NewModemSide(s.key, s.modems, s.audio, quiet())
+	go func() { s.ended <- side.Run(ctx, []string{"ws://" + strings.TrimPrefix(s.web.URL, "http://")}, 2) }()
 	s.t.Cleanup(cancel)
 }
 
@@ -241,17 +241,17 @@ func (s *setup) waitFor(what string, true func() bool) {
 
 func (s *setup) up() {
 	s.t.Helper()
-	s.waitFor("a connection", func() bool { _, err := s.hub.Load().Devices(context.Background()); return err == nil })
+	s.waitFor("a connection", func() bool { _, err := s.server.Load().Devices(context.Background()); return err == nil })
 }
 
-func TestTheHubSeesTheModems(t *testing.T) {
+func TestTheServerSeesTheModems(t *testing.T) {
 	s := start(t)
-	hub, ctx := s.hub.Load(), context.Background()
-	if _, err := hub.Devices(ctx); err != nil && !errors.Is(err, link.ErrDown) {
+	server, ctx := s.server.Load(), context.Background()
+	if _, err := server.Devices(ctx); err != nil && !errors.Is(err, link.ErrDown) {
 		t.Errorf("before a connection: %v", err)
 	}
 	s.up()
-	devices, err := hub.Devices(ctx)
+	devices, err := server.Devices(ctx)
 	if err != nil || len(devices) != 1 {
 		t.Fatalf("devices %v, %v", devices, err)
 	}
@@ -260,9 +260,9 @@ func TestTheHubSeesTheModems(t *testing.T) {
 	}
 
 	// Every control reaches the modem it is for.
-	call, err := hub.Dial(ctx, modemPath, "+6591234567")
-	if err = errors.Join(err, hub.Accept(ctx, callPath), hub.SendDTMF(ctx, callPath, "12#"), hub.Hangup(ctx, callPath),
-		hub.DeleteCall(ctx, modemPath, callPath)); err != nil || call != callPath {
+	call, err := server.Dial(ctx, modemPath, "+6591234567")
+	if err = errors.Join(err, server.Accept(ctx, callPath), server.SendDTMF(ctx, callPath, "12#"), server.Hangup(ctx, callPath),
+		server.DeleteCall(ctx, modemPath, callPath)); err != nil || call != callPath {
 		t.Errorf("call %q, %v", call, err)
 	}
 	for _, want := range []string{"dial " + string(modemPath) + " +6591234567", "accept " + string(callPath), "tones 12#", "hangup " + string(callPath), "delete-call"} {
@@ -270,18 +270,18 @@ func TestTheHubSeesTheModems(t *testing.T) {
 			t.Errorf("the modem did not get %q", want)
 		}
 	}
-	if state, err := hub.CallState(ctx, callPath); err != nil || state != modem.CallRingingIn {
+	if state, err := server.CallState(ctx, callPath); err != nil || state != modem.CallRingingIn {
 		t.Errorf("state %d, %v", state, err)
 	}
 
 	// The errors that the gateway tells apart arrive as such.
-	if _, err := hub.Prepare(ctx, "/sys/1"); !errors.Is(err, voice.ErrNoRuntime) {
+	if _, err := server.Prepare(ctx, "/sys/1"); !errors.Is(err, voice.ErrNoRuntime) {
 		t.Errorf("error %v", err)
 	}
-	if _, err := hub.Pair(ctx, "/sys/2"); !errors.Is(err, voice.ErrNoADB) {
+	if _, err := server.Pair(ctx, "/sys/2"); !errors.Is(err, voice.ErrNoADB) {
 		t.Errorf("error %v", err)
 	}
-	if path, err := hub.Pair(ctx, "/sys/1"); err != nil || path != (voice.Path{Transport: 2, Card: 3}) {
+	if path, err := server.Pair(ctx, "/sys/1"); err != nil || path != (voice.Path{Transport: 2, Card: 3}) {
 		t.Errorf("path %+v, %v", path, err)
 	}
 }
@@ -290,7 +290,7 @@ func TestSMSBothWays(t *testing.T) {
 	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.FixedZone("", 8*3600))
 	s := start(t, modem.Message{Kind: modem.SMS, SourceKey: "one", SIMID: "8900000000000000001", Sender: "+6591234567", Text: "你好\n", Timestamp: at, Modem: modemPath},
 		modem.Message{Kind: modem.MMS, SourceKey: "two", MMS: modem.MMSNotice{Subject: "photo", Size: 5}})
-	hub, ctx := s.hub.Load(), context.Background()
+	server, ctx := s.server.Load(), context.Background()
 
 	// A message that is not confirmed at first comes again, and is deleted once it is.
 	var mu sync.Mutex
@@ -298,7 +298,7 @@ func TestSMSBothWays(t *testing.T) {
 	running, stop := context.WithCancel(ctx)
 	ended := make(chan error, 1)
 	go func() {
-		ended <- hub.Run(running, func(ctx context.Context, m modem.Message) error {
+		ended <- server.Run(running, func(ctx context.Context, m modem.Message) error {
 			mu.Lock()
 			seen[m.SourceKey] = append(seen[m.SourceKey], m)
 			count := len(seen[m.SourceKey])
@@ -306,11 +306,11 @@ func TestSMSBothWays(t *testing.T) {
 			if count == 1 {
 				return errors.New("queue full")
 			}
-			return hub.Delete(ctx, m)
+			return server.Delete(ctx, m)
 		})
 	}()
-	s.waitFor("the first offer", func() bool { return s.modems.noted("deferred one") && s.modems.noted("deferred two") })
-	hub.Wake()
+	s.waitFor("the first offer", func() bool { mu.Lock(); defer mu.Unlock(); return len(seen["one"]) > 0 && len(seen["two"]) > 0 })
+	server.Wake()
 	s.waitFor("both deleted", func() bool { s.modems.mu.Lock(); defer s.modems.mu.Unlock(); return len(s.modems.deleted) == 2 })
 	mu.Lock()
 	if m := seen["one"][0]; m.Text != "你好\n" || m.Sender != "+6591234567" || !m.Timestamp.Equal(at) || m.Modem != modemPath || m.Kind != modem.SMS {
@@ -323,7 +323,7 @@ func TestSMSBothWays(t *testing.T) {
 
 	// The report about an SMS finds the one who sent it.
 	reports := make(chan modem.DeliveryReport, 3)
-	if err := hub.SendSMS(ctx, modemPath, "+6590000000", "hi", func(r modem.DeliveryReport) { reports <- r }); err != nil || !s.modems.noted("sms +6590000000 hi") {
+	if err := server.SendSMS(ctx, modemPath, "+6590000000", "hi", func(r modem.DeliveryReport) { reports <- r }); err != nil || !s.modems.noted("sms +6590000000 hi") {
 		t.Errorf("error %v", err)
 	}
 	s.modems.report(modem.DeliveryReport{Outcome: modem.DeliveryRetrying})
@@ -339,13 +339,13 @@ func TestSMSBothWays(t *testing.T) {
 	s.modems.mu.Lock()
 	s.modems.smsErr = modem.ErrOutcomeUnknown
 	s.modems.mu.Unlock()
-	if err := hub.SendSMS(ctx, modemPath, "1", "x", nil); !errors.Is(err, modem.ErrOutcomeUnknown) {
+	if err := server.SendSMS(ctx, modemPath, "1", "x", nil); !errors.Is(err, modem.ErrOutcomeUnknown) {
 		t.Errorf("error %v", err)
 	}
 	s.modems.mu.Lock()
 	s.modems.smsErr = errors.New("refused")
 	s.modems.mu.Unlock()
-	if err := hub.SendSMS(ctx, modemPath, "1", "x", nil); err == nil || errors.Is(err, modem.ErrOutcomeUnknown) {
+	if err := server.SendSMS(ctx, modemPath, "1", "x", nil); err == nil || errors.Is(err, modem.ErrOutcomeUnknown) {
 		t.Errorf("error %v", err)
 	}
 	stop()
@@ -357,8 +357,8 @@ func TestSMSBothWays(t *testing.T) {
 func TestSoundBothWays(t *testing.T) {
 	s := start(t)
 	s.up()
-	hub := s.hub.Load()
-	line, err := hub.Open(context.Background(), voice.Path{Card: 3}, func() { t.Error("ended") })
+	server := s.server.Load()
+	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() { t.Error("ended") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestSoundBothWays(t *testing.T) {
 	}
 	s.waitFor("sound at the card", func() bool { return s.audio.line.peak.Load() > 5000 })
 	if peak < 4000 {
-		t.Errorf("peak %d at the hub", peak)
+		t.Errorf("peak %d at the server", peak)
 	}
 
 	// Closing frees whoever still reads, and the card.
@@ -413,16 +413,16 @@ func TestASoundCardThatFails(t *testing.T) {
 	// Right away: the caller learns it before the cleanup is over, and the next one waits for that.
 	s := start(t)
 	s.up()
-	hub := s.hub.Load()
+	server := s.server.Load()
 	s.audio.openErr = errors.New("no route")
 	ended := make(chan struct{})
-	if _, err := hub.Open(context.Background(), voice.Path{Card: 3}, func() { close(ended) }); err == nil {
+	if _, err := server.Open(context.Background(), voice.Path{Card: 3}, func() { close(ended) }); err == nil {
 		t.Fatal("opened")
 	}
 	<-ended
 	next := make(chan error, 1)
 	go func() {
-		line, err := hub.Open(context.Background(), voice.Path{Card: 3}, func() {})
+		line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
 		if err == nil {
 			err = line.Close()
 		}
@@ -439,9 +439,9 @@ func TestASoundCardThatFails(t *testing.T) {
 		t.Error(err)
 	}
 
-	// Later on: the reader at the hub learns it.
+	// Later on: the reader at the server learns it.
 	s.audio.line = &fakeLine{closed: make(chan struct{})}
-	line, err := hub.Open(context.Background(), voice.Path{Card: 3}, func() {})
+	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,20 +459,20 @@ func TestASoundCardThatFails(t *testing.T) {
 	}
 }
 
-func TestWithoutAHubTheBoardEndsTheCall(t *testing.T) {
+func TestWithoutAServerTheModemSideEndsTheCall(t *testing.T) {
 	s := start(t)
 	s.up()
-	hub := s.hub.Load()
-	if err := hub.Accept(context.Background(), callPath); err != nil {
+	server := s.server.Load()
+	if err := server.Accept(context.Background(), callPath); err != nil {
 		t.Fatal(err)
 	}
-	line, err := hub.Open(context.Background(), voice.Path{Card: 3}, func() {})
+	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.cut.Store(true)
-	s.server.CloseClientConnections()
-	hub.link.CloseConnections()
+	s.web.CloseClientConnections()
+	server.link.CloseConnections()
 	begun := time.Now()
 	s.waitFor("the call ended", func() bool { return s.modems.noted("hangup " + string(callPath)) })
 	if took := time.Since(begun); took < 3*time.Second || took > 9*time.Second {
@@ -484,27 +484,27 @@ func TestWithoutAHubTheBoardEndsTheCall(t *testing.T) {
 		t.Error("the card is still open")
 	}
 
-	// The hub ends its part as well.
+	// The server ends its part as well.
 	for err == nil {
 		err = line.Read(make([]int16, voice.FrameSamples))
 	}
 }
 
-func TestTheNoticeOfACallWaitsForTheHub(t *testing.T) {
-	// The hub is away when it rings. The board counts the notice as taken, or it would be gone with the call.
+func TestTheNoticeOfACallWaitsForTheServer(t *testing.T) {
+	// The server is away when it rings. The modem side counts the notice as taken, or it would be gone with the call.
 	s := &setup{t: t, key: link.NewKey(), modems: newModems(modem.Message{Kind: modem.IncomingCall, SourceKey: "ring", Sender: "+6591234567", Path: callPath},
 		modem.Message{Kind: modem.SMS, SourceKey: "text"}), audio: &fakeAudio{}, ended: make(chan error, 1)}
-	s.hub.Store(NewHub(s.key, quiet()))
+	s.server.Store(NewServer(s.key, quiet()))
 	s.cut.Store(true)
-	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.cut.Load() {
 			http.Error(w, "", http.StatusBadGateway)
 			return
 		}
-		s.hub.Load().ServeHTTP(w, r)
+		s.server.Load().ServeHTTP(w, r)
 	}))
-	t.Cleanup(s.server.Close)
-	s.board()
+	t.Cleanup(s.web.Close)
+	s.modemSide()
 	s.waitFor("the SMS deferred", func() bool { return s.modems.noted("deferred text") })
 	if s.modems.noted("deferred ring") {
 		t.Error("the notice of the call would be lost")
@@ -512,9 +512,9 @@ func TestTheNoticeOfACallWaitsForTheHub(t *testing.T) {
 
 	// Both come as soon as it is back.
 	got := make(chan string, 4)
-	go s.hub.Load().Run(context.Background(), func(ctx context.Context, m modem.Message) error {
+	go s.server.Load().Run(context.Background(), func(ctx context.Context, m modem.Message) error {
 		got <- m.SourceKey
-		return s.hub.Load().Delete(ctx, m)
+		return s.server.Load().Delete(ctx, m)
 	})
 	s.cut.Store(false)
 	if first, second := <-got, <-got; first+second != "ringtext" {
@@ -525,38 +525,38 @@ func TestTheNoticeOfACallWaitsForTheHub(t *testing.T) {
 func TestEitherEndStartsAgain(t *testing.T) {
 	s := start(t)
 	s.up()
-	hub := s.hub.Load()
+	server := s.server.Load()
 	ended := make(chan error, 1)
 	go func() {
-		ended <- hub.Run(context.Background(), func(context.Context, modem.Message) error { return nil })
+		ended <- server.Run(context.Background(), func(context.Context, modem.Message) error { return nil })
 	}()
 
-	// The hub was started again: the board ends the call it had and goes on with the new one.
-	if err := hub.Accept(context.Background(), callPath); err != nil {
+	// The server was started again: the modem side ends the call it had and goes on with the new one.
+	if err := server.Accept(context.Background(), callPath); err != nil {
 		t.Fatal(err)
 	}
-	fresh := NewHub(s.key, quiet())
-	s.hub.Store(fresh)
-	hub.link.CloseConnections()
+	fresh := NewServer(s.key, quiet())
+	s.server.Store(fresh)
+	server.link.CloseConnections()
 	s.waitFor("the call ended", func() bool { return s.modems.noted("hangup " + string(callPath)) })
 	s.up()
 	select {
 	case err := <-ended:
-		t.Errorf("the old hub ended: %v", err)
+		t.Errorf("the old server ended: %v", err)
 	default:
 	}
 	go func() {
 		ended <- fresh.Run(context.Background(), func(context.Context, modem.Message) error { return nil })
 	}()
 
-	// The board was started again: the hub starts from the beginning as well.
+	// The modem side was started again: the server starts from the beginning as well.
 	close(s.modems.changed)
 	if err := <-s.ended; !errors.Is(err, modem.ErrSourcesChanged) {
-		t.Errorf("the board ended with %v", err)
+		t.Errorf("the modem side ended with %v", err)
 	}
 	s.modems = newModems()
-	s.board()
+	s.modemSide()
 	if err := <-ended; !errors.Is(err, modem.ErrSourcesChanged) {
-		t.Errorf("the hub ended with %v", err)
+		t.Errorf("the server ended with %v", err)
 	}
 }

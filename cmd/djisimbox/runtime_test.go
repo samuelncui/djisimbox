@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samuelncui/djisimbox/internal/link"
 	"github.com/samuelncui/djisimbox/internal/queue"
 )
 
@@ -63,7 +64,9 @@ func TestPrivateStatusSocketExposesCountsOnly(t *testing.T) {
 		Text: "private-body"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	server, listener, err := statusListener(dir, pending)
+	server, listener, err := statusListener(dir, func() serviceStatus {
+		return serviceStatus{Role: "server", Storage: "memory", Queue: new(pending.Stats()), Link: describeLink(link.Status{})}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,8 +113,8 @@ func TestPrivateStatusSocketExposesCountsOnly(t *testing.T) {
 		if strings.Contains(string(body), "private-") {
 			t.Fatal("status response exposed private message fields")
 		}
-		if tc.status == 200 && !strings.Contains(string(body), `"storage":"memory"`) {
-			t.Fatal("RAM operation not reported")
+		if tc.status == 200 && (!strings.Contains(string(body), `"storage":"memory"`) || !strings.Contains(string(body), `"link":{"connections":0}`)) {
+			t.Fatalf("status %s", body)
 		}
 	}
 }

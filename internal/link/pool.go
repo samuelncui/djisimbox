@@ -2,7 +2,10 @@ package link
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 
@@ -23,6 +26,42 @@ func (p *Peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := c.run(r.Context()); err != nil {
 		p.log.Debug("link connection ended", "connection", c.number, "error", err)
 	}
+}
+
+// Host is what may be shown of an address: the rest of it can be a secret, and a relay may count on that.
+func Host(address string) string {
+	u, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// Probe reports whether the server with this key is at an address. The server hears a greeting and nothing else, so
+// the end that it is linked to stays that.
+func Probe(ctx context.Context, key Key, address string) error {
+	p := New(Options{Key: key, Log: slog.New(slog.DiscardHandler)})
+	ctx, cancel := context.WithTimeout(ctx, p.times.connect)
+	defer cancel()
+	socket, err := dial(ctx, address)
+	if err != nil {
+		return err
+	}
+	defer socket.CloseNow()
+	return (&conn{peer: p, socket: socket}).greet(ctx)
+}
+
+// dial opens a connection. Its error does not have the address, which the client of the standard library quotes.
+func dial(ctx context.Context, address string) (*websocket.Conn, error) {
+	socket, response, err := websocket.Dial(ctx, address, nil)
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	var failure *url.Error
+	if errors.As(err, &failure) {
+		return nil, failure.Err
+	}
+	return socket, err
 }
 
 // queued is how many messages may wait for a connection, about a second of sound.
@@ -118,7 +157,7 @@ func (p *Peer) Dial(ctx context.Context, urls []string, size int) {
 			}
 			o.w.next = time.Now().Add(min(p.times.retry<<min(o.w.failures, 10), p.times.retryMax))
 			if o.w.failures == 0 {
-				p.log.Warn("link not connected; trying again", "url", o.w.url, "error", o.err)
+				p.log.Warn("link not connected; trying again", "address", Host(o.w.url), "error", o.err)
 			}
 			o.w.failures++
 		case <-tick.C:
@@ -135,24 +174,21 @@ func (p *Peer) along(url string) []*conn {
 	return conns
 }
 
-// connect makes one connection and serves it. up is called once it stands. It returns for how long it stood, and
+// connect makes one connection to an address and serves it. up is called once it stands. It returns for how long it stood, and
 // why it ended or never did.
-func (p *Peer) connect(ctx context.Context, url string, up func()) (time.Duration, error) {
+func (p *Peer) connect(ctx context.Context, address string, up func()) (time.Duration, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, p.times.connect)
-	socket, response, err := websocket.Dial(dialCtx, url, nil)
+	socket, err := dial(dialCtx, address)
 	cancel()
-	if response != nil && response.Body != nil {
-		_ = response.Body.Close()
-	}
 	if err != nil {
 		return 0, err
 	}
 	var since time.Time
-	c := &conn{peer: p, socket: socket, url: url, out: make(chan []byte, queued), up: func() { since = time.Now(); up() }}
+	c := &conn{peer: p, socket: socket, url: address, out: make(chan []byte, queued), up: func() { since = time.Now(); up() }}
 	err = c.run(ctx)
 	if since.IsZero() {
 		return 0, err
 	}
-	p.log.Debug("link connection ended", "connection", c.number, "url", url, "error", err)
+	p.log.Debug("link connection ended", "connection", c.number, "address", Host(address), "error", err)
 	return time.Since(since), err
 }

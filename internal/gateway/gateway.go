@@ -391,7 +391,7 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 	record := telegram.CallRecord{Language: g.cfg.Language, Label: ring.Label, Number: call.Sender}
 	defer func() { g.sendRecord(ctx, ring.User, record) }()
 
-	// The notice can come late, from a board that had no connection meanwhile. Nobody is rung for a call that is over.
+	// The notice can come late, from a modem side that had no connection meanwhile. Nobody is rung for a call that is over.
 	if g.callEnded(ctx, call.Path) {
 		g.log.Info("incoming call: already over", "modem", call.Modem)
 		g.hangup(ctx, call) // Only removes the ended call from the modem's list.

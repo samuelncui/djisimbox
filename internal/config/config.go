@@ -45,10 +45,22 @@ const (
 	LanguageEnglish = "en"
 )
 
+// Roles are what a machine does of the program's work. Both parts can run in one program, or the modems on one
+// machine and everything else on another, with a link between them.
+const (
+	RoleAll    = "all"
+	RoleModem  = "modem"
+	RoleServer = "server"
+)
+
 // Config is the validated, immutable configuration returned by Load.
 type Config struct {
-	Version     int    `yaml:"version"`
-	Language    string `yaml:"language,omitempty"`
+	Version  int    `yaml:"version"`
+	Language string `yaml:"language,omitempty"`
+	// Role is what this machine does. What only the other roles need may be there all the same.
+	Role string `yaml:"role,omitempty"`
+	// Link leads from the machine with the modems to the server; RoleAll has no use for it.
+	Link        Link   `yaml:"link,omitempty"`
 	RuntimeDir  string `yaml:"runtime_dir"`
 	SecretsFile string `yaml:"secrets_file"`
 	// SessionFile keeps the phone-call account's login; the service must be able to
@@ -59,9 +71,6 @@ type Config struct {
 	Routes      []Route `yaml:"routes"`
 	// Assistant is how the AI speaks and how long it may take, on the SIMs that have rules for it.
 	Assistant Assistant `yaml:"assistant,omitempty"`
-	// Listen makes this machine the hub of a board that has the modems: the address, such as 127.0.0.1:8000,
-	// where it takes the board's connections. Empty means that the modems are plugged in here.
-	Listen string `yaml:"listen,omitempty"`
 	// BotToken is the bot that carries notifications, commands and buttons.
 	BotToken string `yaml:"-"`
 	// Account identifies the API application the phone-call account signs in through;
@@ -69,10 +78,25 @@ type Config struct {
 	Account telegram.Credentials `yaml:"-"`
 	// GeminiKey lets the AI answer calls; empty when it is not set up.
 	GeminiKey string `yaml:"-"`
-	// LinkKey is shared with the board; it is set together with Listen.
+	// LinkKey is the same at both ends of the link; zero without one.
 	LinkKey link.Key `yaml:"-"`
 
 	routeIndexes map[string]int
+}
+
+// Link is how the two machines of a split installation reach each other.
+type Link struct {
+	// Listen is where the server takes the connections, such as 127.0.0.1:8000.
+	Listen string `yaml:"listen,omitempty"`
+	// Connect are the addresses of the server, wss:// or ws://. They may lead to it on different ways, which are
+	// all used, and Connections is how many to keep up in all.
+	Connect     []string `yaml:"connect,omitempty"`
+	Connections int      `yaml:"connections,omitempty"`
+}
+
+// Split reports whether the configuration is made for a program in two parts.
+func (c *Config) Split() bool {
+	return c.Role != RoleAll || c.Link.Listen != "" || len(c.Link.Connect) > 0
 }
 
 // Route assigns a SIM to one or more people, by their Telegram user IDs; groups and
@@ -151,13 +175,16 @@ type secrets struct {
 
 // Load reads strict YAML configuration and a separate private secrets file.
 // Errors deliberately exclude input values because callers may log them.
-func Load(path string) (*Config, error) {
+func Load(path string) (*Config, error) { return LoadRole(path, "") }
+
+// LoadRole is Load for a role other than that in the file, unless role is empty.
+func LoadRole(path, role string) (*Config, error) {
 	// Read the routing document first; it names the private secrets file.
 	document, err := readFile(path, "config", false)
 	if err != nil {
 		return nil, fmt.Errorf("load configuration: %w", err)
 	}
-	cfg, err := parseDocument(document)
+	cfg, err := parseDocument(document, role)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +202,7 @@ func Load(path string) (*Config, error) {
 
 // Parse validates configuration and secrets documents held in memory, such as files about to be written.
 func Parse(document, credentials []byte) (*Config, error) {
-	cfg, err := parseDocument(document)
+	cfg, err := parseDocument(document, "")
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +217,8 @@ func Defaults() *Config {
 	return &Config{
 		Version:     Version,
 		Language:    LanguageChinese,
+		Role:        RoleAll,
+		Link:        Link{Connections: 4},
 		RuntimeDir:  "/run/djisimbox",
 		SecretsFile: "/etc/djisimbox/secrets.yaml",
 		SessionFile: "/var/lib/djisimbox/telegram-session.json",
@@ -199,13 +228,14 @@ func Defaults() *Config {
 	}
 }
 
-func parseDocument(document []byte) (*Config, error) {
+func parseDocument(document []byte, role string) (*Config, error) {
 	// Seed defaults before decoding so explicit zero limits remain invalid.
 	cfg := Defaults()
 	cfg.Version = 0
 	if err := decodeYAML(document, "config", cfg); err != nil {
 		return nil, fmt.Errorf("load configuration: %w", err)
 	}
+	cfg.Role = cmp.Or(role, cfg.Role)
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("validate configuration: %w", err)
 	}
@@ -217,6 +247,20 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	if err := decodeYAML(credentials, "secrets", &parsed); err != nil {
 		return fmt.Errorf("load credentials: %w", err)
 	}
+
+	// Both ends of a link need its key, and the end with the modems nothing else.
+	if c.Role != RoleAll {
+		key, err := link.ParseKey(parsed.LinkKey)
+		if err != nil {
+			return fmt.Errorf("credentials: link_key: %w", err)
+		}
+		c.LinkKey = key
+	}
+	if c.Role == RoleModem {
+		return nil
+	}
+
+	// The rest talks to Telegram and to the AI.
 	if !ValidBotToken(parsed.Telegram.BotToken) {
 		return errors.New("credentials need telegram.bot_token; run djisimbox setup")
 	}
@@ -229,13 +273,6 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	}
 	if parsed.Gemini.APIKey == "" && slices.ContainsFunc(c.Routes, func(r Route) bool { return r.AssistantFile != "" }) {
 		return errors.New("a route with assistant_file needs gemini.api_key in the credentials")
-	}
-	if c.Listen != "" {
-		key, err := link.ParseKey(parsed.LinkKey)
-		if err != nil {
-			return fmt.Errorf("credentials: link_key: %w", err)
-		}
-		c.LinkKey = key
 	}
 	c.BotToken, c.Account, c.GeminiKey = parsed.Telegram.BotToken, account, parsed.Gemini.APIKey
 	return nil
@@ -317,12 +354,13 @@ func (c *Config) validate() error {
 	if c.MaxBytes < 1024 || c.MaxBytes > 1073741824 {
 		return errors.New("max_bytes must be between 1024 and 1073741824")
 	}
-
-	if _, _, err := net.SplitHostPort(c.Listen); c.Listen != "" && err != nil {
-		return errors.New("listen must be an address and a port such as 127.0.0.1:8000")
-	}
 	if c.Assistant.Limit < 30*time.Second || c.Assistant.Limit > 10*time.Minute {
 		return errors.New("assistant limit must be between 30s and 10m")
+	}
+
+	// Each role needs its end of the link.
+	if err := c.validateLink(); err != nil {
+		return err
 	}
 
 	// Each SIM owns one explicit recipient set; absent routes stay quarantined.
@@ -368,50 +406,38 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// Board is the configuration of a machine that only has the modems, and leaves the rest to a hub.
-type Board struct {
-	// Hub are the addresses of the hub, wss:// or ws://. They may lead to it on different ways, which are all used.
-	Hub []string `yaml:"hub"`
-	// Key is the hub's link_key.
-	Key string `yaml:"key"`
-	// Connections is how many to keep up in all.
-	Connections int    `yaml:"connections"`
-	RuntimeDir  string `yaml:"runtime_dir"`
-
-	LinkKey link.Key `yaml:"-"`
-}
-
-// LoadBoard reads the configuration of a board, which is private because it has the key.
-func LoadBoard(path string) (*Board, error) {
-	document, err := readFile(path, "config", true)
-	if err != nil {
-		return nil, fmt.Errorf("load configuration: %w", err)
+func (c *Config) validateLink() error {
+	// The settings are checked for every role, so that a mistake shows before the role changes.
+	if _, _, err := net.SplitHostPort(c.Link.Listen); c.Link.Listen != "" && err != nil {
+		return errors.New("link.listen must be an address and a port such as 127.0.0.1:8000")
 	}
-	b := &Board{Connections: 4, RuntimeDir: Defaults().RuntimeDir}
-	if err := decodeYAML(document, "config", b); err != nil {
-		return nil, fmt.Errorf("load configuration: %w", err)
-	}
-
-	// The addresses are not quoted in errors, because a path in them can be a secret of its own.
-	if len(b.Hub) == 0 {
-		return nil, errors.New("hub needs at least one address")
-	}
-	for i, address := range b.Hub {
+	for i, address := range c.Link.Connect {
+		// The address is not quoted, because a path in it can be a secret of its own.
 		u, err := url.Parse(address)
 		if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
-			return nil, fmt.Errorf("hub address %d must begin with wss:// or ws://", i+1)
+			return fmt.Errorf("link.connect address %d must begin with wss:// or ws://", i+1)
 		}
 	}
-	if b.Connections < 1 || b.Connections > 32 {
-		return nil, errors.New("connections must be between 1 and 32")
+	if c.Link.Connections < 1 || c.Link.Connections > 32 {
+		return errors.New("link.connections must be between 1 and 32")
 	}
-	if !filepath.IsAbs(b.RuntimeDir) || filepath.Clean(b.RuntimeDir) != b.RuntimeDir {
-		return nil, errors.New("runtime_dir must be an absolute clean path")
+
+	switch c.Role {
+	case RoleAll:
+		return nil
+	case RoleModem:
+		if len(c.Link.Connect) == 0 {
+			return errors.New("the role modem needs link.connect, the addresses of the server")
+		}
+		return nil
+	case RoleServer:
+		if c.Link.Listen == "" {
+			return errors.New("the role server needs link.listen, the address where it takes connections")
+		}
+		return nil
+	default:
+		return errors.New("role must be all, modem or server")
 	}
-	if b.LinkKey, err = link.ParseKey(b.Key); err != nil {
-		return nil, fmt.Errorf("key: %w", err)
-	}
-	return b, nil
 }
 
 func validateRecipients(recipients []string) error {

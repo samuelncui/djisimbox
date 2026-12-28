@@ -213,7 +213,7 @@ func (p *Peer) serve(c *conn) {
 		}
 	}
 	if first {
-		p.log.Info("link up", "url", c.url)
+		p.log.Info("link up", "address", Host(c.url))
 		if p.connected != nil {
 			p.connected()
 		}
@@ -254,6 +254,27 @@ func (p *Peer) current() (*session, <-chan struct{}) {
 func (p *Peer) Up() bool {
 	s, _ := p.current()
 	return s != nil && len(p.best(s)) > 0
+}
+
+// Status is how well the other end can be reached.
+type Status struct {
+	// Connections is how many can be used now.
+	Connections int
+	// Delay is the usual round trip on the best of them.
+	Delay time.Duration
+}
+
+// Status tells how well the other end can be reached now.
+func (p *Peer) Status() Status {
+	s, _ := p.current()
+	if s == nil {
+		return Status{}
+	}
+	conns := p.best(s)
+	if len(conns) == 0 {
+		return Status{}
+	}
+	return Status{Connections: len(conns), Delay: conns[0].recent()}
 }
 
 // CloseConnections ends all connections; the end that dials makes new ones.

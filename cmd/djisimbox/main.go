@@ -3,30 +3,46 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/link"
 	"github.com/samuelncui/djisimbox/internal/modem"
-	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/setup"
 	"github.com/samuelncui/djisimbox/internal/telegram"
-	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
 var version = "dev"
 
 const defaultConfigPath = "/etc/djisimbox/config.yaml"
+
+const usage = `djisimbox forwards the SMS and calls of SIM cards to Telegram.
+
+Usage: djisimbox COMMAND [OPTIONS]
+
+Commands:
+  run      do the work; the system service runs this
+  check    see whether this machine is ready to run
+  status   see how the running service is doing
+  setup    set it up step by step; djisimbox setup --help lists the options
+  version  print the version
+
+Options of run, check and status:
+  --config PATH  the configuration (default ` + defaultConfigPath + `)
+  --role ROLE    what this machine does, instead of the role in the configuration:
+                   all     everything (default)
+                   modem   only the modems; the server does the rest
+                   server  everything but the modems, which connect from another machine
+  --verbose      log more (only run)
+`
 
 // errCanceled reports that the user interrupted setup.
 var errCanceled = errors.New("canceled")
@@ -38,155 +54,82 @@ func main() {
 	if err == nil {
 		return
 	}
-
 	if errors.Is(err, errCanceled) {
 		fmt.Fprintln(os.Stderr, "Canceled / 已取消")
 		os.Exit(130)
 	}
 
-	// The interactive guide talks to people, so its errors are plain text rather than log records.
-	if len(os.Args) > 1 && os.Args[1] == "setup" {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-	} else {
+	// The service writes a log; people run the other commands and read plain text.
+	if os.Args[1] == "run" {
 		logger.Error("djisimbox stopped", "error", err)
+	} else {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 	}
 	os.Exit(1)
 }
 
 func execute(args []string, logger *slog.Logger) error {
-	// Parse one explicit operation rather than starting a daemon on an accidental invocation.
+	// Explain the commands rather than starting a service on an accidental invocation.
 	if len(args) == 0 {
-		return errors.New("usage: djisimbox {run|check|status|setup|board|link-key|version} [-config /etc/djisimbox/config.yaml]")
+		args = []string{"help"}
 	}
-	command := args[0]
-	if command == "version" {
+	command, args := args[0], args[1:]
+	switch command {
+	case "run", "check", "status":
+		return executeForRole(command, args, logger)
+	case "setup":
+		return runSetup(args, logger)
+	case "version", "--version":
 		fmt.Fprintln(os.Stdout, version)
 		return nil
+	case "help", "--help", "-h":
+		fmt.Fprint(os.Stdout, usage)
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q; djisimbox help lists the commands", command)
 	}
-	if command == "link-key" {
-		fmt.Fprintln(os.Stdout, link.NewKey())
+}
+
+// executeForRole runs a command that depends on what this machine does.
+func executeForRole(command string, args []string, logger *slog.Logger) error {
+	// The options are the same for all of them.
+	flags := flag.NewFlagSet("djisimbox "+command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", defaultConfigPath, "")
+	role := flags.String("role", "", "")
+	verbose := false
+	if command == "run" {
+		flags.BoolVar(&verbose, "verbose", false, "")
+	}
+	err := flags.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(os.Stdout, usage)
 		return nil
 	}
-	if command == "setup" {
-		return runSetup(args[1:], logger)
-	}
-	if command == "board" {
-		return runBoard(args[1:], logger)
-	}
-	if command != "run" && command != "check" && command != "status" {
-		return errors.New("unknown command; choose run, check, status, setup, board, link-key, or version")
-	}
-	flags := flag.NewFlagSet("djisimbox "+command, flag.ContinueOnError)
-	path := flags.String("config", "/etc/djisimbox/config.yaml", "configuration file")
-	if err := flags.Parse(args[1:]); err != nil {
-		return fmt.Errorf("parse command options: %w", err)
+	if err != nil {
+		return fmt.Errorf("%w; djisimbox help lists the options", err)
 	}
 	if flags.NArg() != 0 {
-		return errors.New("unexpected positional arguments")
+		return fmt.Errorf("unexpected argument %q; djisimbox help lists the options", flags.Arg(0))
 	}
-	cfg, err := config.Load(*path)
+
+	// The configuration is complete for the role, or refused here.
+	cfg, err := config.LoadRole(*path, *role)
 	if err != nil {
-		return err
-	}
-	if command == "status" {
-		return printStatus(context.Background(), cfg.RuntimeDir)
-	}
-
-	// A hub has its modems on a board.
-	if cfg.Listen != "" {
-		return runHub(cfg, command, logger)
-	}
-
-	// Check the host protection before connecting to or enabling any modem.
-	if err := modem.CheckNetwork(); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	inbox, err := modem.Open(logger)
-	if err != nil {
-		return err
+	switch command {
+	case "status":
+		return printStatus(ctx, cfg.RuntimeDir)
+	case "check":
+		return check(ctx, cfg, logger)
 	}
-	defer inbox.Close()
-	if command == "check" {
-		if err := checkRuntimeFilesystem(cfg.RuntimeDir); err != nil {
-			return err
-		}
-		devices, err := inbox.Devices(ctx)
-		if err != nil {
-			return err
-		}
-		// The rules of the AI are read only when it answers a call, which is late to find out that they cannot be.
-		for i, route := range cfg.Routes {
-			if route.AssistantFile == "" {
-				continue
-			}
-			rules, err := os.ReadFile(route.AssistantFile)
-			if err != nil {
-				return fmt.Errorf("read assistant_file of route %d: %w", i+1, err)
-			}
-			if strings.TrimSpace(string(rules)) == "" {
-				return fmt.Errorf("assistant_file of route %d is empty", i+1)
-			}
-		}
-
-		// Report each modem's call-audio path, or why calls cannot use it yet.
-		type audio struct {
-			Modem     string `json:"modem"`
-			Transport int    `json:"adb_transport,omitempty"`
-			Card      int    `json:"sound_card,omitempty"`
-			Error     string `json:"error,omitempty"`
-		}
-		var audios []audio
-		pairer := voice.Pairer{ADB: voice.RunADB}
-		for _, device := range devices {
-			path, err := pairer.Pair(ctx, device.Sysfs)
-			entry := audio{Modem: string(device.Path), Transport: path.Transport, Card: path.Card}
-			if err != nil {
-				entry.Error = err.Error()
-			}
-			audios = append(audios, entry)
-		}
-		return json.NewEncoder(os.Stdout).Encode(struct {
-			ConfiguredSIMs int            `json:"configured_sims"`
-			Modems         []modem.Device `json:"modems"`
-			CallAudio      []audio        `json:"call_audio"`
-		}{ConfiguredSIMs: len(cfg.Routes), Modems: devices, CallAudio: audios})
+	if verbose {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-
-	return runService(ctx, cfg, source{Inbox: inbox, Modem: inbox, Audio: soundCards()}, logger)
-}
-
-// runService runs the program with modems that are here or on a board.
-func runService(ctx context.Context, cfg *config.Config, modems source, logger *slog.Logger) error {
-	unlock, err := lockRuntime(cfg.RuntimeDir)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	pending, err := queue.New(cfg.MaxPending, cfg.MaxBytes)
-	if err != nil {
-		return err
-	}
-	logger.Info("djisimbox started", "version", version, "storage", "memory", "configured_sims", len(cfg.Routes))
-	return runWithStatus(ctx, cfg, pending, modems, logger)
-}
-
-// lockRuntime prepares the runtime directory, which belongs to one instance until the returned function is called.
-func lockRuntime(dir string) (func(), error) {
-	// Runtime metadata belongs on tmpfs; even accidental disk-based configuration is rejected.
-	if err := prepareRuntime(dir); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open service lock: %w", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, errors.New("another djisimbox instance owns this runtime directory")
-	}
-	return func() { lock.Close() }, nil
+	return run(ctx, cfg, logger)
 }
 
 // routeFlags collects every repeated -route option.

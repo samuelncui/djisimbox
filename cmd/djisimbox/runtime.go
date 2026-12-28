@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,14 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/samuelncui/djisimbox/internal/app"
-	"github.com/samuelncui/djisimbox/internal/assistant"
-	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/gateway"
+	"github.com/samuelncui/djisimbox/internal/link"
 	"github.com/samuelncui/djisimbox/internal/queue"
-	"github.com/samuelncui/djisimbox/internal/telegram"
-	"github.com/samuelncui/djisimbox/internal/tgcalls"
-	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
 const tmpfsMagic = 0x01021994
@@ -58,8 +51,48 @@ func checkRuntimeFilesystem(path string) error {
 	return nil
 }
 
-func statusListener(dir string, pending *queue.Queue) (*http.Server, net.Listener, error) {
-	// A private local socket exposes counts only; no SMS text, SIM identities, or tokens leave the process.
+// lockRuntime prepares the runtime directory, which belongs to one instance until the returned function is called.
+func lockRuntime(dir string) (func(), error) {
+	// Runtime metadata belongs on tmpfs; even accidental disk-based configuration is rejected.
+	if err := prepareRuntime(dir); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open service lock: %w", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, errors.New("another djisimbox instance owns this runtime directory")
+	}
+	return func() { lock.Close() }, nil
+}
+
+// serviceStatus is what the status command shows: counts only, no SMS text, SIM identities or credentials.
+type serviceStatus struct {
+	Role    string       `json:"role"`
+	Storage string       `json:"storage,omitempty"`
+	Queue   *queue.Stats `json:"queue,omitempty"`
+	Link    *linkStatus  `json:"link,omitempty"`
+}
+
+// linkStatus is how well the other machine of a split installation can be reached.
+type linkStatus struct {
+	Connections int `json:"connections"`
+	// DelayMS is the round trip on the best connection; absent without one.
+	DelayMS *int64 `json:"delay_ms,omitempty"`
+}
+
+func describeLink(s link.Status) *linkStatus {
+	if s.Connections == 0 {
+		return &linkStatus{}
+	}
+	return &linkStatus{Connections: s.Connections, DelayMS: new(s.Delay.Milliseconds())}
+}
+
+// statusListener serves the status on a private socket of this machine.
+func statusListener(dir string, status func() serviceStatus) (*http.Server, net.Listener, error) {
+	// Take the place of a socket that an earlier run left behind.
 	path := filepath.Join(dir, "status.sock")
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
@@ -93,31 +126,15 @@ func statusListener(dir string, pending *queue.Queue) (*http.Server, net.Listene
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(struct {
-				Storage string      `json:"storage"`
-				Queue   queue.Stats `json:"queue"`
-			}{Storage: "memory", Queue: pending.Stats()})
+			_ = json.NewEncoder(w).Encode(status())
 		})}
 	return server, listener, nil
 }
 
-// source is where the modems are.
-type source struct {
-	Inbox app.Inbox
-	Modem gateway.Modem
-	Audio gateway.Audio
-}
-
-// soundCards are those of the modems plugged in here.
-func soundCards() gateway.SoundCards {
-	return gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
-		Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}
-}
-
-func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue,
-	modems source, logger *slog.Logger) error {
-	// Join both the application and local status server before returning from shutdown.
-	server, listener, err := statusListener(cfg.RuntimeDir, pending)
+// withStatus runs a service that can be asked for its status until ctx ends or the service does.
+func withStatus(ctx context.Context, dir string, status func() serviceStatus, run func(context.Context) error) error {
+	// Join both the service and the local status server before returning from shutdown.
+	server, listener, err := statusListener(dir, status)
 	if err != nil {
 		return err
 	}
@@ -133,49 +150,9 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		}
 		results <- err
 	}()
-	bot, err := telegram.NewBot(cfg.BotToken, nil)
-	if err != nil {
-		return err
-	}
-	chat := gateway.Chat(bot)
-	jobs := []func(context.Context) error{}
+	go func() { results <- run(ctx) }()
 
-	// Phone calls need the user account; without it the bot still serves SMS commands.
-	var phone gateway.Phone
-	var account *telegram.Account
-	if cfg.Calls() {
-		account = telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
-		phone = gateway.TelegramAccount{Account: account}
-	}
-
-	// An AI can answer calls to the SIMs that have rules for it.
-	var helper gateway.Assistant
-	if cfg.GeminiKey != "" {
-		speaker, language := cfg.Speaker()
-		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey, Voice: speaker, Language: language}}
-	}
-	calls := gateway.New(cfg, modems.Modem, phone, chat, modems.Audio, helper, logger)
-	jobs = append(jobs, func(ctx context.Context) error {
-		setCommands(ctx, bot, calls.Commands(), logger)
-		return bot.Poll(ctx, logger, calls.Message, calls.Press)
-	}, calls.Run)
-	var forward app.Calls
-	if account != nil {
-		account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
-			if calls.Callback(gateway.IncomingCallback(in)) {
-				return
-			}
-			// Not a recipient, or another call is in progress; the update loop must not wait.
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = in.Reject(ctx)
-			}()
-		})
-		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger))
-		forward = calls
-	}
-	go func() { results <- app.Run(ctx, cfg, pending, modems.Inbox, bot, forward, logger, jobs...) }()
+	// The end of either ends the other. A stop that was asked for is no failure.
 	first := <-results
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -188,31 +165,6 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		return nil
 	}
 	return errors.Join(first, second)
-}
-
-// phoneJob runs the optional phone-call account. It reconnects by itself and returns early
-// only when Telegram refuses it; that turns phone calls off, and must not end the service:
-// the job reports it once and stays until ctx ends.
-func phoneJob(run func(context.Context) error, stopped func(context.Context),
-	logger *slog.Logger) func(context.Context) error {
-	return func(ctx context.Context) error {
-		if err := run(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("phone calls are off until the account signs in again with djisimbox setup", "error", err)
-			stopped(ctx)
-		}
-		<-ctx.Done()
-		return nil
-	}
-}
-
-// setCommands fills the bot's command menu; the menu is a convenience, so a failure
-// is only logged.
-func setCommands(ctx context.Context, bot *telegram.Bot, commands []telegram.Command, logger *slog.Logger) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if err := bot.SetCommands(ctx, commands); err != nil {
-		logger.Warn("bot command menu not set", "error", err)
-	}
 }
 
 func printStatus(ctx context.Context, dir string) error {
