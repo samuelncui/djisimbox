@@ -129,7 +129,7 @@ func Open(logger *slog.Logger) (*Client, error) {
 // Close releases the client's system-bus connection.
 func (c *Client) Close() error { return c.conn.Close() }
 
-// Wake requests a fresh source snapshot after a delivery has been acknowledged.
+// Wake requests a fresh look at the modems.
 func (c *Client) Wake() {
 	select {
 	case c.wake <- struct{}{}:

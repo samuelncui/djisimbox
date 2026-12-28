@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -14,7 +15,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/jitter"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
@@ -39,13 +40,13 @@ type deskTimes struct {
 var defaultDeskTimes = deskTimes{owner: 30 * time.Second, message: time.Minute, quiet: 10 * time.Second, lastWords: 10 * time.Second,
 	stall: 30 * time.Second, hearOut: 2 * time.Second}
 
-// tailFrames of silence follow the last words, so that the sound card has played them before the line closes.
+// tailFrames of silence follow the last words, so that the sound card has played them before the call ends.
 const tailFrames = 20
 
 // startAssistant connects the assistant for a call. It returns nil when the SIM has no rules for it, and also when
 // it cannot take the call, which it tells the user.
-func (g *Gateway) startAssistant(ctx context.Context, call modem.Message, user int64) Talk {
-	route, _ := g.cfg.Route(call.SIMID)
+func (g *Gateway) startAssistant(ctx context.Context, call simbox.Call, user int64) Talk {
+	route, _ := g.cfg.Route(call.ICCID)
 	if g.assistant == nil || !g.cfg.Assisted(route) {
 		return nil
 	}
@@ -73,56 +74,50 @@ func (g *Gateway) startAssistant(ctx context.Context, call modem.Message, user i
 
 // assisted answers a call and lets the assistant talk, then the user if the assistant passes the call on. It
 // fills in the record.
-func (g *Gateway) assisted(ctx context.Context, ring Ring, path voice.Path, talk Talk, record *telegram.CallRecord) {
+func (g *Gateway) assisted(ctx context.Context, r ring, talk Talk, record *telegram.CallRecord) {
 	// The caller may have given up while the assistant was connecting.
 	defer talk.Close()
-	call := ring.Call
-	if g.callEnded(ctx, call.Path) {
-		g.log.Info("incoming call: caller hung up while the assistant connected", "modem", call.Modem)
-		g.hangup(ctx, call) // Only removes the ended call from the modem's list.
+	call, sim := r.call, suffix(r.call.ICCID)
+	if g.live.Call(call.ID).State == simbox.Ended {
+		g.log.Info("incoming call: caller hung up while the assistant connected", "sim_suffix", sim)
 		record.Outcome = telegram.Missed
 		return
 	}
 
 	// Answer the caller. The greeting is asked for meanwhile, because it takes a moment to come.
-	g.log.Info("incoming call: the assistant answers", "modem", call.Modem)
+	g.log.Info("incoming call: the assistant answers", "sim_suffix", sim)
 	record.Outcome = telegram.Failed
 	end := sync.OnceFunc(func() { g.endCalls(ctx, call) })
 	defer end()
 	if err := talk.Tell(assistant.Answered); err != nil {
 		g.log.Warn("assistant not greeting", "error", err)
 	}
-	line := g.answer(ctx, call, path, end)
-	if line == nil {
+	sound := g.answer(ctx, call)
+	if sound == nil {
 		return
 	}
 
 	// The assistant talks until the call is over or the user takes it.
 	start := time.Now()
-	d := &desk{g: g, ring: ring, line: line, talk: talk, limit: start.Add(g.cfg.Assistant.Limit), spoke: start, latest: start}
+	d := &desk{g: g, ring: r, sound: sound, talk: talk, limit: start.Add(g.cfg.Assistant.Limit), spoke: start, latest: start}
 	peer, reason := d.run(ctx)
 	talk.Close()
 	usage, err := talk.Result()
 	heard := d.level.Levels()
 	if err != nil {
-		g.log.Warn("assistant failed during the call", "modem", call.Modem, "error", err)
+		g.log.Warn("assistant failed during the call", "sim_suffix", sim, "error", err)
 	}
-	g.log.Info("assistant finished", "modem", call.Modem, "reason", reason, "seconds", int64(time.Since(start)/time.Second),
+	g.log.Info("assistant finished", "sim_suffix", sim, "reason", reason, "seconds", int64(time.Since(start)/time.Second),
 		"transferred", peer != nil, "sim_loudest", heard.Loudest, "sim_noise", heard.Noise, "sim_gain", heard.Gain, "answers", d.answers,
 		"answer_ms", (d.waited / time.Duration(max(d.answers, 1))).Milliseconds(), "interrupted", d.interrupted, "cut_off", d.cutOff, "text_in", usage.TextIn, "audio_in", usage.AudioIn,
 		"text_out", usage.TextOut, "audio_out", usage.AudioOut)
-	g.log.Info("assistant conversation", "modem", call.Modem, "summary", d.summary, "said", d.transcript())
+	g.log.Info("assistant conversation", "sim_suffix", sim, "summary", d.summary, "said", d.transcript())
 
-	// Without the user, both sides are hung up first and the line is closed meanwhile, which can take seconds.
+	// Without the user, both sides are hung up.
 	if peer == nil {
 		record.Outcome, record.Duration, record.Problem = telegram.Assisted, time.Since(start), d.problem
 		record.Summary, record.Conversation = d.summary, d.conversation
-		closed := make(chan error, 1)
-		go func() { closed <- line.Close() }()
 		end()
-		if err := <-closed; err != nil {
-			g.log.Warn("call audio stream failed", "error", err)
-		}
 
 		// A Telegram call that was still ringing has been withdrawn, or was answered at the last moment.
 		if d.owner != nil {
@@ -134,19 +129,19 @@ func (g *Gateway) assisted(ctx context.Context, ring Ring, path voice.Path, talk
 	}
 
 	// The user takes over; what was said so far is in the notice of the transfer.
-	g.contacted(ring.User, call.Sender)
-	defer g.keypad(ctx, ring.User, ring.Label, call.Sender)()
-	reason, duration, stats := g.bridge(ctx, line, &d.level, peer, call.Path, end)
-	g.report(call.Modem, reason, duration, stats)
+	g.contacted(r.user, call.Number)
+	defer g.keypad(ctx, r.user, r.label, call.Number)()
+	reason, duration, stats := g.bridge(ctx, sound, &d.level, peer, call.ID, end)
+	g.report(sim, reason, duration, stats)
 	record.Outcome, record.Duration = telegram.Answered, duration
 }
 
 // desk is one call the assistant answers. Its fields belong to run, except deaf and level, which listen uses too.
 type desk struct {
-	g    *Gateway
-	ring Ring
-	line Line
-	talk Talk
+	g     *Gateway
+	ring  ring
+	sound simbox.Sound
+	talk  Talk
 
 	// speech is what the assistant said and the caller has not heard yet, and silence counts the frames played
 	// since there was any.
@@ -217,27 +212,29 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 	listening := make(chan error, 1)
 	go func() { listening <- d.listen(ctx) }()
 	gone := make(chan struct{})
-	go d.watch(ctx, gone)
+	go func() {
+		if _, err := d.g.live.Wait(ctx, d.ring.call.ID, simbox.Ended); err == nil {
+			close(gone)
+		}
+	}()
 	defer func() {
 		if d.owner != nil {
 			d.withdraw() // The answer is awaited once the caller is hung up.
 		}
 	}()
 
-	// Everything else happens here, one thing at a time. The line also fails because the call is over.
+	// Everything else happens here, one thing at a time. The sound also fails because the call is over.
 	events := d.talk.Events()
 	over := func(err error) (Peer, string) {
 		d.endTurn()
-		select {
-		case <-gone:
+		switch {
+		case d.g.live.Call(d.ring.call.ID).State == simbox.Ended:
 			d.hearOut(events)
 			return nil, "SIM call ended"
-		default:
-		}
-		if ctx.Err() != nil {
+		case ctx.Err() != nil:
 			return nil, "ended by the recipient"
 		}
-		return nil, fmt.Sprintf("SIM audio: %v", err)
+		return nil, simAudio + err.Error()
 	}
 	ticker := time.NewTicker(frameTime)
 	defer ticker.Stop()
@@ -248,7 +245,7 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 		case <-ctx.Done():
 			return over(ctx.Err())
 		case <-gone:
-			return over(nil)
+			return over(io.EOF)
 		case err := <-listening:
 			return over(err)
 		case event, ok := <-events:
@@ -276,7 +273,7 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 			// Play as much as is due.
 			for range pace.Due() {
 				d.fill(frame)
-				if err := d.line.Write(frame); err != nil {
+				if err := d.sound.Write(frame); err != nil {
 					return over(err)
 				}
 			}
@@ -288,11 +285,11 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 	}
 }
 
-// listen passes the caller's sound on until ctx ends or the line fails. A failure of the assistant shows in its events.
+// listen passes the caller's sound on until ctx ends or the sound does. A failure of the assistant shows in its events.
 func (d *desk) listen(ctx context.Context) error {
 	frame := make([]int16, voice.FrameSamples)
 	for ctx.Err() == nil {
-		if err := d.line.Read(frame); err != nil {
+		if err := d.sound.Read(frame); err != nil {
 			return err
 		}
 		if !d.deaf.Load() {
@@ -301,22 +298,6 @@ func (d *desk) listen(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
-}
-
-// watch closes gone when the caller hangs up, and then the line, which frees whoever waits for its sound.
-func (d *desk) watch(ctx context.Context, gone chan<- struct{}) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(d.g.poll):
-		}
-		if d.g.callEnded(ctx, d.ring.Call.Path) {
-			close(gone)
-			_ = d.line.Close() // Reported by the one who closes it again.
-			return
-		}
-	}
 }
 
 // hearOut waits a moment for the text of what the caller said last: it comes only after they stopped, and people
@@ -456,17 +437,17 @@ func (d *desk) transfer(ctx context.Context, t assistant.Transfer) {
 	d.ending, d.last, d.lastBy = false, d.turns, time.Now().Add(g.desk.lastWords)
 	d.deaf.Store(true)
 	_ = d.talk.Pause()
-	g.log.Info("assistant passes the call on: ringing the recipient on Telegram", "modem", d.ring.Call.Modem)
+	g.log.Info("assistant passes the call on: ringing the recipient on Telegram", "sim_suffix", suffix(d.ring.call.ICCID))
 
 	// Neither waits for the other.
 	parts := telegram.FormatTransfer(telegram.TransferNotice{Caller: t.Caller, Purpose: t.Purpose, Conversation: d.conversation,
-		Call: telegram.Call{Language: g.cfg.Language, Label: d.ring.Label, Number: d.ring.Call.Sender}})
-	g.tasks.Go(func() { g.sendParts(ctx, d.ring.User, parts) })
+		Call: telegram.Call{Language: g.cfg.Language, Label: d.ring.label, Number: d.ring.call.Number}})
+	g.tasks.Go(func() { g.sendParts(ctx, d.ring.user, parts) })
 	ringing, withdraw := context.WithCancel(ctx)
 	owner := make(chan answer, 1)
 	d.owner, d.withdraw = owner, withdraw
 	go func() {
-		peer, err := g.phone.Ring(ringing, d.ring.User, g.desk.owner)
+		peer, err := g.phone.Ring(ringing, d.ring.user, g.desk.owner)
 		owner <- answer{peer, err}
 	}()
 }

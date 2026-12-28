@@ -3,6 +3,7 @@ package modem
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os/exec"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
-	"github.com/samuelncui/djisimbox/internal/queue"
 )
 
 func TestIncomingCallRequiresExplicitRingingDirection(t *testing.T) {
@@ -207,7 +207,7 @@ func TestDBusCallAddedSignalTriggersNotification(t *testing.T) {
 func TestCallIntakeFailureDoesNotGrowDeduplicationState(t *testing.T) {
 	// Full queues cannot leave uncharged call payloads in an independent cache.
 	ctx, c, _, _ := callFixture(t)
-	if err := c.reconcile(ctx, func(context.Context, Message) error { return queue.ErrCapacity }); err != nil {
+	if err := c.reconcile(ctx, func(context.Context, Message) error { return errors.New("no room") }); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.notices) != 0 {
@@ -231,62 +231,42 @@ func TestCallIntakeFailureDoesNotGrowDeduplicationState(t *testing.T) {
 }
 
 func TestDBusCallNoticeSurvivesRingingAndUsesNoCallControl(t *testing.T) {
-	// Admit the call through the same source/acknowledgment contract used by the application.
+	// The notice comes at every look until it is dealt with, under the same name.
 	ctx, c, manager, voice := callFixture(t)
-	q, err := queue.New(1, 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := 0
+	seen, dealt := map[string]int{}, false
 	handle := func(ctx context.Context, message Message) error {
-		// Queue one independent notification, retaining it until every destination succeeds.
 		if message.Kind != IncomingCall || message.Sender != "+1234" {
 			t.Fatal("call parser returned an unrelated event")
 		}
-		id, fresh, err := q.Accept(queue.Message{SourceKey: message.SourceKey},
-			[]queue.Recipient{{ChatID: "123"}}, []string{"call notice"})
-		if err != nil {
-			return err
+		seen[message.SourceKey]++
+		if dealt {
+			return c.Delete(ctx, message)
 		}
-		if fresh {
-			created++
-		}
-		if !q.Complete(id) {
-			return nil
-		}
-
-		// A source acknowledgment for a call must be local, even after its call object disappears.
-		if err := c.Delete(ctx, message); err != nil {
-			return err
-		}
-		return q.Release(id)
+		return nil
 	}
-	for range 2 {
+	reconcile := func() {
+		t.Helper()
 		if err := c.reconcile(ctx, handle); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if stats := q.Stats(); created != 1 || stats.Messages != 1 || stats.Pending != 1 {
-		t.Fatalf("ring updates duplicated the notice: created=%d stats=%+v", created, stats)
-	}
+	reconcile()
+	reconcile()
 
-	// The network call can end before Telegram is available, while its queued notice remains deliverable.
+	// The network call can end before anybody can be told, while its notice remains. Dealing with it is a local
+	// matter, even after its call object disappeared.
 	voice.present.Store(false)
-	if err := c.reconcile(ctx, handle); err != nil {
-		t.Fatal(err)
+	reconcile()
+	dealt = true
+	reconcile()
+	reconcile()
+	if len(seen) != 1 || len(c.notices) != 0 {
+		t.Fatalf("notices %v, %d left", seen, len(c.notices))
 	}
-	due := q.Due(time.Now(), 1, nil)
-	if len(due) != 1 {
-		t.Fatal("call ending discarded its notification")
-	}
-	if err := q.Delivered(due[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.reconcile(ctx, handle); err != nil {
-		t.Fatal(err)
-	}
-	if stats := q.Stats(); stats.Messages != 0 || stats.Bytes != 0 || stats.Forwarded != 1 || len(c.notices) != 0 {
-		t.Fatalf("completed call notification did not release capacity: %+v", stats)
+	for _, times := range seen {
+		if times != 4 {
+			t.Fatalf("came %d times", times)
+		}
 	}
 	if voice.controls.Load() != 0 || manager.deletes.Load() != 0 {
 		t.Fatal("notification changed a network call or SMS storage")

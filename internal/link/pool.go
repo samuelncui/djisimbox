@@ -155,6 +155,9 @@ func (p *Peer) Dial(ctx context.Context, urls []string, size int) {
 				o.w.failures = 0
 				continue // It did its work; make the next at once.
 			}
+			if time.Now().Before(o.w.next) {
+				continue // It went down together with another, which is being waited for already.
+			}
 			o.w.next = time.Now().Add(min(p.times.retry<<min(o.w.failures, 10), p.times.retryMax))
 			if o.w.failures == 0 {
 				p.log.Warn("link not connected; trying again", "address", Host(o.w.url), "error", o.err)

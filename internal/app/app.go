@@ -11,48 +11,41 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/gateway"
-	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 )
-
-// Inbox owns discovery and source acknowledgment: SMS deletion or local call-notice completion.
-type Inbox interface {
-	Run(context.Context, func(context.Context, modem.Message) error) error
-	Delete(context.Context, modem.Message) error
-	Wake()
-}
 
 // Sender delivers one message to a chat with buttons under it (telegram.Bot).
 type Sender interface {
 	Send(ctx context.Context, chatID, text string, keyboard telegram.Keyboard) (int64, error)
 }
 
-// Calls is the phone gateway: it takes ringing SIM calls and runs until ctx ends.
-type Calls interface {
-	Incoming(gateway.Ring)
+// Gateway handles calls and commands. It takes the state of the SIMs and what becomes of the SMS it has sent.
+type Gateway interface {
+	State(simbox.State)
+	Report(simbox.Report)
 	Run(context.Context) error
 }
 
+// worker is the simbox.Watcher of the service.
 type worker struct {
-	config *config.Config
-	queue  *queue.Queue
-	inbox  Inbox
-	sender Sender
-	calls  Calls
-	log    *slog.Logger
-	wake   chan struct{}
+	config  *config.Config
+	queue   *queue.Queue
+	box     simbox.Box
+	sender  Sender
+	gateway Gateway
+	log     *slog.Logger
+	wake    chan struct{}
 }
 
 // Run keeps receiving notifications while the single delivery loop waits on Internet
 // requests, and runs jobs alongside, such as the bot and the phone gateway; the
 // first to end stops the rest, so a job returns early only when the service cannot
-// go on. calls is nil without phone calls, leaving incoming calls to their text
-// notices.
-func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox Inbox, sender Sender,
-	calls Calls, logger *slog.Logger, jobs ...func(context.Context) error) error {
-	w := &worker{config: cfg, queue: pending, inbox: inbox, sender: sender, calls: calls, log: logger,
+// go on.
+func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, box simbox.Box, sender Sender,
+	calls Gateway, logger *slog.Logger, jobs ...func(context.Context) error) error {
+	w := &worker{config: cfg, queue: pending, box: box, sender: sender, gateway: calls, log: logger,
 		wake: make(chan struct{}, 1)}
 
 	// Every background operation has one cancellation owner, an error result, and a joined lifetime.
@@ -60,7 +53,8 @@ func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox In
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs = append([]func(context.Context) error{
-		func(ctx context.Context) error { return inbox.Run(ctx, w.accept) },
+		func(ctx context.Context) error { return box.Run(ctx, w) },
+		calls.Run,
 		w.deliver,
 	}, jobs...)
 	results := make(chan error, len(jobs))
@@ -80,12 +74,22 @@ func Run(ctx context.Context, cfg *config.Config, pending *queue.Queue, inbox In
 	return errors.Join(errs...)
 }
 
-func (w *worker) accept(ctx context.Context, message modem.Message) error {
+// State passes the state of the SIMs on.
+func (w *worker) State(s simbox.State) { w.gateway.State(s) }
+
+// Notice queues what came in for the recipients of its SIM. The box may forget it once all of them have it.
+func (w *worker) Notice(_ context.Context, notice simbox.Notice) error {
+	// Whoever sent an SMS waits for its report; nobody else gets one.
+	if notice.Kind == simbox.KindReport {
+		w.gateway.Report(notice.Report)
+		w.box.Release(notice.ID)
+		return nil
+	}
+
 	// Resolve routing once; an unknown SIM is retained privately without a default recipient.
-	route, known := w.config.Route(message.SIMID)
+	route, known := w.config.Route(notice.ICCID)
 	var recipients []queue.Recipient
 	var parts []string
-	var label string
 	if known {
 		// Copy the route's recipients into queue-owned delivery targets.
 		recipients = make([]queue.Recipient, 0, len(route.Recipients))
@@ -94,60 +98,46 @@ func (w *worker) accept(ctx context.Context, message modem.Message) error {
 		}
 
 		// Label with the configured name, else the SIM's own number, else the routed ICCID's last digits.
-		label = route.Label(w.config.Language, message.OwnNumber)
+		label := route.Label(w.config.Language, notice.OwnNumber)
 		language := w.config.Language
-		switch message.Kind {
-		case modem.SMS:
-			parts = telegram.Format(telegram.Message{Language: language, Label: label, Sender: message.Sender,
-				Text: message.Text})
-		case modem.IncomingCall:
-			parts = []string{telegram.FormatCall(telegram.Call{Language: language, Label: label, Number: message.Sender})}
-		case modem.MMS:
+		switch notice.Kind {
+		case simbox.KindSMS:
+			parts = telegram.Format(telegram.Message{Language: language, Label: label, Sender: notice.Sender,
+				Text: notice.Text})
+		case simbox.KindCall:
+			parts = []string{telegram.FormatCall(telegram.Call{Language: language, Label: label, Number: notice.Sender})}
+		case simbox.KindMMS:
 			parts = []string{telegram.FormatMMS(telegram.MMS{Language: language, Label: label,
-				Sender: message.Sender, Subject: message.MMS.Subject,
-				SubjectUndisplayable: message.MMS.SubjectUndisplayable,
-				Size:                 message.MMS.Size, Expiry: message.MMS.Expiry})}
-		case modem.IncompleteSMS:
-			parts = []string{telegram.FormatIncomplete(telegram.Message{Language: language, Label: label, Sender: message.Sender},
-				message.Leftover)}
+				Sender: notice.Sender, Subject: notice.MMS.Subject,
+				SubjectUndisplayable: notice.MMS.SubjectUndisplayable,
+				Size:                 notice.MMS.Size, Expiry: notice.MMS.Expiry})}
+		case simbox.KindIncomplete:
+			parts = []string{telegram.FormatIncomplete(telegram.Message{Language: language, Label: label, Sender: notice.Sender},
+				notice.Leftover)}
 		default:
 			return errors.New("unsupported notification kind")
 		}
 	}
 
 	// Retain the notification in RAM; an unknown SIM stays quarantined until a restart adds its route.
-	id, created, err := w.queue.Accept(queue.Message{SourceKey: message.SourceKey, SIMID: message.SIMID,
-		Sender: message.Sender, Text: message.Text, Timestamp: message.Timestamp}, recipients, parts)
+	id, created, err := w.queue.Accept(queue.Message{SourceKey: notice.ID, SIMID: notice.ICCID,
+		Sender: notice.Sender, Text: notice.Text, Timestamp: notice.Time}, recipients, parts)
 	if err != nil {
 		return fmt.Errorf("queue incoming notification: %w", err)
 	}
-	if !known {
-		if created {
-			w.log.Warn("notification quarantined; SIM has no configured recipients", "message_id", id, "modem", message.Modem)
-		}
+	if !created {
 		return nil
 	}
-
-	// Acknowledge sources only after every recipient confirms delivery; call acknowledgment is local RAM only.
-	if created {
-		w.log.Info("notification queued in memory", "message_id", id, "sim_suffix", simSuffix(message.SIMID),
-			"kind", message.Kind, "destinations", len(recipients))
-		w.forwardCall(message, route, label)
+	if !known {
+		w.log.Warn("notification quarantined; SIM has no configured recipients", "message_id", id, "sim_suffix", simSuffix(notice.ICCID))
+		return nil
 	}
+	w.log.Info("notification queued in memory", "message_id", id, "sim_suffix", simSuffix(notice.ICCID),
+		"kind", notice.Kind, "destinations", len(recipients))
 	select {
 	case w.wake <- struct{}{}:
 	default:
 	}
-	if !w.queue.Complete(id) {
-		return nil
-	}
-	if err := w.inbox.Delete(ctx, message); err != nil {
-		return fmt.Errorf("notification delivered; source retained for release retry: %w", err)
-	}
-	if err := w.queue.Release(id); err != nil {
-		return err
-	}
-	w.log.Info("notification delivered to all recipients; source released", "message_id", id)
 	return nil
 }
 
@@ -182,7 +172,7 @@ func (w *worker) deliver(ctx context.Context) error {
 			text, keyboard := delivery.Text, telegram.Keyboard(nil)
 			if delivery.Part == 0 {
 				route, _ := w.config.Route(delivery.SIMID)
-				keyboard = telegram.NoticeKeyboard(w.config.Language, text, w.calls != nil && !route.CallsOff())
+				keyboard = telegram.NoticeKeyboard(w.config.Language, text, w.config.Calls() && !route.CallsOff())
 				text = telegram.AddTime(w.config.Language, text, delivery.Timestamp, now)
 			}
 
@@ -197,11 +187,15 @@ func (w *worker) deliver(ctx context.Context) error {
 
 			// Confirmed chunks advance independently; permanent errors retain the source for attention.
 			if sendErr == nil {
-				if err := w.queue.Delivered(delivery.ID); err != nil {
+				source, err := w.queue.Delivered(delivery.ID)
+				if err != nil {
 					return err
 				}
 				w.log.Info("Telegram delivery confirmed", "delivery_id", delivery.ID)
-				w.inbox.Wake()
+				if source != "" {
+					w.box.Release(source)
+					w.log.Info("notification delivered to all recipients; source released", "message_id", delivery.MessageID)
+				}
 				continue
 			}
 			var failure *telegram.Error
@@ -246,19 +240,6 @@ func (w *worker) deliver(ctx context.Context) error {
 	}
 }
 
-// forwardCall hands a new incoming call to the gateway, which rings the route's first
-// recipient unless the SIM is kept out of phone calls.
-func (w *worker) forwardCall(message modem.Message, route config.Route, label string) {
-	if w.calls == nil || message.Kind != modem.IncomingCall {
-		return
-	}
-	user, err := strconv.ParseInt(route.Recipients[0], 10, 64)
-	if err != nil {
-		return
-	}
-	w.calls.Incoming(gateway.Ring{Call: message, User: user, Label: label, NoticeOnly: route.CallsOff()})
-}
-
 // retryDelay grows from 5 to 15 seconds. New notifications wait for it as well when Telegram does not
 // answer, so it bounds how much longer than an outage they take.
 func retryDelay(attempts int) time.Duration {
@@ -273,7 +254,7 @@ func canonicalChat(value string) string {
 	return strconv.FormatInt(id, 10)
 }
 
-// simSuffix returns a routed ICCID's last four digits, which identify a SIM without exposing it.
+// simSuffix returns an ICCID's last four digits, which identify a SIM without exposing it.
 func simSuffix(iccid string) string {
-	return iccid[len(iccid)-4:]
+	return iccid[max(len(iccid)-4, 0):]
 }

@@ -198,6 +198,11 @@ func (s *session) request(c *conn, body []byte) {
 
 func (s *session) run(ctx context.Context, r request, served *service) {
 	defer served.cancel()
+	select {
+	case <-s.begun:
+	case <-ctx.Done():
+		return
+	}
 	answer := response{ID: r.ID}
 	s.peer.mu.Lock()
 	handler := s.peer.handlers[r.Method]

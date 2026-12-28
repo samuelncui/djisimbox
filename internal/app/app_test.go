@@ -12,9 +12,8 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/gateway"
-	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"go.yaml.in/yaml/v3"
 )
@@ -23,37 +22,20 @@ const testSIM = "8901000000000000001"
 
 var noticeTime = time.Date(2026, 10, 22, 12, 0, 0, 0, time.FixedZone("", 8*3600))
 
-type testInbox struct {
-	queue   *queue.Queue
-	deletes int
-	fail    bool
+// testBox keeps the IDs of the notices that it may forget.
+type testBox struct {
+	simbox.Box
+	released []string
 }
 
-func (i *testInbox) Run(ctx context.Context, _ func(context.Context, modem.Message) error) error {
-	<-ctx.Done()
-	return nil
-}
+func (b *testBox) Release(id string) { b.released = append(b.released, id) }
 
-func (i *testInbox) Delete(ctx context.Context, _ modem.Message) error {
-	// The source can be released only after every destination has acknowledged it.
-	if !i.queue.Complete(1) {
-		return errors.New("delete before all acknowledgments")
-	}
-	i.deletes++
-	if i.fail {
-		return errors.New("synthetic release failure")
-	}
-	return nil
-}
-
-func (i *testInbox) Wake() {}
-
-func fixture(t *testing.T, maxPending int) (*worker, *testInbox) {
+func fixture(t *testing.T, maxPending int) (*worker, *testBox) {
 	t.Helper()
 	return routeFixture(t, maxPending, "测试 SIM")
 }
 
-func routeFixture(t *testing.T, maxPending int, name string) (*worker, *testInbox) {
+func routeFixture(t *testing.T, maxPending int, name string) (*worker, *testBox) {
 	t.Helper()
 	// Create private, synthetic configuration through the same parser as production.
 	dir := t.TempDir()
@@ -81,52 +63,70 @@ func routeFixture(t *testing.T, maxPending int, name string) (*worker, *testInbo
 	if err != nil {
 		t.Fatal(err)
 	}
-	inbox := &testInbox{queue: pending}
-	return &worker{config: cfg, queue: pending, inbox: inbox, wake: make(chan struct{}, 1),
-		log: slog.New(slog.NewJSONHandler(io.Discard, nil))}, inbox
+	box := &testBox{}
+	return &worker{config: cfg, queue: pending, box: box, wake: make(chan struct{}, 1),
+		log: slog.New(slog.NewJSONHandler(io.Discard, nil))}, box
 }
 
-func TestSourceStaysUntilAllAcknowledgmentsAndReleaseCanRetry(t *testing.T) {
-	// Receiving a complete SMS queues it in RAM without touching its modem original.
-	w, inbox := fixture(t, 10)
-	message := modem.Message{SourceKey: "source-1", SIMID: testSIM, Sender: "+1234", Text: "中文 😀"}
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
+func TestTheOriginalStaysUntilAllRecipientsHaveIt(t *testing.T) {
+	// The same notice can be offered twice, and is queued once.
+	w, box := fixture(t, 10)
+	w.config.Routes[0].Recipients = []string{"123", "456"}
+	message := simbox.Notice{Kind: simbox.KindSMS, ID: "source-1", ICCID: testSIM, Sender: "+1234", Text: "中文 😀"}
+	for range 2 {
+		if err := w.Notice(context.Background(), message); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
-	}
-	stats := w.queue.Stats()
-	if inbox.deletes != 0 || stats.Messages != 1 || stats.Pending != 1 {
-		t.Fatalf("premature release or duplicate intake: deletes=%d, stats=%+v", inbox.deletes, stats)
-	}
-	ready := w.queue.Due(time.Now(), 1, nil)
-	if len(ready) != 1 {
-		t.Fatal("delivery missing")
-	}
-	if ready[0].Text != "+1234 → 测试 SIM\n\n中文 😀" {
-		t.Fatal("Unicode delivery changed")
+	if stats := w.queue.Stats(); stats.Messages != 1 || stats.Pending != 2 {
+		t.Fatalf("stats %+v", stats)
 	}
 
-	// A successful Telegram acknowledgment still retains the queue until source deletion succeeds.
-	if err := w.queue.Delivered(ready[0].ID); err != nil {
-		t.Fatal(err)
+	// One recipient cannot be reached at first.
+	sender := make(keyboardSender, 4)
+	flaky := &flakySender{keyboardSender: sender, fail: map[string]bool{"456": true}}
+	w.sender = flaky
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.deliver(ctx) }()
+	<-sender
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil || len(box.released) != 0 {
+		t.Fatalf("error %v, released %q", err, box.released)
 	}
-	inbox.fail = true
-	if err := w.accept(context.Background(), message); err == nil {
-		t.Fatal("source release failure not reported")
+
+	// Once both have it, the box may forget it, and nothing is left here.
+	flaky.fail = nil
+	ctx, cancel = context.WithCancel(context.Background())
+	for _, delivery := range w.queue.Due(time.Now().Add(time.Hour), 1, nil) {
+		if err := w.queue.Retry(delivery.ID, time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !w.queue.Complete(1) || w.queue.Stats().Messages != 1 {
-		t.Fatal("failed deletion discarded completed source state")
+	go func() { done <- w.deliver(ctx) }()
+	<-sender
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil || len(box.released) != 1 || box.released[0] != "source-1" {
+		t.Fatalf("error %v, released %q", err, box.released)
 	}
-	inbox.fail = false
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
+	if stats := w.queue.Stats(); stats.Messages != 0 || stats.Forwarded != 1 || stats.Bytes != 0 {
+		t.Fatalf("stats %+v", stats)
 	}
-	stats = w.queue.Stats()
-	if inbox.deletes != 2 || stats.Messages != 0 || stats.Forwarded != 1 || stats.Bytes != 0 {
-		t.Fatalf("source cleanup failed: deletes=%d stats=%+v", inbox.deletes, stats)
+}
+
+// flakySender fails for some chats.
+type flakySender struct {
+	keyboardSender
+	fail map[string]bool
+}
+
+func (s *flakySender) Send(ctx context.Context, chat, text string, keyboard telegram.Keyboard) (int64, error) {
+	if s.fail[chat] {
+		return 0, &telegram.Error{Code: 500}
 	}
+	return s.keyboardSender.Send(ctx, chat, text, keyboard)
 }
 
 func TestUnnamedRouteLabelsWithOwnNumberOrICCIDSuffix(t *testing.T) {
@@ -140,9 +140,9 @@ func TestUnnamedRouteLabelsWithOwnNumberOrICCIDSuffix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _ := routeFixture(t, 10, "")
-			message := modem.Message{SourceKey: "source", SIMID: testSIM, OwnNumber: tc.ownNumber, Sender: "+1234",
+			message := simbox.Notice{Kind: simbox.KindSMS, ID: "source", ICCID: testSIM, OwnNumber: tc.ownNumber, Sender: "+1234",
 				Text: "hello"}
-			if err := w.accept(context.Background(), message); err != nil {
+			if err := w.Notice(context.Background(), message); err != nil {
 				t.Fatal(err)
 			}
 			ready := w.queue.Due(time.Now(), 1, nil)
@@ -153,37 +153,25 @@ func TestUnnamedRouteLabelsWithOwnNumberOrICCIDSuffix(t *testing.T) {
 	}
 }
 
-func TestMMSNotificationUsesSMSLifecycle(t *testing.T) {
-	// An MMS notice is formatted from its metadata and released from the modem only after delivery.
-	w, inbox := fixture(t, 10)
-	message := modem.Message{Kind: modem.MMS, SourceKey: "mms-1", SIMID: testSIM, Sender: "10690000000",
-		Timestamp: noticeTime, MMS: modem.MMSNotice{Size: 675840, Expiry: "2026-01-10T12:00:00+08:00"}}
-	if err := w.accept(context.Background(), message); err != nil {
+func TestMMSNoticeIsMadeOfItsMetadata(t *testing.T) {
+	w, _ := fixture(t, 10)
+	message := simbox.Notice{Kind: simbox.KindMMS, ID: "mms-1", ICCID: testSIM, Sender: "10690000000",
+		Time: noticeTime, MMS: simbox.MMS{Size: 675840, Expiry: "2026-01-10T12:00:00+08:00"}}
+	if err := w.Notice(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 1, nil)
 	want := "彩信 10690000000 → 测试 SIM\n\n" +
 		"大小: 660 KB\n有效期至: 2026-01-10T12:00:00+08:00\n彩信的内容没有下载。下载要用这张卡的蜂窝数据，但是程序不使用蜂窝数据。如果你需要内容，请让对方用别的方式发送。"
-	if len(ready) != 1 || ready[0].Text != want || inbox.deletes != 0 {
-		t.Fatalf("unexpected MMS notification: %+v deletes=%d", ready, inbox.deletes)
-	}
-
-	// Delivery acknowledgment lets the next intake release the modem copy.
-	if err := w.queue.Delivered(ready[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
-	}
-	if inbox.deletes != 1 || w.queue.Stats().Messages != 0 {
-		t.Fatalf("MMS source not released: deletes=%d stats=%+v", inbox.deletes, w.queue.Stats())
+	if len(ready) != 1 || ready[0].Text != want {
+		t.Fatalf("unexpected MMS notification: %+v", ready)
 	}
 }
 
 func TestIncompleteSMSIsReportedToTheRecipients(t *testing.T) {
 	w, _ := fixture(t, 10)
-	if err := w.accept(context.Background(), modem.Message{Kind: modem.IncompleteSMS, SourceKey: "sms/incomplete",
-		SIMID: testSIM, Sender: "10086", Timestamp: noticeTime}); err != nil {
+	if err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindIncomplete, ID: "sms/incomplete",
+		ICCID: testSIM, Sender: "10086", Time: noticeTime}); err != nil {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 1, nil)
@@ -194,78 +182,39 @@ func TestIncompleteSMSIsReportedToTheRecipients(t *testing.T) {
 
 func TestUnknownSIMAndCapacityPreserveModemCopies(t *testing.T) {
 	// Unknown identities have no fallback recipient and retain the original on the modem.
-	w, inbox := fixture(t, 1)
-	if err := w.accept(context.Background(), modem.Message{SourceKey: "unknown", Text: "private"}); err != nil {
+	w, box := fixture(t, 1)
+	if err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindSMS, ID: "unknown", Text: "private"}); err != nil {
 		t.Fatal(err)
 	}
 	stats := w.queue.Stats()
-	if inbox.deletes != 0 || stats.Quarantined != 1 || stats.Pending != 0 {
+	if len(box.released) != 0 || stats.Quarantined != 1 || stats.Pending != 0 {
 		t.Fatalf("unsafe unknown-SIM handling: %+v", stats)
 	}
 
 	// A full queue must fail before the known SIM's source copy can be released.
-	err := w.accept(context.Background(), modem.Message{SourceKey: "known", SIMID: testSIM, Text: "retained"})
-	if !errors.Is(err, queue.ErrCapacity) || inbox.deletes != 0 {
+	err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindSMS, ID: "known", ICCID: testSIM, Text: "retained"})
+	if !errors.Is(err, queue.ErrCapacity) || len(box.released) != 0 {
 		t.Fatal("capacity failure released a modem copy")
 	}
 }
 
-func TestRestartRebuildsFromRetainedOriginal(t *testing.T) {
-	// A full old queue still owns its modem copy and has not deleted anything.
-	w, original := fixture(t, 1)
-	message := modem.Message{SourceKey: "old-owner/source", SIMID: testSIM, Text: "retained across restart"}
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
-	}
-	if original.deletes != 0 || w.queue.Stats().Messages != 1 {
-		t.Fatal("original was released before delivery")
-	}
-
-	// Restart discards old RAM entries and accepts the same retained SMS under its new owner.
-	restarted, source := fixture(t, 1)
-	message.SourceKey = "new-owner/source"
-	if err := restarted.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
-	}
-	if source.deletes != 0 || restarted.queue.Stats().Pending != 1 {
-		t.Fatal("replacement queue could not resume from modem storage")
-	}
-}
-
-func TestIncomingCallUsesSIMRouteAndAcknowledgmentLifecycle(t *testing.T) {
-	// Call notices share the SIM's explicit recipients while using their own plain-text format.
-	w, inbox := fixture(t, 10)
-	message := modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-		Sender: "+1234", Timestamp: noticeTime}
-	if err := w.accept(context.Background(), message); err != nil {
+func TestCallNoticesGoToTheRecipientsOfTheSIM(t *testing.T) {
+	w, _ := fixture(t, 10)
+	message := simbox.Notice{Kind: simbox.KindCall, ID: "call-1", ICCID: testSIM, Sender: "+1234", Time: noticeTime}
+	if err := w.Notice(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
 	ready := w.queue.Due(time.Now(), 10, nil)
-	want := "来电 +1234 → 测试 SIM"
-	if len(ready) != 1 || ready[0].ChatID != "123" || ready[0].Text != want {
+	if len(ready) != 1 || ready[0].ChatID != "123" || ready[0].Text != "来电 +1234 → 测试 SIM" {
 		t.Fatalf("call notice was misrouted or formatted incorrectly: %+v", ready)
-	}
-	if inbox.deletes != 0 {
-		t.Fatal("call notice released before delivery")
-	}
-
-	// The inbox owns acknowledgment semantics; the queue frees capacity only after it succeeds.
-	if err := w.queue.Delivered(ready[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.accept(context.Background(), message); err != nil {
-		t.Fatal(err)
-	}
-	if stats := w.queue.Stats(); stats.Messages != 0 || stats.Forwarded != 1 || stats.Bytes != 0 || inbox.deletes != 1 {
-		t.Fatalf("acknowledged call notice retained capacity: %+v", stats)
 	}
 
 	// An unknown SIM cannot fall back to another recipient, even for incoming calls.
-	message.SIMID, message.SourceKey = "", "unknown-call"
-	if err := w.accept(context.Background(), message); err != nil {
+	message.ICCID, message.ID = "", "unknown-call"
+	if err := w.Notice(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if stats := w.queue.Stats(); stats.Quarantined != 1 || stats.Pending != 0 || inbox.deletes != 1 {
+	if stats := w.queue.Stats(); stats.Quarantined != 1 || stats.Pending != 1 {
 		t.Fatalf("unknown call leaked to a recipient: %+v", stats)
 	}
 }
@@ -328,37 +277,28 @@ func (s chatSender) Send(_ context.Context, chat, _ string, _ telegram.Keyboard)
 	return 1, nil
 }
 
-type recordingCalls struct{ rings []gateway.Ring }
+// recordingGateway keeps what it is told.
+type recordingGateway struct {
+	states  []simbox.State
+	reports []simbox.Report
+}
 
-func (c *recordingCalls) Incoming(r gateway.Ring)   { c.rings = append(c.rings, r) }
-func (c *recordingCalls) Run(context.Context) error { return nil }
+func (g *recordingGateway) State(s simbox.State)      { g.states = append(g.states, s) }
+func (g *recordingGateway) Report(r simbox.Report)    { g.reports = append(g.reports, r) }
+func (g *recordingGateway) Run(context.Context) error { return nil }
 
-func TestIncomingCallGoesToTheGatewayOnce(t *testing.T) {
-	w, _ := fixture(t, 10)
-	calls := &recordingCalls{}
-	w.calls = calls
-	message := modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-		Sender: "+1234", Timestamp: noticeTime}
-	for range 2 {
-		if err := w.accept(context.Background(), message); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(calls.rings) != 1 {
-		t.Fatalf("rings = %+v", calls.rings)
-	}
-	ring := calls.rings[0]
-	if ring.User != 123 || ring.Label != "测试 SIM" || ring.Call.Sender != "+1234" {
-		t.Fatalf("ring = %+v", ring)
-	}
-
-	// SMS never ring.
-	sms := modem.Message{Kind: modem.SMS, SourceKey: "sms-1", SIMID: testSIM, Sender: "+1", Text: "hi"}
-	if err := w.accept(context.Background(), sms); err != nil {
+func TestStatesAndReportsGoToTheGateway(t *testing.T) {
+	// A report is for whoever sent the SMS, so nobody gets a notice, and the box can forget it at once.
+	w, box := fixture(t, 10)
+	calls := &recordingGateway{}
+	w.gateway = calls
+	w.State(simbox.State{Problem: simbox.ProblemLink})
+	report := simbox.Report{SMS: "sms-1", Outcome: simbox.Delivered, After: time.Second}
+	if err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindReport, ID: "report-1", ICCID: testSIM, Report: report}); err != nil {
 		t.Fatal(err)
 	}
-	if len(calls.rings) != 1 {
-		t.Fatal("an SMS rang")
+	if len(calls.states) != 1 || len(calls.reports) != 1 || calls.reports[0] != report || len(box.released) != 1 || w.queue.Stats().Messages != 0 {
+		t.Fatalf("told %+v, released %q, queued %+v", calls, box.released, w.queue.Stats())
 	}
 }
 
@@ -373,16 +313,13 @@ func (s keyboardSender) Send(_ context.Context, _, _ string, keyboard telegram.K
 func TestSIMKeptOutOfPhoneCallsGetsOnlyTheNotice(t *testing.T) {
 	for _, off := range []bool{false, true} {
 		w, _ := fixture(t, 10)
-		calls, sender := &recordingCalls{}, make(keyboardSender, 1)
-		w.calls, w.sender = calls, sender
+		sender := make(keyboardSender, 1)
+		w.sender = sender
 		on := !off
 		w.config.Routes[0].Calls = &on
-		if err := w.accept(context.Background(), modem.Message{Kind: modem.IncomingCall, SourceKey: "call-1", SIMID: testSIM,
-			Sender: "+6591234567", Timestamp: noticeTime}); err != nil {
+		if err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindCall, ID: "call-1", ICCID: testSIM,
+			Sender: "+6591234567", Time: noticeTime}); err != nil {
 			t.Fatal(err)
-		}
-		if len(calls.rings) != 1 || calls.rings[0].NoticeOnly != off {
-			t.Fatalf("calls off %t: rings = %+v", off, calls.rings)
 		}
 
 		// The notice offers to call back only when the SIM can, and always to reply by SMS.
@@ -447,7 +384,7 @@ func TestOnlyTheFirstPartActsAsANotice(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			if first != (notice{test.want, 1}) || second != (notice{more, 0}) {
+			if first != (notice{test.want, 2}) || second != (notice{more, 0}) {
 				t.Fatalf("sent %+v, then %+v", first, second)
 			}
 		})
@@ -456,8 +393,8 @@ func TestOnlyTheFirstPartActsAsANotice(t *testing.T) {
 
 func TestNotificationTimeReachesTheQueue(t *testing.T) {
 	w, _ := fixture(t, 10)
-	if err := w.accept(context.Background(), modem.Message{SourceKey: "source", SIMID: testSIM, Sender: "+1234",
-		Timestamp: noticeTime, Text: strings.Repeat("a", 5000)}); err != nil {
+	if err := w.Notice(context.Background(), simbox.Notice{Kind: simbox.KindSMS, ID: "source", ICCID: testSIM, Sender: "+1234",
+		Time: noticeTime, Text: strings.Repeat("a", 5000)}); err != nil {
 		t.Fatal(err)
 	}
 	if ready := w.queue.Due(time.Now(), 1, nil); len(ready) != 1 || !ready[0].Timestamp.Equal(noticeTime) || ready[0].Part != 0 {

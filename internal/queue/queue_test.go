@@ -88,8 +88,8 @@ func TestByteBoundAndQuarantineAssignmentAreAtomic(t *testing.T) {
 	if stats := q.Stats(); stats != before || stats.Quarantined != 1 {
 		t.Fatalf("rejected assignment changed queue: before %+v, after %+v", before, stats)
 	}
-	if len(q.Due(time.Now(), 10, nil)) != 0 || q.Complete(id) || q.Release(id) == nil {
-		t.Fatal("unassigned SMS became deliverable or releasable")
+	if len(q.Due(time.Now(), 10, nil)) != 0 {
+		t.Fatal("unassigned SMS became deliverable")
 	}
 	if gotID, created, err := q.Accept(msg, nil, nil); err != nil || created || gotID != id {
 		t.Fatalf("quarantine duplicate at capacity = %d, %t, %v", gotID, created, err)
@@ -110,7 +110,7 @@ func TestByteBoundAndQuarantineAssignmentAreAtomic(t *testing.T) {
 	}
 }
 
-func TestReleaseWaitsForAllRecipientsAndFreesQueue(t *testing.T) {
+func TestAMessageIsForgottenOnceAllRecipientsHaveIt(t *testing.T) {
 	// Each recipient has an independent ordered pair of chunks.
 	q := newQueue(t, 1, 1<<20)
 	id, _, err := q.Accept(Message{SourceKey: "source"},
@@ -118,65 +118,43 @@ func TestReleaseWaitsForAllRecipientsAndFreesQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	due := q.Due(time.Now(), 10, nil)
-	if len(due) != 2 || due[0].Text != "first" || due[1].Text != "first" {
-		t.Fatalf("first chunks = %+v", due)
-	}
-	if err := q.Delivered(due[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if q.Complete(id) || q.Release(id) == nil {
-		t.Fatal("one acknowledged chunk released the SMS")
-	}
-
-	// Finishing one recipient still retains the SMS until every other recipient succeeds.
-	due = q.Due(time.Now(), 10, nil)
-	if len(due) != 2 || due[0].ChatID != "one" || due[0].Text != "second" {
-		t.Fatalf("recipient did not advance in order: %+v", due)
-	}
-	if err := q.Delivered(due[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if q.Complete(id) || q.Release(id) == nil {
-		t.Fatal("one completed recipient released the SMS")
-	}
-	for range 2 {
-		due = q.Due(time.Now(), 10, nil)
-		if len(due) != 1 || due[0].ChatID != "two" {
-			t.Fatalf("remaining recipient = %+v", due)
+	for i, want := range []struct{ chat, text, source string }{
+		{"one", "first", ""}, {"one", "second", ""}, {"two", "first", ""}, {"two", "second", "source"},
+	} {
+		// It keeps its place until the last of them.
+		if _, _, err := q.Accept(Message{SourceKey: "new"}, nil, nil); !errors.Is(err, ErrCapacity) {
+			t.Fatalf("a message in delivery did not consume capacity: %v", err)
 		}
-		if err := q.Delivered(due[0].ID); err != nil {
-			t.Fatal(err)
+		due := q.Due(time.Now(), 1, nil)
+		if want.chat == "two" {
+			due = q.Due(time.Now(), 10, func(d Delivery) bool { return d.ChatID == "two" })
+		}
+		if len(due) != 1 || due[0].ChatID != want.chat || due[0].Text != want.text {
+			t.Fatalf("chunk %d: %+v", i, due)
+		}
+		if source, err := q.Delivered(due[0].ID); err != nil || source != want.source {
+			t.Fatalf("chunk %d: source %q, error %v", i, source, err)
 		}
 	}
-	if !q.Complete(id) {
-		t.Fatal("all acknowledged chunks did not complete the SMS")
-	}
-	if _, _, err := q.Accept(Message{SourceKey: "new"}, nil, nil); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("SMS awaiting modem deletion did not consume capacity: %v", err)
-	}
 
-	// Only confirmed modem deletion releases identity, tasks, and all active logical bytes.
-	if err := q.Release(id); err != nil {
-		t.Fatal(err)
-	}
+	// Then its identity, tasks and all active logical bytes are free.
 	if stats := q.Stats(); stats.Messages != 0 || stats.Pending != 0 || stats.Failed != 0 || stats.Bytes != 0 ||
 		stats.Delivered != 4 || stats.Forwarded != 1 {
-		t.Fatalf("release leaked active state or lost lifetime counters: %+v", stats)
+		t.Fatalf("active state leaked or lifetime counters lost: %+v", stats)
 	}
-	if q.Complete(id) || !q.NextDue().IsZero() || len(q.Due(time.Now(), 10, nil)) != 0 || q.Release(id) == nil {
-		t.Fatal("released SMS remained active")
+	if !q.NextDue().IsZero() || len(q.Due(time.Now(), 10, nil)) != 0 {
+		t.Fatal("a delivered message remained active")
 	}
 	newID, created, err := q.Accept(Message{SourceKey: "source"}, nil, nil)
 	if err != nil || !created || newID == id {
-		t.Fatalf("released source could not be accepted anew: %d, %t, %v", newID, created, err)
+		t.Fatalf("its source could not be accepted anew: %d, %t, %v", newID, created, err)
 	}
 }
 
 func TestPermanentFailurePreservesOtherRecipientsAndOriginal(t *testing.T) {
 	// A permanent recipient failure marks its entire unsent tail and leaves other chats ready.
 	q := newQueue(t, 1, 1<<20)
-	id, _, err := q.Accept(Message{SourceKey: "source"},
+	_, _, err := q.Accept(Message{SourceKey: "source"},
 		[]Recipient{{ChatID: "failed"}, {ChatID: "success"}}, []string{"one", "two"})
 	if err != nil {
 		t.Fatal(err)
@@ -193,14 +171,14 @@ func TestPermanentFailurePreservesOtherRecipientsAndOriginal(t *testing.T) {
 		if len(due) != 1 || due[0].ChatID != "success" {
 			t.Fatalf("failure blocked unrelated recipient: %+v", due)
 		}
-		if err := q.Delivered(due[0].ID); err != nil {
+		if _, err := q.Delivered(due[0].ID); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// Failed chunks keep the original SMS active and charged for later operator recovery.
-	if q.Complete(id) || q.Release(id) == nil || !q.NextDue().IsZero() {
-		t.Fatal("failed SMS was released or scheduled for later chunks")
+	if !q.NextDue().IsZero() {
+		t.Fatal("failed SMS was scheduled for later chunks")
 	}
 	if stats := q.Stats(); stats.Messages != 1 || stats.Pending != 0 || stats.Delivered != 2 || stats.Failed != 2 ||
 		stats.Forwarded != 0 || stats.Bytes == 0 {
@@ -239,7 +217,7 @@ func TestDueSharesBatchAcrossChatsAndHonorsRetry(t *testing.T) {
 	if len(due) != 2 || due[0].MessageID != ids[1] || due[0].Text != "first" || due[1].ChatID != "quiet" {
 		t.Fatalf("retry hid another chat or admitted a blocked chunk: %+v", due)
 	}
-	if err := q.Delivered(due[0].ID); err != nil {
+	if _, err := q.Delivered(due[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	due = q.Due(now, 2, nil)
@@ -321,7 +299,7 @@ func TestDueFilterPreservesHeadsAndOrdering(t *testing.T) {
 	}
 
 	// Acknowledgment advances only that recipient to the next chunk of its original SMS.
-	if err := q.Delivered(due[0].ID); err != nil {
+	if _, err := q.Delivered(due[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	due = q.Due(now, 10, ready)
@@ -337,7 +315,7 @@ func TestNextDueExcludesBlockedAndFailedChunks(t *testing.T) {
 	if !q.NextDue().IsZero() {
 		t.Fatal("empty queue has a scheduled send")
 	}
-	id, _, err := q.Accept(Message{SourceKey: "source"}, []Recipient{{ChatID: "chat"}}, []string{"one", "two"})
+	_, _, err := q.Accept(Message{SourceKey: "source"}, []Recipient{{ChatID: "chat"}}, []string{"one", "two"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +337,7 @@ func TestNextDueExcludesBlockedAndFailedChunks(t *testing.T) {
 	if len(due) != 1 || due[0].Attempts != 1 {
 		t.Fatalf("retry state was not retained: %+v", due)
 	}
-	if err := q.Delivered(due[0].ID); err != nil {
+	if _, err := q.Delivered(due[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	if next := q.NextDue(); next.IsZero() || next.After(now) {
@@ -372,7 +350,7 @@ func TestNextDueExcludesBlockedAndFailedChunks(t *testing.T) {
 	if err := q.Fail(due[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if !q.NextDue().IsZero() || q.Complete(id) {
+	if !q.NextDue().IsZero() || q.Stats().Messages != 1 {
 		t.Fatal("failed chunk remained scheduled or completed its SMS")
 	}
 }
@@ -381,28 +359,18 @@ func TestConcurrentIntakeDeliveryAndInspection(t *testing.T) {
 	// Producers enqueue unique sources while a single worker delivers and releases active SMS.
 	const producers, perProducer = 8, 20
 	q := newQueue(t, producers*perProducer, 1<<24)
-	ids := make(chan int64, producers*perProducer)
+	accepted := make(chan struct{}, producers*perProducer)
 	var intake, worker, observer sync.WaitGroup
 	worker.Go(func() {
 		// Drive the normal single-sender path while intake continues to append messages.
-		for id := range ids {
-			for !q.Complete(id) {
-				due := q.Due(time.Now(), 8, nil)
-				if len(due) == 0 {
-					t.Error("active intake had no eligible delivery")
-					return
-				}
-				for _, delivery := range due {
-					if err := q.Delivered(delivery.ID); err != nil {
-						t.Error(err)
-						return
-					}
-				}
+		for range accepted {
+			due := q.Due(time.Now(), 1, nil)
+			if len(due) != 1 {
+				t.Error("active intake had no eligible delivery")
+				return
 			}
-
-			// Model successful modem deletion only after every recipient has acknowledged its chunks.
-			if err := q.Release(id); err != nil {
-				t.Error(err)
+			if source, err := q.Delivered(due[0].ID); err != nil || source == "" {
+				t.Errorf("source %q, error %v", source, err)
 				return
 			}
 		}
@@ -411,13 +379,13 @@ func TestConcurrentIntakeDeliveryAndInspection(t *testing.T) {
 		intake.Go(func() {
 			// Publish accepted source IDs to the sender without sharing caller-owned slices.
 			for index := range perProducer {
-				id, _, err := q.Accept(Message{SourceKey: fmt.Sprintf("source-%d-%d", producer, index)},
+				_, _, err := q.Accept(Message{SourceKey: fmt.Sprintf("source-%d-%d", producer, index)},
 					[]Recipient{{ChatID: "chat"}}, []string{"text"})
 				if err != nil {
 					t.Error(err)
 					continue
 				}
-				ids <- id
+				accepted <- struct{}{}
 			}
 		})
 	}
@@ -426,13 +394,12 @@ func TestConcurrentIntakeDeliveryAndInspection(t *testing.T) {
 		for range 500 {
 			q.Stats()
 			q.NextDue()
-			q.Complete(-1)
 		}
 	})
 
 	// Join all work and verify exact lifetime counts and complete active-state cleanup.
 	intake.Wait()
-	close(ids)
+	close(accepted)
 	worker.Wait()
 	observer.Wait()
 	if stats := q.Stats(); stats.Messages != 0 || stats.Bytes != 0 || stats.Pending != 0 || stats.Failed != 0 ||
@@ -471,7 +438,7 @@ func TestValidationLeavesQueueUnchanged(t *testing.T) {
 			t.Fatalf("invalid intake mutated queue: %+v", stats)
 		}
 	}
-	if q.Delivered(-1) == nil || q.Retry(-1, time.Now()) == nil || q.Fail(-1) == nil || q.Release(-1) == nil {
+	if _, err := q.Delivered(-1); err == nil || q.Retry(-1, time.Now()) == nil || q.Fail(-1) == nil {
 		t.Fatal("unknown state transition succeeded")
 	}
 }

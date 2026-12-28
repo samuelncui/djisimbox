@@ -1,102 +1,69 @@
-// Package remote lets the program run in two parts: a modem side with the modems, and a server that does everything
-// else, with a link between them. The server sees the modems of the modem side through the same interfaces as its own.
+// Package remote lets the program run in two parts: a machine with the modems, and a server that does everything else,
+// with a link between them. Server is the simbox.Box that the rest of the program uses there, and ModemSide puts the
+// Box of the other machine behind it. The methods on the link are those of the interface.
 //
-// The modem side decides nothing. What must not get lost stays with it until the server has confirmed it: an SMS on its
-// modem, and the notice of a call in memory.
+// The modem side decides nothing. What must not get lost stays with it until the server has dealt with it.
 package remote
 
 import (
 	"errors"
 	"time"
 
-	"github.com/godbus/dbus/v5"
-
 	"github.com/samuelncui/djisimbox/internal/link"
-	"github.com/samuelncui/djisimbox/internal/modem"
-	"github.com/samuelncui/djisimbox/internal/voice"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 )
 
 // Methods of the server, which the modem side calls.
 const (
-	methodMessage = "message"
-	methodReport  = "report"
-	methodEnded   = "sound-ended"
+	methodState  = "state"
+	methodNotice = "notice"
 )
 
 // Methods of the modem side, which the server calls.
 const (
-	methodDelete     = "delete"
-	methodWake       = "wake"
-	methodDevices    = "devices"
-	methodDial       = "dial"
-	methodAccept     = "accept"
-	methodHangup     = "hangup"
-	methodTones      = "tones"
-	methodState      = "state"
-	methodDeleteCall = "delete-call"
-	methodSMS        = "sms"
-	methodPrepare    = "prepare"
-	methodPair       = "pair"
-	methodOpen       = "open"
-	methodClose      = "close"
+	methodRelease = "release"
+	methodSend    = "send"
+	methodDial    = "dial"
+	methodAnswer  = "answer"
+	methodHangUp  = "hangup"
+	methodTones   = "tones"
 )
 
 const (
-	// controlTimeout bounds what the server asks of the modem side; the modem side bounds the same things itself.
+	// controlTimeout bounds what the server asks of the modem side, which bounds the same things itself.
 	controlTimeout = 25 * time.Second
-	// offerTimeout bounds how long the modem side waits for the server to take a notice; it is offered again later.
+	// offerTimeout bounds how long either side waits for the other to take something; it is offered again later.
 	offerTimeout = 10 * time.Second
-	// patience is how long a call goes on without any sound from the other end.
-	patience = 5 * time.Second
+	// defaultPatience is how long the link may be down before both sides take the calls for over.
+	defaultPatience = 5 * time.Second
 	// bitrate suits 8 kHz telephone audio.
 	bitrate = 24000
 )
 
-// device is modem.Device with what that leaves out of JSON.
-type device struct {
-	modem.Device
-	ICCID  string `json:"iccid"`
-	Number string `json:"number"`
+// numbered is a state with its place among those of the same run of the modem side: each is sent at once, so they can
+// overtake each other, and only the latest counts.
+type numbered struct {
+	Number uint64 `json:"number"`
+	simbox.State
 }
 
-type callParams struct {
-	Modem  dbus.ObjectPath `json:"modem,omitempty"`
-	Call   dbus.ObjectPath `json:"call,omitempty"`
-	Number string          `json:"number,omitempty"`
-	Digits string          `json:"digits,omitempty"`
+type tonesParams struct {
+	Call   string `json:"call"`
+	Digits string `json:"digits"`
 }
 
-type smsParams struct {
-	Modem  dbus.ObjectPath `json:"modem"`
-	Number string          `json:"number"`
-	Text   string          `json:"text"`
-	// Report names the SMS in reports about its delivery.
-	Report uint64 `json:"report"`
-}
-
-type reportParams struct {
-	Report  uint64               `json:"report"`
-	Outcome modem.DeliveryReport `json:"outcome"`
-}
-
-type soundParams struct {
-	Sound uint32 `json:"sound"`
-	Error string `json:"error,omitempty"`
-}
-
-// known are the errors that the server tells apart, by the code they travel under.
-var known = map[string]error{
-	"no-runtime":      voice.ErrNoRuntime,
-	"no-adb":          voice.ErrNoADB,
-	"outcome-unknown": modem.ErrOutcomeUnknown,
+// codes are the errors that the server tells apart, by the code they travel under.
+var codes = map[string]error{
+	"no-sim":          simbox.ErrNoSIM,
+	"no-sound":        simbox.ErrNoSound,
+	"no-call":         simbox.ErrNoCall,
+	"modems":          simbox.ErrModems,
+	"outcome-unknown": simbox.ErrOutcomeUnknown,
 }
 
 // failed prepares an error for the way to the server.
 func failed(err error) error {
-	if err == nil {
-		return nil
-	}
-	for code, target := range known {
+	for code, target := range codes {
 		if errors.Is(err, target) {
 			return &link.Error{Code: code, Text: err.Error()}
 		}
@@ -107,8 +74,11 @@ func failed(err error) error {
 // arrived restores at the server what failed prepared.
 func arrived(err error) error {
 	var failure *link.Error
-	if errors.As(err, &failure) && known[failure.Code] != nil {
-		return knownError{text: failure.Text, is: known[failure.Code]}
+	switch {
+	case errors.Is(err, link.ErrDown):
+		return simbox.ErrUnreachable
+	case errors.As(err, &failure) && codes[failure.Code] != nil:
+		return knownError{text: failure.Text, is: codes[failure.Code]}
 	}
 	return err
 }

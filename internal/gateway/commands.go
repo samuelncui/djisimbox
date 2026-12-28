@@ -13,11 +13,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
 
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
@@ -35,14 +34,15 @@ var (
 type words struct {
 	busy, noCall, noPhone, callsOff, pickSIM, unknownSIM, sharedName, badNumber, unavailable, noCallback, smsSent, smsFailed, calling string
 	// Why an SMS or a SIM is not usable now.
-	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, seeLog string
+	smsNumberOnly, smsPending, smsUnknown, smsRefused, noModem, noAudio, noLink, seeLog string
 	// What the network says later about an SMS, and how long that took.
 	smsDelivered, smsRetrying, smsUndelivered, seconds, minutes, hours string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
 	noMedia, phoneStopped string
 	// That the assistant cannot take a call, and why it passes one on when the caller did not say it.
 	assistFailed, assistLost, assistUnclear string
-	// What to say when a SIM stops receiving, with noModem, noNetwork or seeLog as the reason, and when it is back.
+	// What to say when a SIM stops receiving, with noModem, noNetwork, noLink or seeLog as the reason, and when it is
+	// back.
 	simLost, simBack, noNetwork string
 	callReasons                 map[telegram.Reason]string
 	// help is the command list: its SMS part, the part that needs phone calls, and the SIM selector.
@@ -85,6 +85,7 @@ var replies = map[string]words{
 		seconds:        "%d 秒", minutes: "%d 分钟", hours: "%d 小时",
 		noModem:      "没有找到插着这张卡的模块",
 		noAudio:      "模块的通话声音没有准备好。请一分钟后再试。如果还是不行，细节在设备的日志里",
+		noLink:       "插着模块的设备连不上",
 		seeLog:       "不清楚，细节在设备的日志里",
 		simLost:      "%s 收不到短信和电话，已经超过 %d 分钟。原因：%s。恢复时，我会告诉你。",
 		simBack:      "%s 恢复了。它可以收短信和电话了。",
@@ -141,6 +142,7 @@ var replies = map[string]words{
 		seconds:        "%d s", minutes: "%d min", hours: "%d h",
 		noModem:      "no connected modem has this SIM",
 		noAudio:      "the call audio of the modem is not ready. Try again in one minute. If it still fails, the log of the device has the details",
+		noLink:       "the device with the modems cannot be reached",
 		seeLog:       "unknown, but the log of the device has the details",
 		simLost:      "%s cannot receive SMS or calls. This started more than %d minutes ago. Cause: %s. I will tell you when it works again.",
 		simBack:      "%s works again. It can receive SMS and calls.",
@@ -244,7 +246,7 @@ func (g *Gateway) reply(service context.Context, m telegram.Incoming, routes []c
 		g.send(ctx, m.From, g.words().pickSIM) // A question which SIM to use, answered in writing.
 		return
 	}
-	route, err := g.routeByLabel(ctx, routes, header.SIM)
+	route, err := g.routeByLabel(routes, header.SIM)
 	if err != nil {
 		g.send(ctx, m.From, g.simProblem(err, header.SIM))
 		return
@@ -318,7 +320,7 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 	if number == "" {
 		return ""
 	}
-	route, err := g.routeByLabel(ctx, routes, header.SIM)
+	route, err := g.routeByLabel(routes, header.SIM)
 	if err != nil {
 		return g.simProblem(err, header.SIM)
 	}
@@ -376,32 +378,22 @@ func (g *Gateway) askSMSText(ctx context.Context, user int64, label, number stri
 }
 
 // labelFor names a route's SIM the way notices do.
-func (g *Gateway) labelFor(ctx context.Context, route config.Route) string {
-	ownNumber := ""
-	if devices, err := g.modem.Devices(ctx); err == nil {
-		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
-			ownNumber = devices[i].OwnNumber
-		}
-	}
-	return route.Label(g.cfg.Language, ownNumber)
+func (g *Gateway) labelFor(route config.Route) string {
+	sim, _ := g.live.SIM(route.ICCID) // Without it, a SIM that knows its own number is named by another.
+	return route.Label(g.cfg.Language, sim.Number)
 }
 
 // routeByLabel finds the user's route that a notice's SIM label names, by the rule
 // of config.Route.Label; a user with one route needs no match.
-func (g *Gateway) routeByLabel(ctx context.Context, routes []config.Route, label string) (config.Route, error) {
+func (g *Gateway) routeByLabel(routes []config.Route, label string) (config.Route, error) {
 	if len(routes) == 1 {
 		return routes[0], nil
 	}
 
 	// Compare with every route: a label that fits two of them must not pick either.
-	devices, _ := g.modem.Devices(ctx) // Without them, labels that are own numbers do not match.
 	var found []config.Route
 	for _, route := range routes {
-		ownNumber := ""
-		if i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID }); i >= 0 {
-			ownNumber = devices[i].OwnNumber
-		}
-		if route.Label(g.cfg.Language, ownNumber) == label {
+		if g.labelFor(route) == label {
 			found = append(found, route)
 		}
 	}
@@ -497,13 +489,13 @@ func (g *Gateway) begin(ctx context.Context, user int64, ask telegram.Ask, numbe
 	case len(routes) > 1:
 		g.tasks.Go(func() { g.askSIM(ctx, user, ask, number, routes) })
 	case number == "":
-		g.tasks.Go(func() { g.askNumber(ctx, user, ask, g.labelFor(ctx, routes[0])) })
+		g.tasks.Go(func() { g.askNumber(ctx, user, ask, g.labelFor(routes[0])) })
 	case call:
 		if !g.submit(job{dial: &dial{user: user, route: routes[0], number: number}}) {
 			return g.words().busy
 		}
 	default:
-		g.tasks.Go(func() { g.askSMSText(ctx, user, g.labelFor(ctx, routes[0]), number) })
+		g.tasks.Go(func() { g.askSMSText(ctx, user, g.labelFor(routes[0]), number) })
 	}
 	return ""
 }
@@ -525,7 +517,7 @@ func (g *Gateway) askNumber(ctx context.Context, user int64, ask telegram.Ask, l
 func (g *Gateway) askSIM(ctx context.Context, user int64, ask telegram.Ask, number string, routes []config.Route) {
 	sims := make([]telegram.SIM, 0, len(routes))
 	for _, route := range routes {
-		sims = append(sims, telegram.SIM{ICCID: route.ICCID, Label: g.labelFor(ctx, route)})
+		sims = append(sims, telegram.SIM{ICCID: route.ICCID, Label: g.labelFor(route)})
 	}
 	text, keyboard := telegram.FormatSIMChoice(g.cfg.Language, ask, number, sims)
 	g.sendWith(ctx, user, text, keyboard)
@@ -543,7 +535,7 @@ func (g *Gateway) sendTones(ctx context.Context, user int64, digits string) bool
 	g.tasks.Go(func() {
 		toneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := g.modem.SendDTMF(toneCtx, call, digits); err != nil {
+		if err := g.box.Tones(toneCtx, call, digits); err != nil {
 			g.log.Warn("DTMF failed", "error", err)
 		}
 	})
@@ -564,30 +556,16 @@ func (g *Gateway) hangUp(user int64) bool {
 // sendSMS sends one SMS and tells the user how it went. ctx is the service's: a send
 // takes as long as the modem needs, and only the service stopping cuts it short.
 func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, number, body string) {
-	// Find the modem that holds the SIM.
-	devices, err := g.modem.Devices(ctx)
-	if err != nil {
-		g.log.Warn("SMS not sent: modems not listed", "error", err)
-		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().seeLog))
-		return
-	}
-	i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID })
-	if i < 0 {
-		g.log.Warn("SMS not sent", "error", errNoModem)
-		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().noModem))
-		return
-	}
-
 	// A report of the delivery can come at any time from now on. It goes into the message that says how the
 	// send went, so it waits for that one; answered holds its ID.
 	var id int64
 	answered := make(chan int64, 1)
 	defer func() { answered <- id }()
 	retrying := false
-	report := func(r modem.DeliveryReport) {
+	report := func(r simbox.Report) {
 		// Someone who was told of trouble is also told that it is over, which a changed message would not do.
 		late := retrying
-		retrying = r.Outcome == modem.DeliveryRetrying
+		retrying = r.Outcome == simbox.Retrying
 		g.tasks.Go(func() {
 			id := <-answered
 			answered <- id
@@ -599,9 +577,12 @@ func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, n
 	}
 
 	// Wait for the modem's answer, saying once that it is still pending.
-	started := time.Now()
+	started, sim := time.Now(), suffix(route.ICCID)
+	sms := simbox.SMS{ID: simbox.NewID(), ICCID: route.ICCID, Number: number, Text: body}
+	g.expect(sms.ID, report)
 	result := make(chan error, 1)
-	go func() { result <- g.modem.SendSMS(ctx, devices[i].Path, number, body, report) }()
+	go func() { result <- g.box.Send(ctx, sms) }()
+	var err error
 	select {
 	case err = <-result:
 	case <-time.After(g.smsWait):
@@ -611,30 +592,65 @@ func (g *Gateway) sendSMS(ctx context.Context, user int64, route config.Route, n
 
 	// An unreported send may have left the modem, so it is not called a failure.
 	if err != nil {
-		g.log.Warn("SMS not confirmed sent", "modem", devices[i].Path, "error", err)
+		g.log.Warn("SMS not confirmed sent", "sim_suffix", sim, "error", err)
 	}
 	switch {
-	case errors.Is(err, modem.ErrOutcomeUnknown):
+	case errors.Is(err, simbox.ErrOutcomeUnknown):
 		g.send(ctx, user, fmt.Sprintf(g.words().smsUnknown, number))
+	case errors.Is(err, simbox.ErrNoSIM), errors.Is(err, simbox.ErrModems), errors.Is(err, simbox.ErrUnreachable):
+		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.cause(err)))
 	case err != nil:
 		g.send(ctx, user, fmt.Sprintf(g.words().smsFailed, g.words().smsRefused))
 	default:
-		g.log.Info("SMS sent", "modem", devices[i].Path, "seconds", time.Since(started).Seconds())
+		g.log.Info("SMS sent", "sim_suffix", sim, "seconds", time.Since(started).Seconds())
 		id = g.sendWith(ctx, user, fmt.Sprintf(g.words().smsSent, number), nil)
 		g.contacted(user, number)
 	}
 }
 
+// maxSent is for how many SMS a report is waited for. Many carriers send none.
+const maxSent = 256
+
+// sentSMS is an SMS whose delivery may still be reported.
+type sentSMS struct {
+	id     string
+	report func(simbox.Report)
+}
+
+// expect remembers who wants to hear of the delivery of an SMS.
+func (g *Gateway) expect(id string, report func(simbox.Report)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sent = append(g.sent[max(len(g.sent)-maxSent+1, 0):], sentSMS{id: id, report: report})
+}
+
+// Report takes what the network says about an SMS. Nobody waits for that of an SMS sent before the program was
+// started again.
+func (g *Gateway) Report(r simbox.Report) {
+	g.mu.Lock()
+	i := slices.IndexFunc(g.sent, func(s sentSMS) bool { return s.id == r.SMS })
+	if i < 0 {
+		g.mu.Unlock()
+		return
+	}
+	report := g.sent[i].report
+	if r.Outcome != simbox.Retrying { // Otherwise another one follows.
+		g.sent = slices.Delete(slices.Clone(g.sent), i, i+1)
+	}
+	g.mu.Unlock()
+	report(r)
+}
+
 // smsReported tells the user what became of an SMS after it was sent. A delivery only changes sent, the message
 // that said so, unless that is 0; anything else is news.
-func (g *Gateway) smsReported(ctx context.Context, user int64, number string, sent int64, r modem.DeliveryReport) {
+func (g *Gateway) smsReported(ctx context.Context, user int64, number string, sent int64, r simbox.Report) {
 	g.log.Info("SMS delivery reported", "outcome", r.Outcome, "seconds", r.After.Seconds())
 	switch r.Outcome {
-	case modem.Delivered:
+	case simbox.Delivered:
 		g.replace(ctx, user, sent, fmt.Sprintf(g.words().smsDelivered, number, g.elapsed(r.After)))
-	case modem.DeliveryRetrying:
+	case simbox.Retrying:
 		g.send(ctx, user, fmt.Sprintf(g.words().smsRetrying, number))
-	case modem.Undelivered:
+	case simbox.Undelivered:
 		g.send(ctx, user, fmt.Sprintf(g.words().smsUndelivered, number))
 	}
 }
@@ -749,32 +765,32 @@ func normalize(number string) string {
 
 // ringback plays a ringback tone on the Telegram call until the dialed call is
 // answered or ends, the user hangs up, or the dial timeout passes. It returns the
-// call's last state; CallUnknown means none was reached.
-func (g *Gateway) ringback(ctx context.Context, peer Peer, call dbus.ObjectPath) int32 {
+// call as it is then, and whether it was answered or ended.
+func (g *Gateway) ringback(ctx context.Context, peer Peer, call simbox.Call) (simbox.Call, bool) {
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
 	if err != nil {
-		return modem.CallUnknown
+		return call, false
 	}
+	ctx, cancel := context.WithTimeout(ctx, g.dialTimeout)
+	defer cancel()
+	reached := make(chan simbox.Call, 1)
+	go func() {
+		if now, err := g.live.Wait(ctx, call.ID, simbox.Active, simbox.Ended); err == nil {
+			reached <- now
+		}
+	}()
 	frame := make([]int16, voice.FrameSamples)
 	packet := make([]byte, 1276)
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	poll := time.NewTicker(g.poll)
-	defer poll.Stop()
-	deadline := time.After(g.dialTimeout)
 	for n := 0; ; {
 		select {
 		case <-ctx.Done():
-			return modem.CallUnknown
+			return call, false
 		case <-peer.Done():
-			return modem.CallUnknown
-		case <-deadline:
-			return modem.CallUnknown
-		case <-poll.C:
-			state, err := g.modem.CallState(ctx, call)
-			if err == nil && (state == modem.CallActive || state == modem.CallTerminated) {
-				return state
-			}
+			return call, false
+		case now := <-reached:
+			return now, true
 		case <-tick.C:
 			ringbackFrame(frame, n)
 			n++

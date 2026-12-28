@@ -3,15 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/godbus/dbus/v5"
-
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
@@ -34,7 +30,7 @@ func (c stuckChat) ClearKeyboard(ctx context.Context, chat string, id int64) err
 
 // ended reports how often each side of the call was hung up.
 func (h *harness) ended() (sim, tg int) {
-	_, sim = h.modem.counts()
+	_, sim = h.box.counts()
 	h.tg.mu.Lock()
 	defer h.tg.mu.Unlock()
 	return sim, h.tg.ends
@@ -70,175 +66,82 @@ func TestACallDoesNotWaitForTheBot(t *testing.T) {
 	}
 }
 
-// slowLine takes until released to turn its routing off.
-type slowLine struct {
-	*fakeLine
-	release chan struct{}
-}
-
-func (l slowLine) Close() error {
-	err := l.fakeLine.Close()
-	<-l.release
-	return err
-}
-
-type slowAudio struct {
-	*fakeAudio
-	line slowLine
-}
-
-func (a slowAudio) Open(context.Context, voice.Path, func()) (Line, error) { return a.line, nil }
-
-func TestBothCallsEndWhileTheRoutingTurnsOff(t *testing.T) {
+func TestTelegramEndsWhileTheBoxTidiesUp(t *testing.T) {
 	h := newHarness(t)
 	peer := newFakePeer(t)
 	h.tg.answer = peer
-	line := slowLine{fakeLine: h.audio.line, release: make(chan struct{})}
-	h.gw.audio = slowAudio{fakeAudio: h.audio, line: line}
+	h.box.hangingUp = make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		h.ring()
 	}()
-
 	h.waitFor("audio on Telegram", func() bool { return peer.sent() > 0 })
-	h.modem.set(modem.CallTerminated)
+	h.box.set(simbox.Ended)
 	h.waitFor("both calls ended", func() bool { sim, tg := h.ended(); return sim == 1 && tg == 1 })
-	close(line.release)
+	close(h.box.hangingUp)
 	<-done
-}
-
-// cardAudio opens the line the way the service does.
-type cardAudio struct {
-	*fakeAudio
-	cards SoundCards
-}
-
-func (a cardAudio) Open(ctx context.Context, path voice.Path, end func()) (Line, error) {
-	return a.cards.Open(ctx, path, end)
-}
-
-// silentRoute is an adb whose route session never becomes active and runs until told to stop,
-// or until the test's directory is gone.
-const silentRoute = `#!/bin/sh
-dir=$(dirname "$0")
-touch "$dir/started"
-while [ -e "$dir/started" ] && [ ! -e "$dir/stop" ]; do sleep 0.02; done
-`
-
-func TestBothCallsEndBeforeAFailedRouteIsCleanedUp(t *testing.T) {
-	number := "+6591234567"
-	for name, j := range map[string]job{
-		"incoming": {ring: &Ring{User: user, Call: modem.Message{Modem: modemPath, Path: callPath, Sender: number}}},
-		"outgoing": {dial: &dial{user: user, number: number}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness(t)
-			h.tg.answer, h.modem.dialTo = newFakePeer(t), modem.CallActive
-			if j.dial != nil {
-				j.dial.route = h.gw.cfg.Routes[0]
-			}
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "adb"), []byte(silentRoute), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-			// The first thing the cleanup does is ask the modem to stop the route.
-			var cleanups, sim, tg int
-			h.gw.audio = cardAudio{h.audio, SoundCards{ADB: func(context.Context, ...string) ([]byte, error) {
-				cleanups++
-				sim, tg = h.ended()
-				return nil, os.WriteFile(filepath.Join(dir, "stop"), nil, 0o600)
-			}}}
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				h.gw.handle(context.Background(), j)
-			}()
-
-			// The user gives up while the route is starting.
-			h.waitFor("the route to start", func() bool { _, err := os.Stat(filepath.Join(dir, "started")); return err == nil })
-			if !h.gw.hangUp(user) {
-				t.Fatal("no call to hang up")
-			}
-			<-done
-			if cleanups != 1 || sim != 1 || tg != 1 {
-				t.Fatalf("%d cleanups; by then the SIM call was hung up %d times and Telegram %d times", cleanups, sim, tg)
-			}
-			if sim, tg := h.ended(); sim != 1 || tg != 1 {
-				t.Fatalf("in the end, the SIM call was hung up %d times and Telegram %d times", sim, tg)
-			}
-		})
-	}
 }
 
 func TestTheDurationLeavesOutTheCleanup(t *testing.T) {
 	h := newHarness(t)
 	peer := newFakePeer(t)
 	close(peer.done)
-	hangUp := func() { time.Sleep(200 * time.Millisecond) }
-	if _, duration, _ := h.gw.bridge(context.Background(), h.audio.line, new(voice.Leveler), peer, callPath, hangUp); duration >= 200*time.Millisecond {
+	call := h.arrives(iccidA, "+6591234567").call
+	hangUp := func() { time.Sleep(200 * time.Millisecond); h.box.set(simbox.Ended) }
+	if _, duration, _ := h.gw.bridge(context.Background(), h.box.line, new(voice.Leveler), peer, call.ID, hangUp); duration >= 200*time.Millisecond {
 		t.Fatalf("a call that ended at once lasted %v", duration)
 	}
 }
 
-// failingDial is a modem that cannot place calls.
-type failingDial struct{ *fakeModem }
+func TestBothSidesEndAtOnceWhenOnlyTheSoundFails(t *testing.T) {
+	h := newHarness(t)
+	peer := newFakePeer(t)
+	h.tg.answer = peer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ring()
+	}()
+	h.waitFor("audio on Telegram", func() bool { return peer.sent() > 0 })
+	failed := time.Now()
+	h.box.line.Close()
+	h.waitFor("both calls ended", func() bool { sim, tg := h.ended(); return sim == 1 && tg == 1 })
+	if took := time.Since(failed); took > 300*time.Millisecond {
+		t.Errorf("both sides stayed connected for %v", took)
+	}
+	<-done
+	if !strings.Contains(h.logs.String(), simAudio) {
+		t.Errorf("the reason is not in the log:\n%s", h.logs.String())
+	}
+}
 
-func (failingDial) Dial(context.Context, dbus.ObjectPath, string) (dbus.ObjectPath, error) {
-	return "", errors.New("no network")
+func TestACallThatFailsIsNotAMissedOne(t *testing.T) {
+	// The far end answered, but its sound could not be had.
+	h := newHarness(t)
+	h.tg.answer = newFakePeer(t)
+	h.box.dialTo = simbox.Dialing
+	go func() {
+		h.waitFor("dial", func() bool { d, _, _ := h.box.snapshot(); return len(d) == 1 })
+		h.box.mu.Lock()
+		h.box.call.Failure = "no sound"
+		h.box.mu.Unlock()
+		h.box.set(simbox.Ended)
+	}()
+	h.gw.handle(context.Background(), job{dial: &dial{user: user, route: h.gw.cfg.Routes[0], number: "+6591234567"}})
+	if record := h.record(); !strings.Contains(record, "Could not connect") || !strings.Contains(h.logs.String(), "no sound") {
+		t.Fatalf("record %q, logs:\n%s", record, h.logs.String())
+	}
 }
 
 func TestAFailedDialEndsTheTelegramCall(t *testing.T) {
 	h := newHarness(t)
 	h.tg.answer = newFakePeer(t)
-	h.gw.modem = failingDial{h.modem}
+	h.box.dialErr = errors.New("no network")
 	h.gw.handle(context.Background(),
 		job{dial: &dial{user: user, route: h.gw.cfg.Routes[0], number: "+6591234567"}})
-	if sim, tg := h.ended(); sim != 0 || tg != 1 {
+	if sim, tg := h.ended(); sim != 1 || tg != 1 { // Nobody can tell whether it was placed.
 		t.Fatalf("hung up the SIM call %d times and Telegram %d times", sim, tg)
 	}
 	h.record()
-}
-
-// countingAudio counts the checks for the voice runtime.
-type countingAudio struct {
-	*fakeAudio
-	checks *atomic.Int64
-}
-
-func (a countingAudio) Prepare(context.Context, string) (bool, error) {
-	a.checks.Add(1)
-	return false, nil
-}
-
-func TestTheRuntimeCheckPausesDuringACall(t *testing.T) {
-	h := newHarness(t)
-	audio := countingAudio{fakeAudio: h.audio, checks: new(atomic.Int64)}
-	h.gw.audio, h.gw.prepareEvery = audio, 5*time.Millisecond
-	setActive := func(s *session) {
-		h.gw.mu.Lock()
-		defer h.gw.mu.Unlock()
-		h.gw.active = s
-	}
-
-	// No check starts while a call is in progress.
-	setActive(&session{user: user})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.gw.keepPrepared(ctx)
-	}()
-	time.Sleep(50 * time.Millisecond)
-	if n := audio.checks.Load(); n != 0 {
-		t.Fatalf("checked %d times during a call", n)
-	}
-
-	// They go on after it.
-	setActive(nil)
-	h.waitFor("a check after the call", func() bool { return audio.checks.Load() > 0 })
-	cancel()
-	<-done
 }

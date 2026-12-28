@@ -1,13 +1,13 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
@@ -36,9 +36,9 @@ func (g *Gateway) watchSIMs(ctx context.Context) {
 }
 
 func (g *Gateway) checkSIMs(ctx context.Context, watched map[string]*simWatch, now time.Time) {
-	devices, err := g.modem.Devices(ctx)
-	if ctx.Err() != nil {
-		return
+	state, known := g.live.State()
+	if !known {
+		return // The box tells within seconds, also when it finds nothing.
 	}
 	for _, route := range g.cfg.Routes {
 		sim := watched[route.ICCID]
@@ -48,19 +48,19 @@ func (g *Gateway) checkSIMs(ctx context.Context, watched map[string]*simWatch, n
 		}
 
 		// Find out why it does not receive, if so.
-		i := slices.IndexFunc(devices, func(d modem.Device) bool { return d.SIMID == route.ICCID })
+		card, found := g.live.SIM(route.ICCID)
 		problem := ""
 		switch {
-		case err != nil:
+		case state.Problem == simbox.ProblemLink:
+			problem = g.words().noLink
+		case state.Problem != "":
 			problem = g.words().seeLog
-		case i < 0:
+		case !found:
 			problem = g.words().noModem
-		case !devices[i].Registered():
+		case !card.Online:
 			problem = g.words().noNetwork
 		}
-		if i >= 0 && devices[i].OwnNumber != "" {
-			sim.number = devices[i].OwnNumber
-		}
+		sim.number = cmp.Or(card.Number, sim.number)
 
 		// Tell each recipient of a loss that lasts, and those of its end; what could not be sent is tried again
 		// next time.
@@ -70,7 +70,7 @@ func (g *Gateway) checkSIMs(ctx context.Context, watched map[string]*simWatch, n
 			sim.since = time.Time{}
 			for chat := range sim.told {
 				if g.tell(ctx, chat, fmt.Sprintf(g.words().simBack, label)) {
-					g.log.Info("recipient told that a SIM receives again", "modem", devices[i].Path)
+					g.log.Info("recipient told that a SIM receives again", "sim_suffix", suffix(route.ICCID))
 					delete(sim.told, chat)
 				}
 			}
@@ -79,7 +79,7 @@ func (g *Gateway) checkSIMs(ctx context.Context, watched map[string]*simWatch, n
 		case now.Sub(sim.since) >= g.simLost:
 			for _, chat := range route.Recipients {
 				if !sim.told[chat] && g.tell(ctx, chat, fmt.Sprintf(g.words().simLost, label, int(g.simLost/time.Minute), problem)) {
-					g.log.Warn("recipient told that a SIM cannot receive", "sim_suffix", route.ICCID[len(route.ICCID)-4:], "error", err)
+					g.log.Warn("recipient told that a SIM cannot receive", "sim_suffix", suffix(route.ICCID), "problem", problem)
 					sim.told[chat] = true
 				}
 			}

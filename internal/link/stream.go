@@ -2,6 +2,7 @@ package link
 
 import (
 	"encoding/binary"
+	"hash/fnv"
 	"sync"
 
 	"github.com/samuelncui/djisimbox/internal/jitter"
@@ -30,13 +31,17 @@ type StreamStats struct {
 	First map[int]int64
 }
 
-// Stream begins to receive the sound that has the given ID, which both ends agreed on by a call. It returns nil
+// Stream begins to receive the sound that has the given name, which both ends use for the same sound. It returns nil
 // when there is no session.
-func (p *Peer) Stream(id uint32) *Stream {
+func (p *Peer) Stream(name string) *Stream {
 	s, _ := p.current()
 	if s == nil {
 		return nil
 	}
+	// The packets carry a short hash of the name: there are only ever a few sounds at a time.
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(name))
+	id := hash.Sum32()
 	stream := &Stream{session: s, id: id, in: make(chan jitter.Packet, 64), stats: StreamStats{First: map[int]int64{}}}
 	s.mu.Lock()
 	defer s.mu.Unlock()

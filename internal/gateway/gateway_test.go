@@ -7,125 +7,172 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
 
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/jitter"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
-	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
 const (
-	modemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/0")
-	callPath  = dbus.ObjectPath("/org/freedesktop/ModemManager1/Call/1")
-	user      = int64(700000001)
-	iccidA    = "8900000000000005678"
-	iccidB    = "8900000000000009999"
-	modemB    = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/1")
+	user   = int64(700000001)
+	iccidA = "8900000000000005678"
+	iccidB = "8900000000000009999"
 )
 
-type fakeModem struct {
-	mu       sync.Mutex
-	state    int32
-	accepts  int
-	hangups  int
-	deletes  int
-	acceptTo int32 // state after Accept
-	dialTo   int32 // state after Dial
-	dialed   []string
-	tones    []string
-	sms      []string
-	// sendSMS, when set, decides how a send ends.
-	sendSMS func(context.Context) error
-	// report tells the sender of the last SMS about its delivery.
-	report func(modem.DeliveryReport)
+// fakeBox is a box with two SIMs and at most one call, whose phases the test decides.
+type fakeBox struct {
+	gw *Gateway
+
+	mu   sync.Mutex
+	sims []simbox.SIM
+	call simbox.Call
+	line *fakeLine
+	// answerTo and dialTo are the phases that a call has after Answer and Dial.
+	answerTo, dialTo simbox.Phase
+	answers, hangups int
+	dialed           []string
+	tones            []string
+	sms              []string
+	// send, when set, decides how a send ends, and lastSMS is the ID of the last one.
+	send    func(context.Context) error
+	lastSMS string
+	// dialErr fails every Dial, and hangingUp, when set, holds up HangUp.
+	dialErr   error
+	hangingUp chan struct{}
 }
 
-func (m *fakeModem) Devices(ctx context.Context) ([]modem.Device, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (b *fakeBox) Run(ctx context.Context, _ simbox.Watcher) error { <-ctx.Done(); return nil }
+func (b *fakeBox) Release(string)                                  {}
+
+func (b *fakeBox) Dial(_ context.Context, call simbox.Call) error {
+	if b.dialErr != nil {
+		return b.dialErr
 	}
-	return []modem.Device{
-		{Path: modemPath, Sysfs: "/sys/devices/usb1/1-1", SIMID: iccidA, OwnNumber: "+6581234567", State: 8},
-		{Path: modemB, Sysfs: "/sys/devices/usb4/4-1", SIMID: iccidB, State: 8},
-	}, nil
-}
-
-func (m *fakeModem) Dial(_ context.Context, device dbus.ObjectPath, number string) (dbus.ObjectPath, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.dialed = append(m.dialed, string(device)+" "+number)
-	m.state = m.dialTo
-	return callPath, nil
-}
-
-func (m *fakeModem) SendDTMF(_ context.Context, call dbus.ObjectPath, digits string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.tones = append(m.tones, string(call)+" "+digits)
+	b.mu.Lock()
+	b.dialed = append(b.dialed, call.ICCID+" "+call.Number)
+	b.call = call
+	b.renew()
+	phase := b.dialTo
+	b.mu.Unlock()
+	b.set(phase)
 	return nil
 }
 
-func (m *fakeModem) SendSMS(ctx context.Context, device dbus.ObjectPath, number, text string,
-	report func(modem.DeliveryReport)) error {
-	m.mu.Lock()
-	m.sms = append(m.sms, string(device)+" "+number+" "+text)
-	send := m.sendSMS
-	m.report = report
-	m.mu.Unlock()
-	if send != nil {
+func (b *fakeBox) Tones(_ context.Context, call, digits string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if call != b.call.ID {
+		return simbox.ErrNoCall
+	}
+	b.tones = append(b.tones, digits)
+	return nil
+}
+
+func (b *fakeBox) Send(ctx context.Context, sms simbox.SMS) error {
+	b.mu.Lock()
+	known := slices.ContainsFunc(b.sims, func(s simbox.SIM) bool { return s.ICCID == sms.ICCID })
+	if known {
+		b.sms = append(b.sms, sms.ICCID+" "+sms.Number+" "+sms.Text)
+	}
+	send := b.send
+	b.lastSMS = sms.ID
+	b.mu.Unlock()
+	switch {
+	case !known:
+		return simbox.ErrNoSIM
+	case send != nil:
 		return send(ctx)
 	}
 	return nil
 }
 
-func (m *fakeModem) Accept(context.Context, dbus.ObjectPath) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.accepts++
-	m.state = m.acceptTo
+// report tells what became of the last SMS.
+func (b *fakeBox) report(r simbox.Report) {
+	b.mu.Lock()
+	r.SMS = b.lastSMS
+	b.mu.Unlock()
+	b.gw.Report(r)
+}
+
+func (b *fakeBox) Answer(context.Context, string) error {
+	b.mu.Lock()
+	b.answers++
+	phase := b.answerTo
+	b.mu.Unlock()
+	b.set(phase)
 	return nil
 }
 
-func (m *fakeModem) Hangup(context.Context, dbus.ObjectPath) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.hangups++
-	m.state = modem.CallTerminated
+func (b *fakeBox) HangUp(_ context.Context, call string) error {
+	b.mu.Lock()
+	b.hangups++
+	known := call == b.call.ID
+	b.mu.Unlock()
+	if known {
+		b.set(simbox.Ended)
+	}
+	if b.hangingUp != nil {
+		<-b.hangingUp
+	}
 	return nil
 }
 
-func (m *fakeModem) CallState(context.Context, dbus.ObjectPath) (int32, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state, nil
+func (b *fakeBox) Sound(string) (simbox.Sound, error) { return b.line, nil }
+
+// set moves the call to a phase. Its sound ends with it.
+func (b *fakeBox) set(phase simbox.Phase) { // The state is told first, as every box does.
+	b.mu.Lock()
+	b.call.State = phase
+	b.mu.Unlock()
+	b.push()
+	if phase == simbox.Ended {
+		b.line.Close()
+	}
 }
 
-func (m *fakeModem) DeleteCall(context.Context, dbus.ObjectPath, dbus.ObjectPath) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.deletes++
-	return nil
+// renew gives the next call a sound of its own; b.mu is held.
+func (b *fakeBox) renew() {
+	select {
+	case <-b.line.closed:
+		b.line = newFakeLine()
+	default:
+	}
 }
 
-func (m *fakeModem) set(state int32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.state = state
+// push tells the gateway the state.
+func (b *fakeBox) push() {
+	b.mu.Lock()
+	state := simbox.State{SIMs: slices.Clone(b.sims)}
+	if b.call.ID != "" {
+		state.Calls = []simbox.Call{b.call}
+	}
+	b.mu.Unlock()
+	b.gw.State(state)
 }
 
-func (m *fakeModem) counts() (accepts, hangups int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.accepts, m.hangups
+// silence makes calls with sound impossible.
+func (b *fakeBox) silence() {
+	b.mu.Lock()
+	for i := range b.sims {
+		b.sims[i].Calls = false
+	}
+	b.mu.Unlock()
+	b.push()
+}
+
+func (b *fakeBox) counts() (answers, hangups int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.answers, b.hangups
 }
 
 // fakeTelegram is both the phone-call account, which answers with a peer, declines
@@ -292,20 +339,6 @@ func (p *fakePeer) sent() int {
 	return len(p.got)
 }
 
-type fakeAudio struct {
-	pairErr    error
-	line       *fakeLine
-	prepareErr error
-}
-
-func (a *fakeAudio) Prepare(context.Context, string) (bool, error) { return false, a.prepareErr }
-
-func (a *fakeAudio) Pair(context.Context, string) (voice.Path, error) {
-	return voice.Path{Transport: 2, Card: 3}, a.pairErr
-}
-
-func (a *fakeAudio) Open(context.Context, voice.Path, func()) (Line, error) { return a.line, nil }
-
 // fakeLine plays a tone at real-time pace and measures what it is given.
 type fakeLine struct {
 	mu      sync.Mutex
@@ -351,34 +384,51 @@ func (l *fakeLine) Close() error {
 }
 
 type harness struct {
-	logs  bytes.Buffer // written under slog's handler lock, read after the call
-	t     *testing.T
-	modem *fakeModem
-	tg    *fakeTelegram
-	audio *fakeAudio
-	gw    *Gateway
+	logs bytes.Buffer // written under slog's handler lock, read after the call
+	t    *testing.T
+	box  *fakeBox
+	tg   *fakeTelegram
+	gw   *Gateway
 }
 
 func newHarness(t *testing.T) *harness {
-	h := &harness{t: t, modem: &fakeModem{state: modem.CallRingingIn, acceptTo: modem.CallActive},
-		tg: &fakeTelegram{rang: make(chan time.Time, 4)}, audio: &fakeAudio{line: newFakeLine()}}
-	cfg := &config.Config{Language: config.LanguageEnglish, Routes: []config.Route{
-		{ICCID: iccidA, Recipients: []string{"700000001"}},
-		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
-	}}
-	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio, nil,
-		slog.New(slog.NewTextHandler(&h.logs, nil)))
+	h := &harness{t: t, tg: &fakeTelegram{rang: make(chan time.Time, 4)}, box: &fakeBox{answerTo: simbox.Active, line: newFakeLine(),
+		sims: []simbox.SIM{{ICCID: iccidA, Number: "+6581234567", Online: true, Calls: true}, {ICCID: iccidB, Online: true, Calls: true}}}}
+	cfg, err := config.Parse([]byte("version: 2\nlanguage: en\nroutes:\n  - iccid: \""+iccidA+"\"\n    recipients: [\"700000001\"]\n"+
+		"  - iccid: \""+iccidB+"\"\n    name: work\n    recipients: [\"700000001\", \"42\"]\n"),
+		[]byte("telegram:\n  bot_token: \"123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.gw = New(cfg, h.box, h.tg, h.tg, nil, slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.gw.poll, h.gw.ringTimeout, h.gw.answerWait, h.gw.dialTimeout =
 		5*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
+	h.box.gw = h.gw
+	h.box.push()
 	return h
+}
+
+// arrives lets a call to one of the SIMs ring.
+func (h *harness) arrives(iccid, number string) ring {
+	h.box.mu.Lock()
+	h.box.call = simbox.Call{ID: simbox.NewID(), ICCID: iccid, Direction: simbox.In, Number: number, State: simbox.Ringing}
+	call := h.box.call
+	h.box.renew()
+	h.box.mu.Unlock()
+	h.box.push()
+	return ring{call: call, user: user, label: "+6581234567"}
 }
 
 // ring hands over an incoming SIM call and handles it on the test's goroutine.
 func (h *harness) ring() {
-	ring := Ring{User: user, Label: "SIM 5678",
-		Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath, Sender: "+6591234567", SIMID: iccidA}}
-	h.gw.Incoming(ring) // No call loop takes it here; the hand-over records the caller.
-	h.gw.incoming(context.Background(), ring)
+	h.gw.incoming(context.Background(), h.arrives(iccidA, "+6591234567")) // No call loop takes it here.
+}
+
+// busy reports whether a call is in progress.
+func (h *harness) busy() bool {
+	h.gw.mu.Lock()
+	defer h.gw.mu.Unlock()
+	return h.gw.active != nil
 }
 
 func (h *harness) record() string {
@@ -401,15 +451,15 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	}()
 	h.ring()
 
-	if accepts, hangups := h.modem.counts(); accepts != 1 || hangups != 1 {
+	if accepts, hangups := h.box.counts(); accepts != 1 || hangups != 1 {
 		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
 	}
 	if peer.sent() < 10 {
 		t.Fatalf("only %d Opus packets reached Telegram", peer.sent())
 	}
-	h.audio.line.mu.Lock()
-	samples, peak := h.audio.line.samples, h.audio.line.peak
-	h.audio.line.mu.Unlock()
+	h.box.line.mu.Lock()
+	samples, peak := h.box.line.samples, h.box.line.peak
+	h.box.line.mu.Unlock()
 	// The 50 queued packets are a 1 s burst: playback keeps only its newest part and
 	// plays it in real time, so the call's 400 ms carries the tone but not 1 s of audio.
 	if samples < 1600 || samples > 6000 || peak < 2000 {
@@ -418,8 +468,8 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	if record := h.record(); !strings.Contains(record, "Answered, duration 0:00") || !strings.Contains(record, "+6591234567") {
 		t.Fatalf("record: %q", record)
 	}
-	if h.tg.ends != 1 || h.modem.deletes != 1 {
-		t.Fatalf("ends=%d deletes=%d", h.tg.ends, h.modem.deletes)
+	if h.tg.ends != 1 {
+		t.Fatalf("ends=%d", h.tg.ends)
 	}
 	// The end-of-call line shows audio went both ways.
 	logs := h.logs.String()
@@ -441,7 +491,7 @@ func TestReportWarnsAboutSilence(t *testing.T) {
 	h := newHarness(t)
 	speech := audioStats{simFrames: 250, simSamples: 40000, simSquares: 40000 * 1000 * 1000,
 		tg: jitter.Stats{Packets: 250, Samples: 40000, Squares: 40000 * 1000 * 1000}}
-	h.gw.report(modemPath, "SIM call ended", 5*time.Second, speech)
+	h.gw.report("5678", "SIM call ended", 5*time.Second, speech)
 	if strings.Contains(h.logs.String(), "level=WARN") {
 		t.Fatalf("speech reported as silence:\n%s", h.logs.String())
 	}
@@ -449,7 +499,7 @@ func TestReportWarnsAboutSilence(t *testing.T) {
 	h.logs.Reset()
 	silent := speech
 	silent.simSquares, silent.tg.Packets = 0, 0
-	h.gw.report(modemPath, "SIM call ended", 5*time.Second, silent)
+	h.gw.report("5678", "SIM call ended", 5*time.Second, silent)
 	for _, want := range []string{"no audio from the SIM call", "no audio from the Telegram call"} {
 		if !strings.Contains(h.logs.String(), want) {
 			t.Fatalf("logs lack %q:\n%s", want, h.logs.String())
@@ -458,7 +508,7 @@ func TestReportWarnsAboutSilence(t *testing.T) {
 
 	// A call too short to judge is not called silent.
 	h.logs.Reset()
-	h.gw.report(modemPath, "SIM call ended", time.Second, silent)
+	h.gw.report("5678", "SIM call ended", time.Second, silent)
 	if strings.Contains(h.logs.String(), "level=WARN") {
 		t.Fatalf("a one-second call was judged:\n%s", h.logs.String())
 	}
@@ -469,7 +519,7 @@ func TestSIMSideHangsUpDuringCall(t *testing.T) {
 	h.tg.answer = newFakePeer(t)
 	go func() {
 		time.Sleep(150 * time.Millisecond)
-		h.modem.set(modem.CallTerminated)
+		h.box.set(simbox.Ended)
 	}()
 	h.ring()
 	if h.tg.ends != 1 {
@@ -485,14 +535,14 @@ func TestCallerHangsUpWhileRinging(t *testing.T) {
 	go func() {
 		<-h.tg.rang
 		time.Sleep(30 * time.Millisecond)
-		h.modem.set(modem.CallTerminated)
+		h.box.set(simbox.Ended)
 	}()
 	start := time.Now()
 	h.ring()
 	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
 		t.Fatalf("Telegram ringing was not withdrawn promptly: %v", elapsed)
 	}
-	if accepts, _ := h.modem.counts(); accepts != 0 {
+	if accepts, _ := h.box.counts(); accepts != 0 {
 		t.Fatal("answered a call the caller had left")
 	}
 	if record := h.record(); !strings.Contains(record, "Missed") {
@@ -504,7 +554,7 @@ func TestDeclineEndsTheSIMCall(t *testing.T) {
 	h := newHarness(t)
 	h.tg.decline = true
 	h.ring()
-	if accepts, hangups := h.modem.counts(); accepts != 0 || hangups != 1 {
+	if accepts, hangups := h.box.counts(); accepts != 0 || hangups != 1 {
 		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
 	}
 	if record := h.record(); !strings.Contains(record, "Declined") {
@@ -516,7 +566,7 @@ func TestUnansweredCallKeepsRinging(t *testing.T) {
 	h := newHarness(t)
 	h.ring()
 	// The SIM call is left to the caller; only the Telegram call times out.
-	if accepts, hangups := h.modem.counts(); accepts != 0 || hangups != 0 {
+	if accepts, hangups := h.box.counts(); accepts != 0 || hangups != 0 {
 		t.Fatalf("accepts=%d hangups=%d", accepts, hangups)
 	}
 	if record := h.record(); !strings.Contains(record, "Missed") {
@@ -526,7 +576,7 @@ func TestUnansweredCallKeepsRinging(t *testing.T) {
 
 func TestUnpairedModemLeavesTheTextNotice(t *testing.T) {
 	h := newHarness(t)
-	h.audio.pairErr = errors.New("no sound card")
+	h.box.silence()
 	h.ring()
 	select {
 	case <-h.tg.rang:
@@ -543,12 +593,11 @@ func TestOneCallAtATime(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- h.gw.Run(ctx) }()
-	ring := Ring{User: user, Call: modem.Message{Modem: modemPath, Path: callPath}}
 
 	// The first call rings (unanswered); a second one meanwhile is not taken.
 	deadline := time.Now().Add(time.Second)
 	for {
-		h.gw.Incoming(ring)
+		h.arrives(iccidA, "+6591234567")
 		select {
 		case <-h.tg.rang:
 		case <-time.After(10 * time.Millisecond):
@@ -559,34 +608,26 @@ func TestOneCallAtATime(t *testing.T) {
 		}
 		break
 	}
-	h.gw.Incoming(ring)
+	first := h.box.call
+	second := simbox.Call{ID: "second", ICCID: iccidB, Number: "+6590000001", State: simbox.Ringing}
+	h.gw.State(simbox.State{SIMs: h.box.sims, Calls: []simbox.Call{first, second}})
 	select {
 	case <-h.tg.rang:
 		t.Fatal("a second call rang during the first")
 	case <-time.After(100 * time.Millisecond):
 	}
+
+	// Nor does it ring later on, when the state is told again.
+	h.gw.State(simbox.State{SIMs: h.box.sims, Calls: []simbox.Call{second}})
+	h.waitFor("the first call to be over", func() bool { return !h.busy() })
+	h.gw.State(simbox.State{SIMs: h.box.sims, Calls: []simbox.Call{second}})
+	select {
+	case <-h.tg.rang:
+		t.Fatal("a call rang long after it had come")
+	case <-time.After(50 * time.Millisecond):
+	}
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestRuntimeProblemsAreReportedOnce(t *testing.T) {
-	var logs strings.Builder
-	h := newHarness(t)
-	h.gw.log = slog.New(slog.NewTextHandler(&logs, nil))
-	h.audio.prepareErr = errors.New("modem kernel \"4.14.0\" is not 3.18.44")
-	for range 3 {
-		h.gw.prepare(context.Background())
-	}
-	// Two modems, each reported once.
-	if n := strings.Count(logs.String(), "voice runtime not loaded"); n != 2 {
-		t.Fatalf("reported %d times:\n%s", n, logs.String())
-	}
-	logs.Reset()
-	h.audio.prepareErr = voice.ErrNoADB
-	h.gw.prepare(context.Background())
-	if logs.Len() != 0 {
-		t.Fatalf("a modem without ADB was reported: %s", logs.String())
 	}
 }

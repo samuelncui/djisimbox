@@ -18,9 +18,11 @@ import (
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/gateway"
 	"github.com/samuelncui/djisimbox/internal/link"
+	"github.com/samuelncui/djisimbox/internal/local"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/remote"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
@@ -45,7 +47,11 @@ func runAll(ctx context.Context, cfg *config.Config, logger *slog.Logger) error 
 		return err
 	}
 	defer modems.Close()
-	return runWith(ctx, cfg, source{Inbox: modems, Modem: modems, Audio: soundCards()}, nil, logger)
+	var audio local.Audio
+	if cfg.Calls() { // Otherwise nobody makes calls, and voice may not be installed.
+		audio = soundCards()
+	}
+	return runWith(ctx, cfg, local.New(modems, audio, local.DefaultTimes, logger), nil, logger)
 }
 
 // runServer is everything but the modems, which another machine brings over its connections.
@@ -67,7 +73,7 @@ func runServer(ctx context.Context, cfg *config.Config, logger *slog.Logger) err
 	}()
 
 	// A failure of the listener ends the service, which takes it for a stop that was asked for.
-	err = runWith(ctx, cfg, source{Inbox: server, Modem: server, Audio: server}, server.LinkStatus, logger)
+	err = runWith(ctx, cfg, server, server.LinkStatus, logger)
 	if cause := context.Cause(ctx); err == nil && !errors.Is(cause, context.Canceled) {
 		return cause
 	}
@@ -89,7 +95,7 @@ func runModem(ctx context.Context, cfg *config.Config, logger *slog.Logger) erro
 	defer unlock()
 
 	// Everything that has to be decided or remembered is up to the server.
-	side := remote.NewModemSide(cfg.LinkKey, modems, soundCards(), logger)
+	side := remote.NewModemSide(cfg.LinkKey, local.New(modems, soundCards(), local.DefaultTimes, logger), logger)
 	logger.Info("djisimbox started", "version", version, "role", cfg.Role, "addresses", len(cfg.Link.Connect), "connections", cfg.Link.Connections)
 	return withStatus(ctx, cfg.RuntimeDir, func() serviceStatus {
 		return serviceStatus{Role: cfg.Role, Link: describeLink(side.LinkStatus())}
@@ -104,22 +110,15 @@ func openModems(logger *slog.Logger) (*modem.Client, error) {
 	return modem.Open(logger)
 }
 
-// source is where the modems are.
-type source struct {
-	Inbox app.Inbox
-	Modem gateway.Modem
-	Audio gateway.Audio
-}
-
 // soundCards are those of the modems plugged in here.
-func soundCards() gateway.SoundCards {
-	return gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
+func soundCards() local.SoundCards {
+	return local.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
 		Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}
 }
 
 // runWith is everything but the modems. reach tells how well those on another machine can be reached; it is nil when
 // they are here.
-func runWith(ctx context.Context, cfg *config.Config, modems source, reach func() link.Status, logger *slog.Logger) error {
+func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func() link.Status, logger *slog.Logger) error {
 	// One service at a time, with what waits for delivery in memory only.
 	unlock, err := lockRuntime(cfg.RuntimeDir)
 	if err != nil {
@@ -154,12 +153,11 @@ func runWith(ctx context.Context, cfg *config.Config, modems source, reach func(
 		speaker, language := cfg.Speaker()
 		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey, Voice: speaker, Language: language}}
 	}
-	calls := gateway.New(cfg, modems.Modem, phone, chat, modems.Audio, helper, logger)
+	calls := gateway.New(cfg, box, phone, chat, helper, logger)
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
 		return bot.Poll(ctx, logger, calls.Message, calls.Press)
-	}, calls.Run)
-	var forward app.Calls
+	})
 	if account != nil {
 		account.OnIncomingCall(func(in *tgcalls.IncomingCall) {
 			if calls.Callback(gateway.IncomingCallback(in)) {
@@ -173,7 +171,6 @@ func runWith(ctx context.Context, cfg *config.Config, modems source, reach func(
 			}()
 		})
 		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger))
-		forward = calls
 	}
 
 	return withStatus(ctx, cfg.RuntimeDir, func() serviceStatus {
@@ -183,7 +180,7 @@ func runWith(ctx context.Context, cfg *config.Config, modems source, reach func(
 		}
 		return status
 	}, func(ctx context.Context) error {
-		return app.Run(ctx, cfg, pending, modems.Inbox, bot, forward, logger, jobs...)
+		return app.Run(ctx, cfg, pending, box, bot, calls, logger, jobs...)
 	})
 }
 

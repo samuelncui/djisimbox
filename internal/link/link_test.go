@@ -315,7 +315,7 @@ func TestTheOtherEndStartsAgain(t *testing.T) {
 	e.server.Handle("block", block)
 	e.dial(3, "ws://"+e.address())
 	waitFor(t, "connections", func() bool { return usable(e.client) == 3 })
-	stream := e.client.Stream(1)
+	stream := e.client.Stream("1")
 	result := make(chan error, 1)
 	go func() { result <- e.client.Call(context.Background(), "block", nil, nil) }()
 	time.Sleep(20 * time.Millisecond)
@@ -536,7 +536,7 @@ func TestSoundSurvivesAStall(t *testing.T) {
 	way := newPath(t, e.address())
 	e.dial(3, way.url)
 	waitFor(t, "connections", func() bool { return usable(e.client) == 3 && usable(e.server) == 3 })
-	from, to := e.client.Stream(7), e.server.Stream(7)
+	from, to := e.client.Stream("7"), e.server.Stream("7")
 	defer from.Close()
 
 	// One connection after the other stalls for far longer than a pause in speech.
@@ -587,7 +587,7 @@ func TestSoundFromLongAgoIsLeftOut(t *testing.T) {
 	way := newPath(t, e.address())
 	e.dial(2, way.url)
 	waitFor(t, "connections", func() bool { return usable(e.client) == 2 && usable(e.server) == 2 })
-	from, to := e.client.Stream(7), e.server.Stream(7)
+	from, to := e.client.Stream("7"), e.server.Stream("7")
 	defer from.Close()
 	defer to.Close()
 	stuck := way.all()[1]
@@ -642,7 +642,7 @@ func TestThePoolLooksForBetterConnections(t *testing.T) {
 	waitFor(t, "only fast connections", func() bool { return slow() == 0 && usable(e.client) >= 4 })
 
 	// During a call none is given up for a better one.
-	stream := e.client.Stream(1)
+	stream := e.client.Stream("1")
 	time.Sleep(100 * time.Millisecond)
 	before := len(way.all()) + len(other.all())
 	time.Sleep(700 * time.Millisecond)
@@ -663,6 +663,48 @@ func TestAStalledConnectionIsReplaced(t *testing.T) {
 	waitFor(t, "connections", func() bool { return usable(e.client) == 2 })
 	way.all()[0].stalled.Store(true)
 	waitFor(t, "a replacement", func() bool { return len(way.all()) == 3 && usable(e.client) == 2 })
+}
+
+func TestEveryConnectionIsTold(t *testing.T) {
+	// The others may be dead without anybody having noticed yet, so what waits for the link must not count on them.
+	e := newEnds(t)
+	var connected atomic.Int32
+	e.client.connected = func() { connected.Add(1) }
+	e.dial(3, "ws://"+e.address())
+	waitFor(t, "connections", func() bool { return usable(e.client) == 3 })
+	waitFor(t, "the calls", func() bool { return connected.Load() >= 3 })
+}
+
+func TestAConnectionBesideADeadOneIsTold(t *testing.T) {
+	// The first connection is stuck, which takes a while to notice, when the second comes into use.
+	e := newEnds(t)
+	e.client.times.idlePatience, e.server.times.idlePatience = 10*time.Second, 10*time.Second
+	var connected atomic.Int32
+	e.client.connected = func() { connected.Add(1) }
+	stuck, good := newPath(t, e.address()), newPath(t, e.address())
+	e.dial(1, stuck.url)
+	waitFor(t, "the first", func() bool { return connected.Load() == 1 })
+	stuck.all()[0].stalled.Store(true)
+	e.dial(1, good.url)
+	waitFor(t, "the second", func() bool { return connected.Load() == 2 })
+}
+
+func TestConnectionsThatDieTogetherAreOneFailure(t *testing.T) {
+	// Young connections are not made again at once. How many of them there were must not make the wait longer.
+	e := newEnds(t)
+	e.client.times.retry, e.client.times.retryMax = 100*time.Millisecond, 10*time.Second
+	way := newPath(t, e.address())
+	e.dial(6, way.url)
+	waitFor(t, "connections", func() bool { return usable(e.client) == 6 })
+	begun := time.Now()
+	for _, one := range way.all() {
+		one.close()
+	}
+	waitFor(t, "the loss", func() bool { return usable(e.client) == 0 })
+	waitFor(t, "new connections", func() bool { return usable(e.client) == 6 })
+	if took := time.Since(begun); took > time.Second {
+		t.Errorf("back after %v", took)
+	}
 }
 
 func TestAWayThatDoesNotWorkIsTriedLessAndLess(t *testing.T) {

@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
 
 	"github.com/samuelncui/djisimbox/internal/jitter"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
@@ -59,46 +60,49 @@ func (s *audioStats) attrs() []any {
 	}
 }
 
+// simAudio begins the reason when the sound of the SIM call failed.
+const simAudio = "SIM audio: "
+
 // silenceRMS is below any speech or line noise; a whole call under it carried no audio.
 const silenceRMS = 30
 
 // report logs the end of a bridged call and warns when a direction carried no audio.
-func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Duration, s audioStats) {
-	attrs := append([]any{"modem", device, "reason", reason, "seconds", int64(duration / time.Second)}, s.attrs()...)
+func (g *Gateway) report(sim, reason string, duration time.Duration, s audioStats) {
+	attrs := append([]any{"sim_suffix", sim, "reason", reason, "seconds", int64(duration / time.Second)}, s.attrs()...)
 	g.log.Info("call ended", attrs...)
 	if duration < 3*time.Second {
 		return
 	}
 	if s.simFrames == 0 || rms(s.simSquares, s.simSamples) < silenceRMS {
-		g.log.Warn("no audio from the SIM call; the voice route may not work on this modem", "modem", device)
+		g.log.Warn("no audio from the SIM call; the voice route may not work on this modem", "sim_suffix", sim)
 	}
 	if s.tg.Packets == 0 {
-		g.log.Warn("no audio from the Telegram call", "modem", device)
+		g.log.Warn("no audio from the Telegram call", "sim_suffix", sim)
 	}
 }
 
-// bridge moves audio both ways until the Telegram call ends, the SIM call ends,
-// the line fails or ctx ends; it then calls end to hang up both calls and closes the
-// line. It returns why the conversation stopped and how long it lasted.
+// bridge moves audio both ways until the Telegram call ends, the SIM call ends or
+// ctx ends; it then calls end to hang up both calls, which also ends the sound. It
+// returns why the conversation stopped and how long it lasted.
 //
 // Uplink: the far end of the SIM call, 20 ms PCM frames, brought to an even level and Opus-encoded at 8 kHz.
 // Downlink: Opus from Telegram decoded to 8 kHz, queued briefly and played to the far
 // end one frame every 20 ms, so the sound card's buffer never builds up latency.
-func (g *Gateway) bridge(ctx context.Context, line Line, level *voice.Leveler, peer Peer, call dbus.ObjectPath,
+func (g *Gateway) bridge(ctx context.Context, sound simbox.Sound, level *voice.Leveler, peer Peer, call string,
 	end func()) (string, time.Duration, audioStats) {
 	// Move audio both ways and watch both calls, each on its own goroutine.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	start := time.Now()
-	stopped := make(chan string, 3)
+	stopped := make(chan string, 4)
 	var stats audioStats
 	var workers sync.WaitGroup
 
 	workers.Go(func() {
-		stopped <- uplink(line, level, peer, &stats)
+		stopped <- uplink(sound, level, peer, &stats)
 	})
 	workers.Go(func() {
-		stopped <- downlink(ctx, line, peer, &stats)
+		stopped <- downlink(ctx, sound, peer, &stats)
 	})
 	workers.Go(func() {
 		for {
@@ -113,10 +117,11 @@ func (g *Gateway) bridge(ctx context.Context, line Line, level *voice.Leveler, p
 			if route, rtt, ok := peer.Route(); ok {
 				stats.route, stats.rtt = route, rtt
 			}
-			if g.callEnded(ctx, call) {
-				stopped <- "SIM call ended"
-				return
-			}
+		}
+	})
+	workers.Go(func() {
+		if _, err := g.live.Wait(ctx, call, simbox.Ended); err == nil {
+			stopped <- "SIM call ended"
 		}
 	})
 
@@ -129,19 +134,20 @@ func (g *Gateway) bridge(ctx context.Context, line Line, level *voice.Leveler, p
 	}
 	duration := time.Since(start)
 
-	// Closing the line unblocks the uplink's read; the context stops the rest. Turning the
-	// routing off in the modem can take seconds, so the calls end meanwhile.
-	cancel()
-	workers.Go(end)
-	if err := line.Close(); err != nil {
-		g.log.Warn("call audio stream failed", "error", err)
+	// The sound also fails because the call is over.
+	if strings.HasPrefix(reason, simAudio) && g.live.Call(call).State == simbox.Ended {
+		reason = "SIM call ended"
 	}
+
+	// The end of the call unblocks the uplink's read; the context stops the rest.
+	cancel()
+	end()
 	workers.Wait()
 	stats.sim = level.Levels()
 	return reason, duration, stats
 }
 
-func uplink(line Line, level *voice.Leveler, peer Peer, stats *audioStats) string {
+func uplink(sound simbox.Sound, level *voice.Leveler, peer Peer, stats *audioStats) string {
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
 	if err != nil {
 		return fmt.Sprintf("Opus encoder: %v", err)
@@ -149,8 +155,8 @@ func uplink(line Line, level *voice.Leveler, peer Peer, stats *audioStats) strin
 	frame := make([]int16, voice.FrameSamples)
 	packet := make([]byte, 1276)
 	for {
-		if err := line.Read(frame); err != nil {
-			return fmt.Sprintf("SIM audio: %v", err)
+		if err := sound.Read(frame); err != nil {
+			return simAudio + err.Error()
 		}
 		stats.simFrames++
 		for _, s := range frame {
@@ -169,18 +175,18 @@ func uplink(line Line, level *voice.Leveler, peer Peer, stats *audioStats) strin
 	}
 }
 
-func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) string {
+func downlink(ctx context.Context, sound simbox.Sound, peer Peer, stats *audioStats) string {
 	receiver, err := jitter.NewReceiver()
 	if err != nil {
 		return fmt.Sprintf("Opus decoder: %v", err)
 	}
 	defer func() { stats.tg = receiver.Stats }()
-	switch err := receiver.Play(ctx, peer.Receive(), line.Write); {
+	switch err := receiver.Play(ctx, peer.Receive(), sound.Write); {
 	case ctx.Err() != nil:
 		return "stopped"
 	case errors.Is(err, jitter.ErrEnded):
 		return "Telegram audio ended"
 	default:
-		return fmt.Sprintf("SIM audio: %v", err)
+		return simAudio + err.Error()
 	}
 }

@@ -13,7 +13,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
@@ -143,8 +143,7 @@ func newDeskHarness(t *testing.T) *deskHarness {
 
 // begin rings.
 func (h *deskHarness) begin() {
-	ring := Ring{User: user, Label: "+6581234567", Call: modem.Message{Kind: modem.IncomingCall, Modem: modemPath, Path: callPath,
-		Sender: "+6591234567", SIMID: iccidA}}
+	ring := h.arrives(iccidA, "+6591234567")
 	go func() {
 		defer close(h.done)
 		h.gw.handle(context.Background(), job{ring: &ring})
@@ -185,10 +184,10 @@ func TestAssistantAnswersAndHangsUp(t *testing.T) {
 
 	// The words are played before both sides are hung up, and the record says what was said.
 	records := h.finish()
-	if h.audio.line.peak < 8000 || h.audio.line.samples < 640 {
-		t.Errorf("played %d samples, peak %d", h.audio.line.samples, h.audio.line.peak)
+	if h.box.line.peak < 8000 || h.box.line.samples < 640 {
+		t.Errorf("played %d samples, peak %d", h.box.line.samples, h.box.line.peak)
 	}
-	if accepts, hangups := h.modem.counts(); accepts != 1 || hangups != 1 {
+	if accepts, hangups := h.box.counts(); accepts != 1 || hangups != 1 {
 		t.Errorf("accepts=%d hangups=%d", accepts, hangups)
 	}
 	want := "Call log · incoming\nSIM: +6581234567\nNumber: +6591234567\nResult: Answered by the AI, duration 0:0"
@@ -295,8 +294,8 @@ func TestTheProgramEndsWhatTheAssistantDoesNot(t *testing.T) {
 			h.talk.events <- assistant.Goodbye{}
 			h.talk.events <- assistant.Speech(slices.Repeat([]int16{9000}, 8000*60))
 		}, told: []assistant.Notice{assistant.Answered}, reason: "ended by the assistant"},
-		"the sound card is stuck": {times: func(h *deskHarness) { h.audio.line.stuck = true },
-			event: func(h *deskHarness) { h.modem.set(modem.CallTerminated) },
+		"the sound card is stuck": {times: func(h *deskHarness) { h.box.line.stuck = true },
+			event: func(h *deskHarness) { h.box.set(simbox.Ended) },
 			told:  []assistant.Notice{assistant.Answered}, reason: "SIM call ended"},
 		"time is over": {times: func(h *deskHarness) {
 			h.gw.cfg.Assistant.Limit, h.gw.desk.owner = 60*time.Millisecond, 60*time.Millisecond
@@ -305,7 +304,7 @@ func TestTheProgramEndsWhatTheAssistantDoesNot(t *testing.T) {
 		"the model is lost": {times: func(h *deskHarness) { h.gw.desk.owner = 60 * time.Millisecond },
 			event: func(h *deskHarness) { close(h.talk.events) },
 			told:  []assistant.Notice{assistant.Answered, assistant.OwnerMissed}, reason: "assistant lost"},
-		"the caller hangs up": {times: func(*deskHarness) {}, event: func(h *deskHarness) { h.modem.set(modem.CallTerminated) },
+		"the caller hangs up": {times: func(*deskHarness) {}, event: func(h *deskHarness) { h.box.set(simbox.Ended) },
 			told: []assistant.Notice{assistant.Answered}, reason: "SIM call ended"},
 		"the user hangs up": {times: func(*deskHarness) {}, event: func(h *deskHarness) { h.gw.hangUp(user) },
 			told: []assistant.Notice{assistant.Answered}, reason: "ended by the recipient"},
@@ -325,7 +324,7 @@ func TestTheProgramEndsWhatTheAssistantDoesNot(t *testing.T) {
 			if !strings.Contains(h.logs.String(), "reason=\""+test.reason+"\"") {
 				t.Errorf("logs lack %q:\n%s", test.reason, h.logs.String())
 			}
-			if _, hangups := h.modem.counts(); hangups != 1 {
+			if _, hangups := h.box.counts(); hangups != 1 {
 				t.Errorf("hung up %d times", hangups)
 			}
 		})
@@ -420,10 +419,10 @@ func TestTheAssistantIsNotForEveryCall(t *testing.T) {
 
 func TestTheCallerHangsUpBeforeTheAssistantAnswers(t *testing.T) {
 	h := newDeskHarness(t)
-	h.helper.connecting = func() { h.modem.set(modem.CallTerminated) }
+	h.helper.connecting = func() { h.box.set(simbox.Ended) }
 	h.begin()
 	records := h.finish()
-	if accepts, _ := h.modem.counts(); accepts != 0 || len(h.tg.rang) != 0 {
+	if accepts, _ := h.box.counts(); accepts != 0 || len(h.tg.rang) != 0 {
 		t.Errorf("accepted %d times, rang %d times", accepts, len(h.tg.rang))
 	}
 	if len(records) != 1 || !strings.Contains(records[0], "Missed") {
@@ -438,7 +437,7 @@ func TestLastWordsOfACallerWhoHangsUp(t *testing.T) {
 	h.talk.events <- assistant.Said("Please leave a")
 	h.talk.events <- assistant.Talking(true)
 	time.Sleep(20 * time.Millisecond)
-	h.modem.set(modem.CallTerminated)
+	h.box.set(simbox.Ended)
 	time.Sleep(60 * time.Millisecond)
 	h.talk.events <- assistant.Heard("Call me back at 6123 4567.")
 	if records := h.finish(); len(records) != 1 || !strings.HasSuffix(records[0], "\n\nAI: Please leave a…\nCaller: Call me back at 6123 4567.") {
@@ -495,7 +494,7 @@ func TestHangingUpDoesNotWaitForTelegram(t *testing.T) {
 			<-h.tg.rang
 			start := time.Now()
 			h.gw.hangUp(user)
-			h.waitFor("the caller hung up", func() bool { _, hangups := h.modem.counts(); return hangups == 1 })
+			h.waitFor("the caller hung up", func() bool { _, hangups := h.box.counts(); return hangups == 1 })
 			if took := time.Since(start); took > 300*time.Millisecond {
 				t.Errorf("hung up after %v", took)
 			}

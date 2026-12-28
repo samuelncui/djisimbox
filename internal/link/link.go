@@ -56,8 +56,9 @@ type Options struct {
 	// Server is set at the end that takes the connections.
 	Server bool
 	Log    *slog.Logger
-	// Connected is called whenever the link begins to work, and Replaced when the program at the other end was
-	// started again, before calls to the new one are possible. Neither may block.
+	// Connected is called whenever a connection comes into use, because the others may be dead without anybody having
+	// noticed yet, and Replaced when the program at the other end was started again, before calls to the new one are
+	// possible. Neither may block.
 	Connected, Replaced func()
 }
 
@@ -91,6 +92,8 @@ type session struct {
 	// ctx ends when another run of the program takes its place.
 	ctx context.Context
 	end context.CancelFunc
+	// begun closes when it is in use and this end knows of it; calls of the other end wait for that.
+	begun chan struct{}
 
 	mu sync.Mutex
 	// calls are those of this end that wait for a result, by ID, and next is the last ID given.
@@ -135,7 +138,7 @@ func (p *Peer) sessionOf(id identity) *session {
 	}
 	up, down := p.key.cipherFor("client to server", client, server), p.key.cipherFor("server to client", client, server)
 	s := &session{peer: p, id: id, seal: up, open: down, calls: map[uint64]*call{}, served: map[uint64]*service{},
-		streams: map[uint32]*Stream{}}
+		streams: map[uint32]*Stream{}, begun: make(chan struct{})}
 	if p.server {
 		s.seal, s.open = down, up
 	}
@@ -212,11 +215,14 @@ func (p *Peer) serve(c *conn) {
 			p.replaced()
 		}
 	}
+	if fresh {
+		close(c.session.begun)
+	}
 	if first {
 		p.log.Info("link up", "address", Host(c.url))
-		if p.connected != nil {
-			p.connected()
-		}
+	}
+	if p.connected != nil {
+		p.connected()
 	}
 }
 

@@ -8,205 +8,202 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/godbus/dbus/v5"
-
-	"github.com/samuelncui/djisimbox/internal/gateway"
 	"github.com/samuelncui/djisimbox/internal/link"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
-const (
-	modemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/0")
-	callPath  = dbus.ObjectPath("/org/freedesktop/ModemManager1/Call/1")
-)
+const iccid = "8900000000000000001"
 
-// fakeModems offers its messages whenever it is woken, until they are deleted, like modem.Client.
-type fakeModems struct {
-	mu       sync.Mutex
-	messages []modem.Message
-	deleted  []string
-	log      []string
-	state    int32
-	smsErr   error
-	report   func(modem.DeliveryReport)
-	wake     chan struct{}
-	changed  chan struct{}
+// fakeBox is the box on the modem side. The test decides its state and what comes in.
+type fakeBox struct {
+	mu      sync.Mutex
+	watcher simbox.Watcher
+	state   simbox.State
+	done    []string
+	// fail holds the errors of the methods, by name, and sending holds up Send.
+	fail    map[string]error
+	sending chan struct{}
+	card    *fakeCard
 }
 
-func newModems(messages ...modem.Message) *fakeModems {
-	return &fakeModems{messages: messages, state: modem.CallRingingIn, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+func newFakeBox() *fakeBox {
+	return &fakeBox{fail: map[string]error{}, card: &fakeCard{closed: make(chan struct{})},
+		state: simbox.State{SIMs: []simbox.SIM{{ICCID: iccid, Number: "+6581234567", Online: true, Calls: true}}, Calls: []simbox.Call{}}}
 }
 
-func (m *fakeModems) Run(ctx context.Context, handle func(context.Context, modem.Message) error) error {
-	for {
-		m.mu.Lock()
-		messages := append([]modem.Message(nil), m.messages...)
-		m.mu.Unlock()
-		for _, message := range messages {
-			if err := handle(ctx, message); err != nil {
-				m.note("deferred " + message.SourceKey)
-			}
+func (b *fakeBox) Run(ctx context.Context, w simbox.Watcher) error {
+	b.mu.Lock()
+	b.watcher = w
+	w.State(b.state)
+	b.mu.Unlock()
+	<-ctx.Done()
+	return nil
+}
+
+func (b *fakeBox) do(method, what string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.done = append(b.done, strings.TrimSpace(method+" "+what))
+	return b.fail[method]
+}
+
+func (b *fakeBox) times(what string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, one := range b.done {
+		if one == what {
+			n++
 		}
+	}
+	return n
+}
+
+func (b *fakeBox) Release(id string) { _ = b.do("release", id) }
+func (b *fakeBox) Dial(_ context.Context, c simbox.Call) error {
+	return b.do("dial", c.ID+" "+c.ICCID+" "+c.Number)
+}
+func (b *fakeBox) Answer(_ context.Context, id string) error { return b.do("answer", id) }
+func (b *fakeBox) Tones(_ context.Context, id, digits string) error {
+	return b.do("tones", id+" "+digits)
+}
+func (b *fakeBox) Send(ctx context.Context, s simbox.SMS) error {
+	err := b.do("send", s.ID+" "+s.ICCID+" "+s.Number+" "+s.Text)
+	if b.sending != nil {
 		select {
+		case <-b.sending:
 		case <-ctx.Done():
-			return nil
-		case <-m.changed:
-			return modem.ErrSourcesChanged
-		case <-m.wake:
+			return ctx.Err()
 		}
 	}
+	return err
 }
 
-func (m *fakeModems) Wake() {
-	select {
-	case m.wake <- struct{}{}:
-	default:
+func (b *fakeBox) HangUp(_ context.Context, id string) error {
+	err := b.do("hangup", id)
+	b.call(simbox.Call{ID: id, ICCID: iccid, State: simbox.Ended})
+	b.card.close()
+	return err
+}
+
+func (b *fakeBox) Sound(string) (simbox.Sound, error) { return b.card, nil }
+
+// call makes the one call what it is given, and tells of it.
+func (b *fakeBox) call(c simbox.Call) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.state.Calls = []simbox.Call{c}
+	if b.watcher != nil {
+		b.watcher.State(b.state)
 	}
 }
 
-func (m *fakeModems) note(what string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.log = append(m.log, what)
-}
-
-func (m *fakeModems) noted(what string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return strings.Contains(strings.Join(m.log, "\n"), what)
-}
-
-func (m *fakeModems) Delete(_ context.Context, message modem.Message) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.deleted = append(m.deleted, message.SourceKey)
-	for i, kept := range m.messages {
-		if kept.SourceKey == message.SourceKey {
-			m.messages = append(m.messages[:i:i], m.messages[i+1:]...)
-			break
-		}
+func (b *fakeBox) notice(n simbox.Notice) {
+	b.mu.Lock()
+	w := b.watcher
+	b.mu.Unlock()
+	if err := w.Notice(context.Background(), n); err != nil {
+		panic(err)
 	}
-	return nil
 }
 
-func (m *fakeModems) Devices(context.Context) ([]modem.Device, error) {
-	return []modem.Device{{Path: modemPath, Model: "test", State: 8, Voice: true, Sysfs: "/sys/1", SIMID: "8900000000000000001", OwnNumber: "+6581234567"}}, nil
-}
-func (m *fakeModems) Dial(_ context.Context, device dbus.ObjectPath, number string) (dbus.ObjectPath, error) {
-	m.note("dial " + string(device) + " " + number)
-	return callPath, nil
-}
-func (m *fakeModems) Accept(_ context.Context, call dbus.ObjectPath) error {
-	m.note("accept " + string(call))
-	return nil
-}
-func (m *fakeModems) Hangup(_ context.Context, call dbus.ObjectPath) error {
-	m.note("hangup " + string(call))
-	return nil
-}
-func (m *fakeModems) SendDTMF(_ context.Context, _ dbus.ObjectPath, digits string) error {
-	m.note("tones " + digits)
-	return nil
-}
-func (m *fakeModems) CallState(context.Context, dbus.ObjectPath) (int32, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state, nil
-}
-func (m *fakeModems) DeleteCall(context.Context, dbus.ObjectPath, dbus.ObjectPath) error {
-	m.note("delete-call")
-	return nil
-}
-func (m *fakeModems) SendSMS(_ context.Context, _ dbus.ObjectPath, number, text string, report func(modem.DeliveryReport)) error {
-	m.note("sms " + number + " " + text)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.report = report
-	return m.smsErr
-}
-
-// fakeAudio opens a line that plays a tone and measures what it is given.
-type fakeAudio struct {
-	line    *fakeLine
-	openErr error
-	// cleanup holds up a failed Open after it called end.
-	cleanup chan struct{}
-}
-
-func (a *fakeAudio) Prepare(context.Context, string) (bool, error) { return false, voice.ErrNoRuntime }
-func (a *fakeAudio) Pair(_ context.Context, sysfs string) (voice.Path, error) {
-	if sysfs != "/sys/1" {
-		return voice.Path{}, voice.ErrNoADB
-	}
-	return voice.Path{Transport: 2, Card: 3}, nil
-}
-func (a *fakeAudio) Open(_ context.Context, path voice.Path, end func()) (gateway.Line, error) {
-	if a.openErr != nil {
-		end()
-		<-a.cleanup
-		return nil, a.openErr
-	}
-	if path.Card != 3 {
-		return nil, errors.New("wrong card")
-	}
-	return a.line, nil
-}
-
-type fakeLine struct {
-	closed chan struct{}
+// fakeCard plays a tone at the pace of a sound card and measures what it is given.
+type fakeCard struct {
 	once   sync.Once
-	frames int
+	closed chan struct{}
+	n      int
 	peak   atomic.Int64
 	broken atomic.Bool
 }
 
-func (l *fakeLine) Read(frame []int16) error {
+func (c *fakeCard) Read(frame []int16) error {
 	select {
-	case <-l.closed:
+	case <-c.closed:
 		return io.EOF
 	case <-time.After(20 * time.Millisecond):
 	}
-	if l.broken.Load() {
+	if c.broken.Load() {
 		return errors.New("unplugged")
 	}
 	for i := range frame {
-		frame[i] = int16(8000 * math.Sin(2*math.Pi*400*float64(l.frames*len(frame)+i)/voice.SampleRate))
-	}
-	l.frames++
-	return nil
-}
-func (l *fakeLine) Write(pcm []int16) error {
-	for _, s := range pcm {
-		l.peak.Store(max(l.peak.Load(), int64(s)))
+		frame[i] = int16(9000 * math.Sin(2*math.Pi*400*float64(c.n)/voice.SampleRate))
+		c.n++
 	}
 	return nil
 }
-func (l *fakeLine) Close() error { l.once.Do(func() { close(l.closed) }); return nil }
 
+func (c *fakeCard) Write(frame []int16) error {
+	select {
+	case <-c.closed:
+		return io.EOF
+	default:
+	}
+	for _, s := range frame {
+		c.peak.Store(max(c.peak.Load(), int64(s)))
+	}
+	return nil
+}
+
+func (c *fakeCard) close() { c.once.Do(func() { close(c.closed) }) }
+
+// watcher is the rest of the program on the server.
+type watcher struct {
+	live    simbox.Live
+	mu      sync.Mutex
+	notices []simbox.Notice
+	refuse  bool
+}
+
+func (w *watcher) State(s simbox.State) { w.live.Set(s) }
+
+func (w *watcher) Notice(_ context.Context, n simbox.Notice) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.refuse {
+		return errors.New("no room")
+	}
+	w.notices = append(w.notices, n)
+	return nil
+}
+
+func (w *watcher) ids() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var ids []string
+	for _, n := range w.notices {
+		ids = append(ids, n.ID)
+	}
+	return ids
+}
+
+// setup is a server and a modem side, joined over real connections.
 type setup struct {
 	t      *testing.T
 	key    link.Key
-	modems *fakeModems
-	audio  *fakeAudio
+	box    *fakeBox
 	server atomic.Pointer[Server]
+	w      *watcher
 	web    *httptest.Server
-	stop   context.CancelFunc
-	ended  chan error
 	// cut refuses connections.
 	cut atomic.Bool
+	// side is the running modem side, and stop ends it.
+	side *ModemSide
+	stop func()
 }
 
-func start(t *testing.T, messages ...modem.Message) *setup {
-	s := &setup{t: t, key: link.NewKey(), modems: newModems(messages...),
-		audio: &fakeAudio{line: &fakeLine{closed: make(chan struct{})}, cleanup: make(chan struct{})}, ended: make(chan error, 1)}
-	s.server.Store(NewServer(s.key, quiet()))
+// shortPatience is longer than it takes the link to come back after a moment.
+const shortPatience = 2 * time.Second
+
+func start(t *testing.T) *setup {
+	s := &setup{t: t, key: link.NewKey(), box: newFakeBox()}
 	s.web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.cut.Load() {
 			http.Error(w, "", http.StatusBadGateway)
@@ -215,150 +212,212 @@ func start(t *testing.T, messages ...modem.Message) *setup {
 		s.server.Load().ServeHTTP(w, r)
 	}))
 	t.Cleanup(s.web.Close)
-	s.modemSide()
+	s.newServer()
+	s.newSide()
+	s.waitFor("the state", func() bool { _, found := s.w.live.SIM(iccid); return found })
 	return s
 }
 
-func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+func quiet() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-// modemSide runs the modem side until the test ends or stop is called.
-func (s *setup) modemSide() {
+// newServer starts a server in the place of the one before.
+func (s *setup) newServer() {
+	server := NewServer(s.key, quiet())
+	server.patience = shortPatience
+	s.w = &watcher{}
+	old := s.server.Swap(server)
 	ctx, cancel := context.WithCancel(context.Background())
-	s.stop = cancel
-	side := NewModemSide(s.key, s.modems, s.audio, quiet())
-	go func() { s.ended <- side.Run(ctx, []string{"ws://" + strings.TrimPrefix(s.web.URL, "http://")}, 2) }()
-	s.t.Cleanup(cancel)
+	done := make(chan struct{})
+	w := s.w
+	go func() { defer close(done); _ = server.Run(ctx, w) }()
+	s.t.Cleanup(func() { cancel(); <-done })
+	if old != nil {
+		old.link.CloseConnections()
+	}
+}
+
+// newSide starts a modem side with the box.
+func (s *setup) newSide() {
+	s.side = NewModemSide(s.key, s.box, quiet())
+	s.side.patience = shortPatience
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	side := s.side
+	go func() {
+		defer close(done)
+		_ = side.Run(ctx, []string{"ws://" + strings.TrimPrefix(s.web.URL, "http://")}, 2)
+	}()
+	s.stop = sync.OnceFunc(func() { cancel(); <-done })
+	s.t.Cleanup(s.stop)
+}
+
+// away cuts the connections until the returned function is called, also those that are only just being made.
+func (s *setup) away() func() {
+	s.cut.Store(true)
+	back, cutting := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(cutting)
+		for {
+			s.server.Load().link.CloseConnections()
+			select {
+			case <-back:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	s.waitFor("the loss of the link", func() bool { return !s.server.Load().link.Up() && !s.side.link.Up() })
+	return sync.OnceFunc(func() { close(back); <-cutting; s.cut.Store(false) })
 }
 
 func (s *setup) waitFor(what string, true func() bool) {
 	s.t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !true(); time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(15 * time.Second); !true(); time.Sleep(2 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			s.t.Fatal("never: " + what)
 		}
 	}
 }
 
-func (s *setup) up() {
-	s.t.Helper()
-	s.waitFor("a connection", func() bool { _, err := s.server.Load().Devices(context.Background()); return err == nil })
-}
-
-func TestTheServerSeesTheModems(t *testing.T) {
+func TestTheServerIsLikeTheBox(t *testing.T) {
 	s := start(t)
 	server, ctx := s.server.Load(), context.Background()
-	if _, err := server.Devices(ctx); err != nil && !errors.Is(err, link.ErrDown) {
-		t.Errorf("before a connection: %v", err)
-	}
-	s.up()
-	devices, err := server.Devices(ctx)
-	if err != nil || len(devices) != 1 {
-		t.Fatalf("devices %v, %v", devices, err)
-	}
-	if d := devices[0]; d.Path != modemPath || d.SIMID != "8900000000000000001" || d.OwnNumber != "+6581234567" || d.Sysfs != "/sys/1" || !d.Voice || !d.Registered() {
-		t.Errorf("device %+v", d)
+	if sim, _ := s.w.live.SIM(iccid); sim != s.box.state.SIMs[0] {
+		t.Errorf("SIM %+v", sim)
 	}
 
-	// Every control reaches the modem it is for.
-	call, err := server.Dial(ctx, modemPath, "+6591234567")
-	if err = errors.Join(err, server.Accept(ctx, callPath), server.SendDTMF(ctx, callPath, "12#"), server.Hangup(ctx, callPath),
-		server.DeleteCall(ctx, modemPath, callPath)); err != nil || call != callPath {
-		t.Errorf("call %q, %v", call, err)
+	// Every method reaches the box with all it was given.
+	err := errors.Join(server.Dial(ctx, simbox.Call{ID: "c1", ICCID: iccid, Number: "+6591234567"}), server.Answer(ctx, "c2"),
+		server.Tones(ctx, "c1", "12#"), server.Send(ctx, simbox.SMS{ID: "s1", ICCID: iccid, Number: "+6590000000", Text: "你好"}), server.HangUp(ctx, "c1"))
+	if err != nil {
+		t.Error(err)
 	}
-	for _, want := range []string{"dial " + string(modemPath) + " +6591234567", "accept " + string(callPath), "tones 12#", "hangup " + string(callPath), "delete-call"} {
-		if !s.modems.noted(want) {
-			t.Errorf("the modem did not get %q", want)
+	for _, want := range []string{"dial c1 " + iccid + " +6591234567", "answer c2", "tones c1 12#", "send s1 " + iccid + " +6590000000 你好", "hangup c1"} {
+		if s.box.times(want) != 1 {
+			t.Errorf("%q was done %d times", want, s.box.times(want))
 		}
 	}
-	if state, err := server.CallState(ctx, callPath); err != nil || state != modem.CallRingingIn {
-		t.Errorf("state %d, %v", state, err)
-	}
 
-	// The errors that the gateway tells apart arrive as such.
-	if _, err := server.Prepare(ctx, "/sys/1"); !errors.Is(err, voice.ErrNoRuntime) {
-		t.Errorf("error %v", err)
+	// The errors that make a difference arrive as such, with their text, and others with that alone.
+	for _, target := range []error{simbox.ErrNoSIM, simbox.ErrNoSound, simbox.ErrNoCall, simbox.ErrOutcomeUnknown} {
+		s.box.fail["send"] = errors.Join(target, errors.New("detail"))
+		if err := server.Send(ctx, simbox.SMS{}); !errors.Is(err, target) || !strings.Contains(err.Error(), "detail") {
+			t.Errorf("error %v, want %v", err, target)
+		}
 	}
-	if _, err := server.Pair(ctx, "/sys/2"); !errors.Is(err, voice.ErrNoADB) {
+	s.box.fail["send"] = errors.New("refused")
+	if err := server.Send(ctx, simbox.SMS{}); err == nil || errors.Is(err, simbox.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "refused") {
 		t.Errorf("error %v", err)
-	}
-	if path, err := server.Pair(ctx, "/sys/1"); err != nil || path != (voice.Path{Transport: 2, Card: 3}) {
-		t.Errorf("path %+v, %v", path, err)
 	}
 }
 
-func TestSMSBothWays(t *testing.T) {
+func TestStatesFollowEachOther(t *testing.T) {
+	// However quickly they change, the last one counts.
+	s := start(t)
+	for range 50 {
+		s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Dialing})
+		s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Ringing})
+	}
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Ended, Failure: "no sound"})
+	s.waitFor("the end", func() bool { return s.w.live.Call("c1").State == simbox.Ended })
+	time.Sleep(30 * time.Millisecond)
+	if c := s.w.live.Call("c1"); c.State != simbox.Ended || c.Failure != "no sound" {
+		t.Errorf("call %+v", c)
+	}
+}
+
+func TestAStateThatWasOvertakenIsLeftOut(t *testing.T) {
+	// Both are on their way at the same time, on different connections.
+	s := start(t)
+	server := s.server.Load()
+	for _, state := range []string{`{"number": 101, "sims": [{"iccid": "new"}]}`, `{"number": 100, "sims": [{"iccid": "old"}]}`} {
+		if _, err := server.state(context.Background(), []byte(state)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, found := s.w.live.SIM("new"); !found {
+		t.Error("the old state took the place of the new one")
+	}
+}
+
+func TestNoticesWaitForTheServer(t *testing.T) {
+	t.Parallel()
+	// It has no room at first.
+	s := start(t)
 	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.FixedZone("", 8*3600))
-	s := start(t, modem.Message{Kind: modem.SMS, SourceKey: "one", SIMID: "8900000000000000001", Sender: "+6591234567", Text: "你好\n", Timestamp: at, Modem: modemPath},
-		modem.Message{Kind: modem.MMS, SourceKey: "two", MMS: modem.MMSNotice{Subject: "photo", Size: 5}})
-	server, ctx := s.server.Load(), context.Background()
-
-	// A message that is not confirmed at first comes again, and is deleted once it is.
-	var mu sync.Mutex
-	seen := map[string][]modem.Message{}
-	running, stop := context.WithCancel(ctx)
-	ended := make(chan error, 1)
-	go func() {
-		ended <- server.Run(running, func(ctx context.Context, m modem.Message) error {
-			mu.Lock()
-			seen[m.SourceKey] = append(seen[m.SourceKey], m)
-			count := len(seen[m.SourceKey])
-			mu.Unlock()
-			if count == 1 {
-				return errors.New("queue full")
-			}
-			return server.Delete(ctx, m)
-		})
-	}()
-	s.waitFor("the first offer", func() bool { mu.Lock(); defer mu.Unlock(); return len(seen["one"]) > 0 && len(seen["two"]) > 0 })
-	server.Wake()
-	s.waitFor("both deleted", func() bool { s.modems.mu.Lock(); defer s.modems.mu.Unlock(); return len(s.modems.deleted) == 2 })
-	mu.Lock()
-	if m := seen["one"][0]; m.Text != "你好\n" || m.Sender != "+6591234567" || !m.Timestamp.Equal(at) || m.Modem != modemPath || m.Kind != modem.SMS {
-		t.Errorf("message %+v", m)
+	sms := simbox.Notice{ID: "n1", Kind: simbox.KindSMS, ICCID: iccid, OwnNumber: "+6581234567", Sender: "10086", Text: "你好\n", Time: at}
+	s.w.mu.Lock()
+	s.w.refuse = true
+	s.w.mu.Unlock()
+	s.box.notice(sms)
+	time.Sleep(50 * time.Millisecond)
+	s.w.mu.Lock()
+	s.w.refuse = false
+	s.w.mu.Unlock()
+	s.side.notices.Retry()
+	s.waitFor("the notice", func() bool { return len(s.w.ids()) == 1 })
+	got := s.w.notices[0]
+	if !got.Time.Equal(at) {
+		t.Errorf("time %v", got.Time)
 	}
-	if m := seen["two"][0]; m.Kind != modem.MMS || m.MMS.Subject != "photo" || m.MMS.Size != 5 {
-		t.Errorf("message %+v", m)
-	}
-	mu.Unlock()
-
-	// The report about an SMS finds the one who sent it.
-	reports := make(chan modem.DeliveryReport, 3)
-	if err := server.SendSMS(ctx, modemPath, "+6590000000", "hi", func(r modem.DeliveryReport) { reports <- r }); err != nil || !s.modems.noted("sms +6590000000 hi") {
-		t.Errorf("error %v", err)
-	}
-	s.modems.report(modem.DeliveryReport{Outcome: modem.DeliveryRetrying})
-	if r := <-reports; r.Outcome != modem.DeliveryRetrying {
-		t.Errorf("report %+v", r)
-	}
-	s.modems.report(modem.DeliveryReport{Outcome: modem.Delivered, After: 3 * time.Second})
-	if r := <-reports; r.Outcome != modem.Delivered || r.After != 3*time.Second {
-		t.Errorf("report %+v", r)
+	if got.Time = at; got != sms {
+		t.Errorf("notice %+v", got)
 	}
 
-	// Whether it was refused or nobody knows makes a difference to the user.
-	s.modems.mu.Lock()
-	s.modems.smsErr = modem.ErrOutcomeUnknown
-	s.modems.mu.Unlock()
-	if err := server.SendSMS(ctx, modemPath, "1", "x", nil); !errors.Is(err, modem.ErrOutcomeUnknown) {
-		t.Errorf("error %v", err)
+	// While it is away, others wait in order.
+	back := s.away()
+	s.box.notice(simbox.Notice{ID: "n2", Kind: simbox.KindMMS, MMS: simbox.MMS{Subject: "photo", Size: 5}})
+	s.box.notice(simbox.Notice{ID: "n3", Kind: simbox.KindReport, Report: simbox.Report{SMS: "s1", Outcome: simbox.Delivered, After: time.Second}})
+	back()
+	s.waitFor("the others", func() bool { return len(s.w.ids()) == 3 })
+	if ids := s.w.ids(); !slices.Equal(ids, []string{"n1", "n2", "n3"}) || s.w.notices[1].MMS.Size != 5 || s.w.notices[2].Report.After != time.Second {
+		t.Errorf("notices %+v", s.w.notices)
 	}
-	s.modems.mu.Lock()
-	s.modems.smsErr = errors.New("refused")
-	s.modems.mu.Unlock()
-	if err := server.SendSMS(ctx, modemPath, "1", "x", nil); err == nil || errors.Is(err, modem.ErrOutcomeUnknown) {
-		t.Errorf("error %v", err)
+
+	// A server that was started again gets those that nobody released, and only those.
+	s.server.Load().Release("n2")
+	s.waitFor("the release", func() bool { return s.box.times("release n2") == 1 })
+	s.newServer()
+	s.waitFor("them again", func() bool { return len(s.w.ids()) == 2 })
+	if ids := s.w.ids(); !slices.Equal(ids, []string{"n1", "n3"}) {
+		t.Errorf("notices %q", ids)
 	}
-	stop()
-	if err := <-ended; err != nil {
-		t.Error(err)
+}
+
+func TestReleasesWaitForTheModemSide(t *testing.T) {
+	t.Parallel()
+	// The notice is dealt with while the modem side is away, and that is started again meanwhile.
+	s := start(t)
+	s.box.notice(simbox.Notice{ID: "n1", Kind: simbox.KindSMS})
+	s.waitFor("the notice", func() bool { return len(s.w.ids()) == 1 })
+	back := s.away()
+	s.stop()
+	s.server.Load().Release("n1")
+	s.box.mu.Lock()
+	s.box.watcher = nil
+	s.box.mu.Unlock()
+	s.newSide()
+	s.waitFor("the box", func() bool { s.box.mu.Lock(); defer s.box.mu.Unlock(); return s.box.watcher != nil })
+	s.box.notice(simbox.Notice{ID: "n1", Kind: simbox.KindSMS})
+	back()
+
+	// The modem side hears of the release, and nobody of the notice again, also when it comes up later.
+	s.waitFor("the release", func() bool { return s.box.times("release n1") > 0 })
+	released := s.box.times("release n1")
+	s.box.notice(simbox.Notice{ID: "n1", Kind: simbox.KindSMS})
+	s.waitFor("another release", func() bool { return s.box.times("release n1") > released })
+	time.Sleep(50 * time.Millisecond)
+	if ids := s.w.ids(); len(ids) != 1 || s.side.notices.Has("n1") {
+		t.Errorf("notices %q", ids)
 	}
 }
 
 func TestSoundBothWays(t *testing.T) {
 	s := start(t)
-	s.up()
 	server := s.server.Load()
-	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() { t.Error("ended") })
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	sound, err := server.Sound("c1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,193 +429,185 @@ func TestSoundBothWays(t *testing.T) {
 		for j := range frame {
 			frame[j] = int16(9000 * math.Sin(2*math.Pi*300*float64(i*len(frame)+j)/voice.SampleRate))
 		}
-		if err := line.Write(frame); err != nil {
+		if err := errors.Join(sound.Write(frame), sound.Read(frame)); err != nil {
 			t.Fatal(err)
 		}
-		if err := line.Read(frame); err != nil {
-			t.Fatal(err)
-		}
-		peak = max(peak, int(frame[80]), int(frame[100]))
+		peak = max(peak, int(slices.Max(frame)))
 	}
 	if took := time.Since(begun); took < 900*time.Millisecond || took > 1300*time.Millisecond {
 		t.Errorf("50 frames took %v", took)
 	}
-	s.waitFor("sound at the card", func() bool { return s.audio.line.peak.Load() > 5000 })
+	s.waitFor("sound at the card", func() bool { return s.box.card.peak.Load() > 5000 })
 	if peak < 4000 {
 		t.Errorf("peak %d at the server", peak)
 	}
 
-	// Closing frees whoever still reads, and the card.
+	// It ends with the call, for whoever still reads or writes.
 	reading := make(chan error, 1)
 	go func() {
-		for {
-			if err := line.Read(make([]int16, voice.FrameSamples)); err != nil {
-				reading <- err
-				return
-			}
+		var err error
+		for err == nil {
+			err = sound.Read(make([]int16, voice.FrameSamples))
 		}
+		reading <- err
 	}()
-	if err := line.Close(); err != nil {
+	if err := server.HangUp(context.Background(), "c1"); err != nil {
 		t.Error(err)
 	}
-	if err := <-reading; !errors.Is(err, io.EOF) {
+	if err := <-reading; !errors.Is(err, io.EOF) || sound.Write(frame) == nil {
 		t.Errorf("error %v", err)
 	}
-	select {
-	case <-s.audio.line.closed:
-	default:
-		t.Error("the card is still open")
+}
+
+func TestTheFarEndHangsUp(t *testing.T) {
+	s := start(t)
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	sound, err := s.server.Load().Sound("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Ended})
+	s.box.card.close()
+	for err == nil {
+		err = sound.Read(make([]int16, voice.FrameSamples))
+	}
+	if s.w.live.Call("c1").State != simbox.Ended {
+		t.Errorf("call %+v", s.w.live.Call("c1"))
 	}
 }
 
 func TestASoundCardThatFails(t *testing.T) {
-	// Right away: the caller learns it before the cleanup is over, and the next one waits for that.
+	// Nobody could hear anything any more, so the call is hung up.
 	s := start(t)
-	s.up()
-	server := s.server.Load()
-	s.audio.openErr = errors.New("no route")
-	ended := make(chan struct{})
-	if _, err := server.Open(context.Background(), voice.Path{Card: 3}, func() { close(ended) }); err == nil {
-		t.Fatal("opened")
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	s.box.card.broken.Store(true)
+	s.waitFor("the end", func() bool { return s.w.live.Call("c1").State == simbox.Ended })
+	if s.box.times("hangup c1") == 0 {
+		t.Error("not hung up")
 	}
-	<-ended
-	next := make(chan error, 1)
-	go func() {
-		line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
-		if err == nil {
-			err = line.Close()
-		}
-		next <- err
-	}()
-	select {
-	case <-next:
-		t.Fatal("opened during the cleanup")
-	case <-time.After(100 * time.Millisecond):
-	}
-	s.audio.openErr = nil
-	close(s.audio.cleanup)
-	if err := <-next; err != nil {
-		t.Error(err)
+}
+
+func TestWithoutALinkBothSidesEndTheCall(t *testing.T) {
+	t.Parallel()
+	// A short break is nothing.
+	s := start(t)
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	back := s.away()
+	time.Sleep(20 * time.Millisecond)
+	back()
+	s.waitFor("a connection", s.server.Load().link.Up)
+	if s.box.times("hangup c1") != 0 || s.w.live.Call("c1").State != simbox.Active {
+		t.Error("the call ended at once")
 	}
 
-	// Later on: the reader at the server learns it.
-	s.audio.line = &fakeLine{closed: make(chan struct{})}
-	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
+	// After a longer one the modem side hangs up, and the server takes the call for over and says why.
+	sound, err := s.server.Load().Sound("c1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.audio.line.broken.Store(true)
-	frame := make([]int16, voice.FrameSamples)
-	begun := time.Now()
+	back = s.away()
+	s.waitFor("the modem side to hang up", func() bool { return s.box.times("hangup c1") > 0 })
+	s.waitFor("the server to know", func() bool { state, _ := s.w.live.State(); return state.Problem == simbox.ProblemLink })
 	for err == nil {
-		err = line.Read(frame)
+		err = sound.Read(make([]int16, voice.FrameSamples))
 	}
-	if !strings.Contains(err.Error(), "sound card") || time.Since(begun) > 2*time.Second {
-		t.Errorf("error %v after %v", err, time.Since(begun))
+	if c := s.w.live.Call("c1"); c.State != simbox.Ended {
+		t.Errorf("call %+v", c)
 	}
-	if err := line.Close(); err != nil {
-		t.Error(err)
+	if err := s.server.Load().Answer(context.Background(), "c1"); !errors.Is(err, simbox.ErrUnreachable) {
+		t.Errorf("error %v", err)
 	}
+	if err := s.server.Load().Send(context.Background(), simbox.SMS{}); !errors.Is(err, simbox.ErrUnreachable) {
+		t.Errorf("error %v", err)
+	}
+
+	// Once it is back, so are the SIMs.
+	back()
+	s.waitFor("the SIMs", func() bool { _, found := s.w.live.SIM(iccid); return found })
 }
 
-func TestWithoutAServerTheModemSideEndsTheCall(t *testing.T) {
+func TestAHangUpDuringABreakArrivesLater(t *testing.T) {
+	// The link is back before the modem side gives up waiting, so nobody else ends the call there.
+	t.Parallel()
 	s := start(t)
-	s.up()
-	server := s.server.Load()
-	if err := server.Accept(context.Background(), callPath); err != nil {
-		t.Fatal(err)
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	back := s.away()
+	if err := s.server.Load().HangUp(context.Background(), "c1"); !errors.Is(err, simbox.ErrUnreachable) {
+		t.Errorf("error %v", err)
 	}
-	line, err := server.Open(context.Background(), voice.Path{Card: 3}, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.cut.Store(true)
-	s.web.CloseClientConnections()
-	server.link.CloseConnections()
-	begun := time.Now()
-	s.waitFor("the call ended", func() bool { return s.modems.noted("hangup " + string(callPath)) })
-	if took := time.Since(begun); took < 3*time.Second || took > 9*time.Second {
-		t.Errorf("ended after %v", took)
-	}
-	select {
-	case <-s.audio.line.closed:
-	case <-time.After(time.Second):
-		t.Error("the card is still open")
-	}
+	back()
+	s.waitFor("the hang-up", func() bool { return s.box.times("hangup c1") > 0 })
+	s.waitFor("the end of trying", func() bool { return !s.server.Load().hangUps.Has("c1") })
+}
 
-	// The server ends its part as well.
-	for err == nil {
-		err = line.Read(make([]int16, voice.FrameSamples))
+func TestAnAnsweredCallIsNotLeftConnecting(t *testing.T) {
+	// It is not active yet when the modem side stops.
+	s := start(t)
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Connecting})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Connecting })
+	s.stop()
+	if s.box.times("hangup c1") == 0 {
+		t.Error("the caller stays connected")
 	}
 }
 
-func TestTheNoticeOfACallWaitsForTheServer(t *testing.T) {
-	// The server is away when it rings. The modem side counts the notice as taken, or it would be gone with the call.
-	s := &setup{t: t, key: link.NewKey(), modems: newModems(modem.Message{Kind: modem.IncomingCall, SourceKey: "ring", Sender: "+6591234567", Path: callPath},
-		modem.Message{Kind: modem.SMS, SourceKey: "text"}), audio: &fakeAudio{}, ended: make(chan error, 1)}
-	s.server.Store(NewServer(s.key, quiet()))
-	s.cut.Store(true)
-	s.web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cut.Load() {
-			http.Error(w, "", http.StatusBadGateway)
-			return
+func TestACallThatOnlyRingsOutlivesTheServer(t *testing.T) {
+	t.Parallel()
+	s := start(t)
+	s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Ringing})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Ringing })
+	s.newServer()
+	s.waitFor("the call at the new server", func() bool { return s.w.live.Call("c1").State == simbox.Ringing })
+	if s.box.times("hangup c1") != 0 {
+		t.Error("hung up")
+	}
+
+	// One in progress does not: the new server knows nothing of it.
+	s.box.call(simbox.Call{ID: "c2", ICCID: iccid, State: simbox.Dialing})
+	s.waitFor("the call", func() bool { return s.w.live.Call("c2").State == simbox.Dialing })
+	s.newServer()
+	s.waitFor("the end", func() bool { return s.box.times("hangup c2") > 0 })
+}
+
+func TestTheModemSideStartsAgain(t *testing.T) {
+	// Its states count from the beginning, and what it stops with a call in progress it hangs up.
+	s := start(t)
+	for range 20 {
+		s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Dialing})
+		s.box.call(simbox.Call{ID: "c1", ICCID: iccid, State: simbox.Active})
+	}
+	s.waitFor("the call", func() bool { return s.w.live.Call("c1").State == simbox.Active })
+	s.stop()
+	if s.box.times("hangup c1") == 0 {
+		t.Error("the call goes on")
+	}
+	s.box.mu.Lock()
+	s.box.state.Calls, s.box.state.SIMs[0].Number = []simbox.Call{}, "+6580000000"
+	s.box.mu.Unlock()
+	s.newSide()
+	s.waitFor("the new state", func() bool { sim, _ := s.w.live.SIM(iccid); return sim.Number == "+6580000000" })
+}
+
+func TestAnSMSWhoseResultGetsLost(t *testing.T) {
+	// The modem side is started again while it sends: the SMS may have been sent.
+	s := start(t)
+	s.box.sending = make(chan struct{})
+	result := make(chan error, 1)
+	server := s.server.Load()
+	go func() { result <- server.Send(context.Background(), simbox.SMS{ID: "s1"}) }()
+	s.waitFor("the SMS", func() bool { return s.box.times("send s1") == 1 })
+	s.stop()
+	s.newSide()
+	select {
+	case err := <-result:
+		if !errors.Is(err, simbox.ErrOutcomeUnknown) {
+			t.Errorf("error %v", err)
 		}
-		s.server.Load().ServeHTTP(w, r)
-	}))
-	t.Cleanup(s.web.Close)
-	s.modemSide()
-	s.waitFor("the SMS deferred", func() bool { return s.modems.noted("deferred text") })
-	if s.modems.noted("deferred ring") {
-		t.Error("the notice of the call would be lost")
-	}
-
-	// Both come as soon as it is back.
-	got := make(chan string, 4)
-	go s.server.Load().Run(context.Background(), func(ctx context.Context, m modem.Message) error {
-		got <- m.SourceKey
-		return s.server.Load().Delete(ctx, m)
-	})
-	s.cut.Store(false)
-	if first, second := <-got, <-got; first+second != "ringtext" {
-		t.Errorf("got %q and %q", first, second)
-	}
-}
-
-func TestEitherEndStartsAgain(t *testing.T) {
-	s := start(t)
-	s.up()
-	server := s.server.Load()
-	ended := make(chan error, 1)
-	go func() {
-		ended <- server.Run(context.Background(), func(context.Context, modem.Message) error { return nil })
-	}()
-
-	// The server was started again: the modem side ends the call it had and goes on with the new one.
-	if err := server.Accept(context.Background(), callPath); err != nil {
-		t.Fatal(err)
-	}
-	fresh := NewServer(s.key, quiet())
-	s.server.Store(fresh)
-	server.link.CloseConnections()
-	s.waitFor("the call ended", func() bool { return s.modems.noted("hangup " + string(callPath)) })
-	s.up()
-	select {
-	case err := <-ended:
-		t.Errorf("the old server ended: %v", err)
-	default:
-	}
-	go func() {
-		ended <- fresh.Run(context.Background(), func(context.Context, modem.Message) error { return nil })
-	}()
-
-	// The modem side was started again: the server starts from the beginning as well.
-	close(s.modems.changed)
-	if err := <-s.ended; !errors.Is(err, modem.ErrSourcesChanged) {
-		t.Errorf("the modem side ended with %v", err)
-	}
-	s.modems = newModems()
-	s.modemSide()
-	if err := <-ended; !errors.Is(err, modem.ErrSourcesChanged) {
-		t.Errorf("the server ended with %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no result")
 	}
 }

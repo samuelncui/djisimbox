@@ -130,7 +130,7 @@ func (c *Client) keepNotice(message Message) {
 }
 
 // removeEnded takes an incoming call that is over off ModemManager's list, where it would stay, and be
-// read again each time, until ModemManager restarts. The gateway does the same for the calls it handles.
+// read again each time, until ModemManager restarts. internal/local does the same for the calls it follows.
 func (c *Client) removeEnded(ctx context.Context, device Device, path dbus.ObjectPath) {
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

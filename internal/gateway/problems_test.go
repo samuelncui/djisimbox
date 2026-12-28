@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/config"
-	"github.com/samuelncui/djisimbox/internal/modem"
+	"github.com/samuelncui/djisimbox/internal/simbox"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 )
@@ -95,10 +96,10 @@ func TestIncomingCallRecordSaysWhyTelegramFailed(t *testing.T) {
 				t.Fatalf("record %q", record)
 			}
 			// The added line leaves the header, and the SIM call to its caller, as they were.
-			if header := telegram.ParseHeader(record); header != (telegram.Header{SIM: "SIM 5678", Number: "+6591234567"}) {
+			if header := telegram.ParseHeader(record); header != (telegram.Header{SIM: "+6581234567", Number: "+6591234567"}) {
 				t.Fatalf("header %+v", header)
 			}
-			if _, hangups := h.modem.counts(); hangups != 0 {
+			if _, hangups := h.box.counts(); hangups != 0 {
 				t.Fatalf("hangups %d", hangups)
 			}
 		})
@@ -191,7 +192,7 @@ func TestSMSCommandTakesOnlyTheNumber(t *testing.T) {
 	if _, prompts, _, _ := h.tg.shown(); len(prompts) != 0 {
 		t.Fatalf("prompts %q", prompts)
 	}
-	if _, _, sent := h.modem.snapshot(); len(sent) != 0 {
+	if _, _, sent := h.box.snapshot(); len(sent) != 0 {
 		t.Fatalf("sent %q", sent)
 	}
 }
@@ -240,20 +241,17 @@ func (h *harness) callBack() bool {
 }
 
 func TestCallBackUsesACallerThatCameDuringAnotherCall(t *testing.T) {
-	arriving := func(h *harness, number string) {
-		h.gw.Incoming(Ring{User: user, Label: "SIM 5678",
-			Call: modem.Message{Modem: modemPath, Path: callPath, Sender: number, SIMID: iccidA}})
-	}
+	arriving := func(h *harness, number string) { h.arrives(iccidA, number) }
 
 	// No call loop takes the second call, as during another call.
 	h := newHarness(t)
-	h.modem.dialTo = modem.CallTerminated
+	h.box.dialTo = simbox.Ended
 	arriving(h, "+6590000001")
 	arriving(h, "+6590000002")
 	if !h.callBack() {
 		t.Fatal("not answered")
 	}
-	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != string(modemPath)+" +6590000002" {
+	if dialed := h.dialedAfterBusy(); len(dialed) != 1 || dialed[0] != iccidA+" +6590000002" {
 		t.Fatalf("dialed %q", dialed)
 	}
 
@@ -274,7 +272,7 @@ func TestRepliesCarryNoRawErrors(t *testing.T) {
 		want string
 	}{
 		"audio not ready": {func(h *harness) {
-			h.audio.pairErr = errors.New(detail)
+			h.box.silence()
 			h.gw.outgoing(context.Background(), dial{user: user, route: h.gw.cfg.Routes[0], number: "+6591234567"})
 		}, "call audio"},
 		"no modem for the call": {func(h *harness) {
@@ -283,12 +281,16 @@ func TestRepliesCarryNoRawErrors(t *testing.T) {
 		"no modem for the SMS": {func(h *harness) {
 			h.gw.sendSMS(context.Background(), user, missing, "+6591234567", "hi")
 		}, "connected modem"},
+		"modems not readable": {func(h *harness) {
+			h.box.send = func(context.Context) error { return fmt.Errorf("%w: %s", simbox.ErrModems, detail) }
+			h.gw.sendSMS(context.Background(), user, h.gw.cfg.Routes[0], "+6591234567", "hi")
+		}, "log of the device"},
 		"refused": {func(h *harness) {
-			h.modem.sendSMS = func(context.Context) error { return errors.New(detail) }
+			h.box.send = func(context.Context) error { return errors.New(detail) }
 			h.gw.sendSMS(context.Background(), user, h.gw.cfg.Routes[0], "+6591234567", "hi")
 		}, "refused"},
 		"unknown outcome": {func(h *harness) {
-			h.modem.sendSMS = func(context.Context) error { return modem.ErrOutcomeUnknown }
+			h.box.send = func(context.Context) error { return simbox.ErrOutcomeUnknown }
 			h.gw.sendSMS(context.Background(), user, h.gw.cfg.Routes[0], "+6591234567", "hi")
 		}, "I do not know if the SMS"},
 	} {
@@ -309,7 +311,7 @@ func TestSlowSMSIsReportedPendingThenFinal(t *testing.T) {
 	h := newHarness(t)
 	h.gw.smsWait = 20 * time.Millisecond
 	release := make(chan struct{})
-	h.modem.sendSMS = func(context.Context) error { <-release; return nil }
+	h.box.send = func(context.Context) error { <-release; return nil }
 	h.run()
 	done := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(done) // Before the call loop's cleanup, which waits for the send.
@@ -330,10 +332,10 @@ func TestSlowSMSIsReportedPendingThenFinal(t *testing.T) {
 func TestShutdownEndsAPendingSMS(t *testing.T) {
 	h := newHarness(t)
 	release := make(chan struct{})
-	h.modem.sendSMS = func(ctx context.Context) error {
+	h.box.send = func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
-			return modem.ErrOutcomeUnknown
+			return simbox.ErrOutcomeUnknown
 		case <-release:
 			return nil
 		}
@@ -343,7 +345,7 @@ func TestShutdownEndsAPendingSMS(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.gw.Message(ctx, telegram.Incoming{From: user, Text: "hi",
 		Replied: telegram.FormatSMSPrompt(config.LanguageEnglish, "work", "+6591234567", false)})
-	h.waitFor("send", func() bool { _, _, sent := h.modem.snapshot(); return len(sent) == 1 })
+	h.waitFor("send", func() bool { _, _, sent := h.box.snapshot(); return len(sent) == 1 })
 	cancel()
 	h.waitFor("reply", func() bool { return len(h.tg.records()) == 1 })
 	if reply := h.tg.records()[0]; !strings.Contains(reply, "I do not know if the SMS") {
@@ -365,7 +367,7 @@ func TestSharedNameSelectsNoSIMByItself(t *testing.T) {
 	// A label that fits both, as two unnamed SIMs with one configured number, picks neither.
 	h := newHarness(t)
 	same := []config.Route{{ICCID: "89000000000000001111", Number: "+6591234567"}, {ICCID: "89000000000000002222", Number: "+6591234567"}}
-	if _, err := h.gw.routeByLabel(context.Background(), same, "+6591234567"); !errors.Is(err, errSharedName) {
+	if _, err := h.gw.routeByLabel(same, "+6591234567"); !errors.Is(err, errSharedName) {
 		t.Fatalf("err = %v", err)
 	}
 }

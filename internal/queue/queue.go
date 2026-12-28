@@ -55,7 +55,7 @@ type Delivery struct {
 }
 
 // Stats reports active notifications, pending/failed chunks, quarantined notices, and a logical byte budget.
-// Delivered counts acknowledged chunks; Forwarded counts released complete notifications.
+// Delivered counts acknowledged chunks; Forwarded counts complete notifications, which are forgotten.
 // Bytes includes raw strings, rendered chunks, recipient metadata, and conservative fixed overheads;
 // it measures active queue contents rather than the Go allocator's retained memory.
 type Stats struct {
@@ -86,7 +86,7 @@ type task struct {
 	nextAt time.Time
 }
 
-// Queue retains notifications until every chunk is acknowledged and the source owner confirms release.
+// Queue retains notifications until every chunk is acknowledged.
 // One sender calls Due; intake, acknowledgments, and inspection may run concurrently.
 type Queue struct {
 	mu            sync.Mutex
@@ -292,22 +292,38 @@ func (q *Queue) NextDue() time.Time {
 	return next
 }
 
-// Delivered acknowledges one pending chunk and allows its next chunk to advance.
-func (q *Queue) Delivered(id int64) error {
+// Delivered acknowledges one pending chunk and allows its next chunk to advance. With the last chunk of the last
+// recipient the notification is forgotten, and its source returned; otherwise that is empty.
+func (q *Queue) Delivered(id int64) (string, error) {
 	// Reject out-of-order acknowledgments and count each successful send once.
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	task := q.tasks[id]
 	if task == nil || task.state != pending {
-		return fmt.Errorf("acknowledge chunk %d: delivery is not pending", id)
+		return "", fmt.Errorf("acknowledge chunk %d: delivery is not pending", id)
 	}
 	if head(task.route) != task {
-		return fmt.Errorf("acknowledge chunk %d: earlier chunk is incomplete", id)
+		return "", fmt.Errorf("acknowledge chunk %d: earlier chunk is incomplete", id)
 	}
 	task.state = delivered
 	task.value.Attempts++
 	q.delivered++
-	return nil
+
+	// Free its place once everyone has all of it.
+	message := q.messages[task.value.MessageID]
+	if !complete(message) {
+		return "", nil
+	}
+	for _, route := range message.routes {
+		for _, task := range route.tasks {
+			delete(q.tasks, task.value.ID)
+		}
+	}
+	delete(q.sources, message.value.SourceKey)
+	delete(q.messages, message.id)
+	q.bytes -= message.bytes
+	q.forwarded++
+	return message.value.SourceKey, nil
 }
 
 // Retry records an unsuccessful attempt and postpones this pending chunk.
@@ -342,35 +358,6 @@ func (q *Queue) Fail(id int64) error {
 			sibling.state = failed
 		}
 	}
-	return nil
-}
-
-// Complete reports whether every chunk of an assigned active SMS has been acknowledged.
-func (q *Queue) Complete(id int64) bool {
-	// Inspect the same active state protected by delivery and release transitions.
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return complete(q.messages[id])
-}
-
-// Release forgets a complete SMS after the caller successfully deletes its modem copy.
-func (q *Queue) Release(id int64) error {
-	// Keep capacity charged until all recipients succeeded and the modem deletion is confirmed.
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	message := q.messages[id]
-	if !complete(message) {
-		return fmt.Errorf("release SMS %d: message is not complete", id)
-	}
-	for _, route := range message.routes {
-		for _, task := range route.tasks {
-			delete(q.tasks, task.value.ID)
-		}
-	}
-	delete(q.sources, message.value.SourceKey)
-	delete(q.messages, id)
-	q.bytes -= message.bytes
-	q.forwarded++
 	return nil
 }
 
