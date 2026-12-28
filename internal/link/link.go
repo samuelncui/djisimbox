@@ -1,9 +1,9 @@
 // Package link joins two ends of the program over a set of WebSocket connections that may be slow, stall or come
 // and go. Either end can call methods of the other, and both can carry the sound of calls.
 //
-// Which of the connections something travels on does not matter: calls and sound are numbered, and whatever comes
-// twice counts once. So each end sends on the connections that are best at the moment, sound on two of them at a
-// time, and there is no switching from one to another that would have to be agreed on.
+// Each end sends everything on all connections. Calls and sound are numbered, so the first copy to come counts and
+// the others do not. A connection that stalls does no harm as long as another does not stall at the same moment, and
+// there is no choice of a connection that could be wrong, or would have to be agreed on.
 package link
 
 import (
@@ -239,6 +239,15 @@ func (p *Peer) best(s *session) []*conn {
 	conns := make([]*conn, 0, len(usable))
 	for _, u := range usable {
 		conns = append(conns, u.c)
+	}
+	return conns
+}
+
+// send sends a message on every usable connection, and returns those, the best first.
+func (s *session) send(message []byte) []*conn {
+	conns := s.peer.best(s)
+	for _, c := range conns {
+		c.send(message)
 	}
 	return conns
 }

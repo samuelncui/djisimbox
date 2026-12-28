@@ -78,20 +78,18 @@ func (p *Peer) Call(ctx context.Context, method string, params, result any) erro
 	}
 	message = append([]byte{kindRequest}, message...)
 
-	// Send it, and again on the next connection when nobody takes it. Once it is taken, sending it again only
+	// Send it, and again when nobody takes it, because the connections may have died with it. Once it is taken, sending it again only
 	// fetches a result that got lost, so that is done less and less often.
 	taken, asked := c.taken, p.times.resend
 	for attempt := 0; ; attempt++ {
 		_, joined := p.current()
 		wait := p.times.resendMax
-		if conns := p.best(s); len(conns) > 0 {
+		if conns := s.send(message); len(conns) > 0 {
 			joined = nil
-			chosen := conns[attempt%len(conns)]
-			chosen.send(message)
 			wait = asked
 			if taken != nil {
-				trip := min(chosen.score(time.Now()), p.times.resendMax)
-				wait = min(max(p.times.resend, 2*trip)<<min(attempt/len(conns), 4), p.times.resendMax)
+				trip := min(conns[0].score(time.Now()), p.times.resendMax)
+				wait = min(max(p.times.resend, 2*trip)<<min(attempt, 4), p.times.resendMax)
 			}
 		}
 		timer := time.NewTimer(wait)
@@ -139,11 +137,7 @@ func finish(method string, r response, result any) error {
 
 // abandon tells the other end that nobody waits for a call any more.
 func (s *session) abandon(id uint64) {
-	for _, c := range s.peer.best(s) {
-		if c.send(binary.BigEndian.AppendUint64([]byte{kindCancel}, id)) {
-			return
-		}
-	}
+	s.send(binary.BigEndian.AppendUint64([]byte{kindCancel}, id))
 }
 
 func (s *session) taken(id uint64) {
@@ -222,16 +216,11 @@ func (s *session) run(ctx context.Context, r request, served *service) {
 		body, _ = json.Marshal(response{ID: r.ID, Error: &Error{Text: err.Error()}})
 	}
 
-	// Keep it for a caller who asks again, and send it on two connections, so that a stall of one does not matter.
+	// Keep it for a caller who asks again.
 	s.mu.Lock()
 	served.response, served.ended = append([]byte{kindResponse}, body...), time.Now()
 	s.mu.Unlock()
-	for i, c := range s.peer.best(s) {
-		if i == copies {
-			break
-		}
-		c.send(served.response)
-	}
+	s.send(served.response)
 }
 
 // forget drops the results that nobody asks for any more: all before the first call that still runs or has ended

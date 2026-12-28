@@ -580,27 +580,35 @@ func TestSoundSurvivesAStall(t *testing.T) {
 	}
 }
 
-func TestCopiesGoDifferentWays(t *testing.T) {
-	ready := func(number int, url string, delay time.Duration) *conn {
-		return &conn{number: number, url: url, ready: true, delay: delay}
+func TestSoundFromLongAgoIsLeftOut(t *testing.T) {
+	// A connection that was stuck for many seconds brings its copies of everything sent meanwhile.
+	e := newEnds(t)
+	e.client.times.busyPatience, e.server.times.busyPatience = 10*time.Second, 10*time.Second
+	way := newPath(t, e.address())
+	e.dial(2, way.url)
+	waitFor(t, "connections", func() bool { return usable(e.client) == 2 && usable(e.server) == 2 })
+	from, to := e.client.Stream(7), e.server.Stream(7)
+	defer from.Close()
+	defer to.Close()
+	stuck := way.all()[1]
+	stuck.stalled.Store(true)
+	const count = 600
+	go say(from, count, 500*time.Microsecond)
+	last := -1
+	for received := 0; received < count; received++ {
+		select {
+		case p := <-to.Receive():
+			last = int(p.Sequence)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%d of %d packets", received, count)
+		}
 	}
-	ms := time.Millisecond
-	for name, test := range map[string]struct {
-		conns []*conn
-		want  []int
-	}{
-		"one":              {[]*conn{ready(1, "a", ms)}, []int{1}},
-		"another way":      {[]*conn{ready(1, "a", 80*ms), ready(2, "a", 81*ms), ready(3, "b", 120*ms)}, []int{1, 3}},
-		"a far worse way":  {[]*conn{ready(1, "a", 80*ms), ready(2, "a", 81*ms), ready(3, "b", 300*ms)}, []int{1, 2}},
-		"only the one way": {[]*conn{ready(1, "a", 80*ms), ready(2, "a", 81*ms), ready(3, "a", 82*ms)}, []int{1, 2}},
-	} {
-		var got []int
-		for _, c := range spread(test.conns) {
-			got = append(got, c.number)
-		}
-		if len(got) != len(test.want) || got[0] != test.want[0] || got[len(got)-1] != test.want[len(test.want)-1] {
-			t.Errorf("%s: %v, want %v", name, got, test.want)
-		}
+	stuck.stalled.Store(false)
+
+	// None of them is taken for new sound, which would throw the playback back to it.
+	waitFor(t, "the old copies", func() bool { return to.Stats().Repeated+to.Stats().Received >= 2*count })
+	if stats := to.Stats(); last != count-1 || len(to.Receive()) != 0 || stats.Received != count {
+		t.Errorf("last %d, %d more packets, stats %+v", last, len(to.Receive()), stats)
 	}
 }
 

@@ -7,10 +7,6 @@ import (
 	"github.com/samuelncui/djisimbox/internal/jitter"
 )
 
-// copies is on how many connections sound and results are sent. The first copy to come counts, so a connection
-// that stalls does no harm as long as another does not stall at the same moment.
-const copies = 2
-
 // Stream is the sound of one call, both ways.
 type Stream struct {
 	session *session
@@ -19,14 +15,16 @@ type Stream struct {
 
 	mu     sync.Mutex
 	number uint16
-	// seen holds the last numbers that came, each at its place modulo the size, plus one.
-	seen  [256]uint32
-	stats StreamStats
+	// seen holds the last numbers that came, each at its place modulo the size, plus one, and newest is the
+	// highest of them. Whatever is too old to have a place was played or given up long ago.
+	seen   [256]uint32
+	newest uint16
+	stats  StreamStats
 }
 
 // StreamStats tells how the connections carried a stream.
 type StreamStats struct {
-	// Received packets came for the first time, and Repeated came again on another connection.
+	// Received packets came for the first time, and Repeated came again on another connection, or far too late.
 	Received, Repeated int64
 	// First counts for each connection how many packets it brought before any other.
 	First map[int]int64
@@ -59,24 +57,7 @@ func (s *Stream) Send(opus []byte) {
 	message = binary.BigEndian.AppendUint16(message, s.number)
 	s.number++
 	s.mu.Unlock()
-	message = append(message, opus...)
-	for _, c := range spread(s.session.peer.best(s.session)) {
-		c.send(message)
-	}
-}
-
-// spread picks the connections for the copies out of those given, the best first. The second goes another way than
-// the first when there is one that is not much worse, because ways tend to fail as a whole.
-func spread(conns []*conn) []*conn {
-	if len(conns) <= copies {
-		return conns
-	}
-	for _, c := range conns[1:] {
-		if c.url != conns[0].url && c.recent() < 2*conns[1].recent() {
-			return []*conn{conns[0], c}
-		}
-	}
-	return conns[:copies]
+	s.session.send(append(message, opus...))
 }
 
 // Close ends the stream at this end.
@@ -111,11 +92,15 @@ func (s *session) sound(c *conn, id uint32, number uint16, opus []byte) {
 
 	stream.mu.Lock()
 	place := &stream.seen[number%uint16(len(stream.seen))]
-	repeated := *place == uint32(number)+1
-	*place = uint32(number) + 1
+	ahead := int16(number - stream.newest)
+	repeated := *place == uint32(number)+1 || stream.stats.Received > 0 && int(ahead) <= -len(stream.seen)
 	if repeated {
 		stream.stats.Repeated++
 	} else {
+		*place = uint32(number) + 1
+		if stream.stats.Received == 0 || ahead > 0 {
+			stream.newest = number
+		}
 		stream.stats.Received++
 		stream.stats.First[c.number]++
 	}
