@@ -67,7 +67,7 @@ sudo -u djisimbox /usr/local/bin/djisimbox status
 sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 ```
 
-正常投递后，`queue.Messages` 应回到 `0`。从状态和日志检查模块、配置、网络或投递错误；查看实时日志时，在 `journalctl` 命令中加 `-f`。日志重启后可能消失，排错前先保存；公开前去掉 SIM 编号和消息等私人信息。
+正常投递后，`queue.Messages` 应回到 `0`。从状态和日志检查模块、配置、网络或投递错误；查看实时日志时，在 `journalctl` 命令中加 `-f`。日志重启后可能消失，排错前先保存；公开前去掉 SIM 编号、消息和通话内容等私人信息。
 
 ## 没有收到通知
 

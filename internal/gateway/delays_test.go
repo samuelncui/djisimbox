@@ -178,7 +178,7 @@ func TestTheDurationLeavesOutTheCleanup(t *testing.T) {
 	peer := newFakePeer(t)
 	close(peer.done)
 	hangUp := func() { time.Sleep(200 * time.Millisecond) }
-	if _, duration, _ := h.gw.bridge(context.Background(), h.audio.line, peer, callPath, hangUp); duration >= 200*time.Millisecond {
+	if _, duration, _ := h.gw.bridge(context.Background(), h.audio.line, new(voice.Leveler), peer, callPath, hangUp); duration >= 200*time.Millisecond {
 		t.Fatalf("a call that ended at once lasted %v", duration)
 	}
 }

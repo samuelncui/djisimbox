@@ -509,7 +509,7 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	}
 	g.log.Info("outgoing call connected", "modem", device.Path, "sound_card", path.Card)
 	defer g.keypad(ctx, g.activeUser(), record.Label, number)()
-	reason, duration, stats := g.bridge(ctx, line, peer, callPath, end)
+	reason, duration, stats := g.bridge(ctx, line, new(voice.Leveler), peer, callPath, end)
 	record.Duration, record.Outcome = duration, telegram.Answered
 	g.report(device.Path, reason, duration, stats)
 }
@@ -633,7 +633,7 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 	// Carry the conversation.
 	g.contacted(g.activeUser(), call.Sender)
 	defer g.keypad(ctx, g.activeUser(), label, call.Sender)()
-	reason, duration, stats := g.bridge(ctx, line, peer, call.Path, end)
+	reason, duration, stats := g.bridge(ctx, line, new(voice.Leveler), peer, call.Path, end)
 	g.report(call.Modem, reason, duration, stats)
 	return duration, telegram.Answered
 }

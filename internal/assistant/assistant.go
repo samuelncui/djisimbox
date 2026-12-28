@@ -30,8 +30,9 @@ const (
 	writeTimeout = 5 * time.Second
 	// maxMessage bounds a message from the model, which holds up to a few seconds of sound.
 	maxMessage = 8 << 20
-	// silenceMS is the pause after which the caller's turn is over.
-	silenceMS = 500
+	// silenceMS is the pause after which the caller's turn is over. People pause for half a second and more within
+	// a sentence, and the model then talks over them; at this length most of it is over before the answer comes.
+	silenceMS = 800
 )
 
 // Events of a Talk.

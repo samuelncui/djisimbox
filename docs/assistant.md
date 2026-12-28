@@ -65,6 +65,7 @@ You can listen to the voices in AI Studio, or list them with the `voices` endpoi
 ## Cost and privacy
 
 - The sound of every call to the SIM goes to Google while the AI is on it, and so do the rules. That stops while your Telegram rings and once you have answered; if you do not answer, it goes on while the caller leaves a message. How Google may use them depends on whether your use of the API is paid or free; see the [terms](https://ai.google.dev/gemini-api/terms).
+- What was said and the summary are not only sent to you but also logged, in the line `assistant conversation`, to see what the AI misheard. The log is kept in the memory of the box only, and is gone after the box restarts.
 - Google charges by use; see `gemini-live-1` in the [prices](https://ai.google.dev/gemini-api/docs/pricing). Every turn is charged for the whole conversation so far and the rules, so each minute costs more than the one before. The log line `assistant finished` has the tokens each call used.
 - In some places callers must be told that a call is recorded, or that they are talking to an AI. If so, put that into the greeting in your rules.
 

@@ -67,7 +67,7 @@ sudo -u djisimbox /usr/local/bin/djisimbox status
 sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 ```
 
-After successful delivery, `queue.Messages` should return to `0`. Check status and logs for modem, configuration, network, or delivery errors. For live logs, add `-f` to the `journalctl` command. Logs may disappear after a reboot; save them before troubleshooting and remove SIM IDs and messages before sharing them publicly.
+After successful delivery, `queue.Messages` should return to `0`. Check status and logs for modem, configuration, network, or delivery errors. For live logs, add `-f` to the `journalctl` command. Logs may disappear after a reboot; save them before troubleshooting and remove SIM IDs, messages and what was said in calls before sharing them publicly.
 
 ## No notifications
 

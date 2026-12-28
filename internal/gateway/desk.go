@@ -102,13 +102,15 @@ func (g *Gateway) assisted(ctx context.Context, ring Ring, path voice.Path, talk
 	peer, reason := d.run(ctx)
 	talk.Close()
 	usage, err := talk.Result()
+	heard := d.level.Levels()
 	if err != nil {
 		g.log.Warn("assistant failed during the call", "modem", call.Modem, "error", err)
 	}
 	g.log.Info("assistant finished", "modem", call.Modem, "reason", reason, "seconds", int64(time.Since(start)/time.Second),
-		"transferred", peer != nil, "sim_loudest", d.loudest.Load(), "answers", d.answers,
+		"transferred", peer != nil, "sim_loudest", heard.Loudest, "sim_noise", heard.Noise, "sim_gain", heard.Gain, "answers", d.answers,
 		"answer_ms", (d.waited / time.Duration(max(d.answers, 1))).Milliseconds(), "interrupted", d.interrupted, "cut_off", d.cutOff, "text_in", usage.TextIn, "audio_in", usage.AudioIn,
 		"text_out", usage.TextOut, "audio_out", usage.AudioOut)
+	g.log.Info("assistant conversation", "modem", call.Modem, "summary", d.summary, "said", d.transcript())
 
 	// Without the user, both sides are hung up first and the line is closed meanwhile, which can take seconds.
 	if peer == nil {
@@ -133,12 +135,12 @@ func (g *Gateway) assisted(ctx context.Context, ring Ring, path voice.Path, talk
 	// The user takes over; what was said so far is in the notice of the transfer.
 	g.contacted(ring.User, call.Sender)
 	defer g.keypad(ctx, ring.User, ring.Label, call.Sender)()
-	reason, duration, stats := g.bridge(ctx, line, peer, call.Path, end)
+	reason, duration, stats := g.bridge(ctx, line, &d.level, peer, call.Path, end)
 	g.report(call.Modem, reason, duration, stats)
 	record.Outcome, record.Duration = telegram.Answered, duration
 }
 
-// desk is one call the assistant answers. Its fields belong to run, except the atomic ones, which listen uses too.
+// desk is one call the assistant answers. Its fields belong to run, except deaf and level, which listen uses too.
 type desk struct {
 	g    *Gateway
 	ring Ring
@@ -195,10 +197,9 @@ type desk struct {
 	answers int
 	waited  time.Duration
 
-	// deaf keeps the caller's sound from the assistant, and loudest is the level of the loudest frame of it: a
-	// call in which nobody was heard shows by it whether there was any sound.
-	deaf    atomic.Bool
-	loudest atomic.Int64
+	// deaf keeps the caller's sound from the assistant, and level evens it out, also for the user later on.
+	deaf  atomic.Bool
+	level voice.Leveler
 }
 
 // answer is how ringing the user ended.
@@ -295,14 +296,8 @@ func (d *desk) listen(ctx context.Context) error {
 		if err := d.line.Read(frame); err != nil {
 			return err
 		}
-		sum := 0.0
-		for _, s := range frame {
-			sum += float64(s) * float64(s)
-		}
-		if level := int64(rms(sum, int64(len(frame)))); level > d.loudest.Load() {
-			d.loudest.Store(level)
-		}
 		if !d.deaf.Load() {
+			d.level.Apply(frame) // Not while the ringback tone plays, whose echo would pass for a caller.
 			_ = d.talk.Hear(frame)
 		}
 	}
@@ -440,6 +435,19 @@ func (d *desk) say(byAssistant bool, text string) {
 		return
 	}
 	d.conversation = append(d.conversation, telegram.Line{Assistant: byAssistant, Text: text})
+}
+
+// transcript is the conversation for the log, which stays in the memory of the box.
+func (d *desk) transcript() []string {
+	said := make([]string, 0, len(d.conversation))
+	for _, line := range d.conversation {
+		speaker := "caller: "
+		if line.Assistant {
+			speaker = "AI: "
+		}
+		said = append(said, speaker+line.Text)
+	}
+	return said
 }
 
 // transfer rings the user and shows them what the call is about. The assistant hears nothing meanwhile: it has

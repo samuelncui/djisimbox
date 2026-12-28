@@ -31,6 +31,8 @@ type audioStats struct {
 	simSamples int64
 	simSquares float64
 	sendErrors int64
+	// sim is how loud that was, and by how much it was amplified; it includes what the assistant heard before.
+	sim voice.Levels
 	// Telegram to SIM: what the recipient said, as played to the far end.
 	tgPackets    int64
 	tgBadPackets int64
@@ -60,7 +62,8 @@ func rms(squares float64, samples int64) int {
 
 func (s *audioStats) attrs() []any {
 	return []any{
-		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples), "telegram_send_errors", s.sendErrors,
+		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples),
+		"sim_loudest", s.sim.Loudest, "sim_noise", s.sim.Noise, "sim_gain", s.sim.Gain, "telegram_send_errors", s.sendErrors,
 		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
 		"telegram_rms", rms(s.tgSquares, s.tgSamples), "telegram_dropped_ms", s.tgDropped * 1000 / voice.SampleRate,
 		"telegram_lost_packets", s.tgLost, "telegram_late_packets", s.tgLate,
@@ -92,10 +95,10 @@ func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Du
 // the line fails or ctx ends; it then calls end to hang up both calls and closes the
 // line. It returns why the conversation stopped and how long it lasted.
 //
-// Uplink: the far end of the SIM call, 20 ms PCM frames, Opus-encoded at 8 kHz.
+// Uplink: the far end of the SIM call, 20 ms PCM frames, brought to an even level and Opus-encoded at 8 kHz.
 // Downlink: Opus from Telegram decoded to 8 kHz, queued briefly and played to the far
 // end one frame every 20 ms, so the sound card's buffer never builds up latency.
-func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.ObjectPath,
+func (g *Gateway) bridge(ctx context.Context, line Line, level *voice.Leveler, peer Peer, call dbus.ObjectPath,
 	end func()) (string, time.Duration, audioStats) {
 	// Move audio both ways and watch both calls, each on its own goroutine.
 	ctx, cancel := context.WithCancel(ctx)
@@ -106,7 +109,7 @@ func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.Ob
 	var workers sync.WaitGroup
 
 	workers.Go(func() {
-		stopped <- uplink(line, peer, &stats)
+		stopped <- uplink(line, level, peer, &stats)
 	})
 	workers.Go(func() {
 		stopped <- downlink(ctx, line, peer, &stats)
@@ -148,10 +151,11 @@ func (g *Gateway) bridge(ctx context.Context, line Line, peer Peer, call dbus.Ob
 		g.log.Warn("call audio stream failed", "error", err)
 	}
 	workers.Wait()
+	stats.sim = level.Levels()
 	return reason, duration, stats
 }
 
-func uplink(line Line, peer Peer, stats *audioStats) string {
+func uplink(line Line, level *voice.Leveler, peer Peer, stats *audioStats) string {
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
 	if err != nil {
 		return fmt.Sprintf("Opus encoder: %v", err)
@@ -167,6 +171,7 @@ func uplink(line Line, peer Peer, stats *audioStats) string {
 			stats.simSquares += float64(s) * float64(s)
 		}
 		stats.simSamples += int64(len(frame))
+		level.Apply(frame)
 		n, err := enc.Encode(frame, packet)
 		if err != nil {
 			return fmt.Sprintf("Opus encode: %v", err)

@@ -200,8 +200,8 @@ func TestAssistantAnswersAndHangsUp(t *testing.T) {
 		strings.Contains(h.logs.String(), "answer_ms=0 ") || strings.Contains(h.logs.String(), "sim_loudest=0 ") {
 		t.Errorf("rules %q, logs %s", h.helper.rules, h.logs.String())
 	}
-	if strings.Contains(h.logs.String(), "loan") {
-		t.Error("the conversation is in the log")
+	if !strings.Contains(h.logs.String(), `summary="Loan offer, turned down" said="[AI: Hello? caller: We have a loan for you. AI: No, thank you. Goodbye.]"`) {
+		t.Errorf("the log lacks the conversation:\n%s", h.logs.String())
 	}
 	if len(h.tg.rang) != 0 {
 		t.Error("the user was rung")

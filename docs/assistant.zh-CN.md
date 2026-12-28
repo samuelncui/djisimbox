@@ -65,6 +65,7 @@ assistant:
 ## 费用和隐私
 
 - 打到这张卡的每一通电话，AI 在接的时候，声音都会发给 Google 处理，规则的内容也会。Telegram 呼叫你的期间和你接起之后不发；你没接时，对方留言的部分会继续发。Google 怎么使用这些数据，取决于你用的是付费还是免费的接口，见[服务条款](https://ai.google.dev/gemini-api/terms)。
+- 对话的文字和总结除了发给你，也写进日志的 `assistant conversation` 一行，方便查 AI 听错了什么。日志只在板子的内存里，重启就没有了。
 - 按用量收费，[价格](https://ai.google.dev/gemini-api/docs/pricing)见 `gemini-live-1`。每说一轮，前面的整段对话和规则都会重新计费，所以聊得越久，每分钟越贵。每通电话的用量在日志的 `assistant finished` 一行。
 - 有些地方要求事先告诉对方通话会被记录，或者对方正在和 AI 说话。需要时把这句话写进规则的开场白。
 
