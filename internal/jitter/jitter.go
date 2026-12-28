@@ -1,4 +1,6 @@
-package gateway
+// Package jitter turns the Opus packets of a call, which come at uneven times, or late, or not at all, into
+// sound at an even pace with as little delay as they allow.
+package jitter
 
 import (
 	"math"
@@ -10,7 +12,9 @@ import (
 )
 
 const (
-	// playoutMax bounds the Telegram audio waiting for the sound card. A burst beyond
+	// frameTime is one frame of voice.FrameSamples.
+	frameTime = 20 * time.Millisecond
+	// playoutMax bounds the audio waiting to be played. A burst beyond
 	// it, such as the audio queued while the far end was ringing or after a network
 	// stall, is cut back to playoutTrim by dropping the oldest samples.
 	playoutMax  = voice.SampleRate * 240 / 1000
@@ -27,14 +31,30 @@ const (
 	gapMax  = 3000
 )
 
-// Packet is one Opus packet of a Telegram call with its RTP sequence number.
+// Packet is one Opus packet of a call with its RTP sequence number.
 type Packet struct {
 	Sequence uint16
 	Opus     []byte
 }
 
-// receiver decodes the packets of a Telegram call into the playout queue.
-type receiver struct {
+// Stats counts what came and what had to be done about it; sizes are in samples.
+type Stats struct {
+	// Packets came in all, Bad of them damaged and Late of them after their place was filled; Lost never came.
+	Packets, Bad, Late, Lost int64
+	// Samples were decoded, and Squares adds up their squares.
+	Samples int64
+	Squares float64
+	// Dropped was too much to keep, Concealed was made up for lost packets, and Shortened are pauses left out
+	// to catch up after jitter.
+	Dropped, Concealed, Shortened int64
+	// Queued adds up what was waiting at each of the frames played.
+	Queued, Frames int64
+}
+
+// Receiver decodes the packets of a call into a playout queue. Its methods belong to one goroutine.
+type Receiver struct {
+	Stats Stats
+
 	dec   *opus.Decoder
 	queue playout
 	pcm   []int16
@@ -43,47 +63,48 @@ type receiver struct {
 	last int
 }
 
-func newReceiver() (*receiver, error) {
+// NewReceiver makes a receiver for one call.
+func NewReceiver() (*Receiver, error) {
 	dec, err := opus.NewDecoder(voice.SampleRate, 1)
 	if err != nil {
 		return nil, err
 	}
-	return &receiver{dec: dec, pcm: make([]int16, voice.SampleRate*120/1000)}, nil // The longest Opus packet, 120 ms.
+	return &Receiver{dec: dec, pcm: make([]int16, voice.SampleRate*120/1000)}, nil // The longest Opus packet, 120 ms.
 }
 
-// take queues one packet, after sound made up for those lost before it.
-func (r *receiver) take(p Packet, stats *audioStats) {
+// Take queues one packet, after sound made up for those lost before it.
+func (r *Receiver) Take(p Packet) {
 	// Leave out what comes too late: its place is already filled.
-	stats.tgPackets++
+	r.Stats.Packets++
 	ahead := int(int16(p.Sequence - r.next))
 	if r.last > 0 && ahead < 0 && ahead >= -lateMax {
-		stats.tgLate++
+		r.Stats.Late++
 		return
 	}
 	if r.last > 0 && ahead > 0 && ahead <= gapMax {
-		stats.tgLost += int64(ahead)
-		r.conceal(ahead, p.Opus, stats)
+		r.Stats.Lost += int64(ahead)
+		r.conceal(ahead, p.Opus)
 	}
 	r.next = p.Sequence + 1
 
 	// A damaged packet is skipped; the next one resynchronizes.
 	n, err := r.dec.Decode(p.Opus, r.pcm)
 	if err != nil || n <= 0 {
-		stats.tgBadPackets++
+		r.Stats.Bad++
 		return
 	}
 	r.last = n
 	for _, s := range r.pcm[:n] {
-		stats.tgSquares += float64(s) * float64(s)
+		r.Stats.Squares += float64(s) * float64(s)
 	}
-	stats.tgSamples += int64(n)
-	stats.tgDropped += int64(r.queue.push(r.pcm[:n]))
+	r.Stats.Samples += int64(n)
+	r.Stats.Dropped += int64(r.queue.push(r.pcm[:n]))
 }
 
 // conceal makes up sound for lost packets, the last of them from what the next packet repeats of it, if it
 // does. It fills only the end of a long gap, and only what was not already played as silence: more would make
 // the call lag.
-func (r *receiver) conceal(lost int, next []byte, stats *audioStats) {
+func (r *Receiver) conceal(lost int, next []byte) {
 	fill := min(lost*r.last-r.queue.starved, concealMax)
 	for chunk := (fill + r.last - 1) / r.last; chunk > 0; chunk-- {
 		decode, packet := r.dec.Decode, []byte(nil)
@@ -95,12 +116,19 @@ func (r *receiver) conceal(lost int, next []byte, stats *audioStats) {
 			return
 		}
 		keep := min(n, fill-(chunk-1)*r.last)
-		stats.tgConcealed += int64(keep)
-		stats.tgDropped += int64(r.queue.push(r.pcm[n-keep : n]))
+		r.Stats.Concealed += int64(keep)
+		r.Stats.Dropped += int64(r.queue.push(r.pcm[n-keep : n]))
 	}
 }
 
-// playout is the decoded Telegram audio waiting for the sound card. How much waits is how far the call lags,
+// Next fills frame with the sound to play now, or silence.
+func (r *Receiver) Next(frame []int16) {
+	r.Stats.Queued += int64(len(r.queue.queue))
+	r.Stats.Frames++
+	r.Stats.Shortened += int64(r.queue.pop(frame))
+}
+
+// playout is the decoded audio waiting to be played. How much waits is how far the call lags,
 // and also what a late packet can be bridged with. The queue grows by itself when packets come late, because
 // the silence played meanwhile pushes everything after it back; it shrinks in pauses of speech, once it has
 // not needed that much for a while.

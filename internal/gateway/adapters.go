@@ -12,6 +12,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/samuelncui/djisimbox/internal/assistant"
+	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
@@ -108,7 +109,7 @@ type peer struct {
 	conn      *tgcalls.Conn
 	connected chan struct{}
 	done      chan struct{}
-	incoming  chan Packet
+	incoming  chan jitter.Packet
 	packet    rtp.Packet
 	// end discards this call, ended tells why the other side ended it, and timeout
 	// bounds media setup.
@@ -120,7 +121,7 @@ type peer struct {
 func newPeer(conn *tgcalls.Conn) *peer {
 	p := &peer{conn: conn, connected: make(chan struct{}), done: make(chan struct{}),
 		end: conn.Discard, ended: conn.PeerDiscarded, timeout: connectTimeout,
-		incoming: make(chan Packet, 64),
+		incoming: make(chan jitter.Packet, 64),
 		packet:   rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 111, SSRC: conn.AudioSSRC()}}}
 	var connectOnce, doneOnce sync.Once
 	// The Conn calls OnTrack while still setting up the call, so read on another goroutine.
@@ -141,7 +142,7 @@ func (p *peer) read(remote *webrtc.TrackRemote) {
 			return
 		}
 		select {
-		case p.incoming <- Packet{Sequence: packet.SequenceNumber, Opus: packet.Payload}:
+		case p.incoming <- jitter.Packet{Sequence: packet.SequenceNumber, Opus: packet.Payload}:
 		default: // A stalled consumer loses audio rather than memory.
 		}
 	}
@@ -156,8 +157,8 @@ func (p *peer) Send(opus []byte) error {
 	return err
 }
 
-func (p *peer) Receive() <-chan Packet { return p.incoming }
-func (p *peer) Done() <-chan struct{}  { return p.done }
+func (p *peer) Receive() <-chan jitter.Packet { return p.incoming }
+func (p *peer) Done() <-chan struct{}         { return p.done }
 
 func (p *peer) Route() (string, time.Duration, bool) { return p.conn.Route() }
 

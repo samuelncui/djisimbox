@@ -16,6 +16,7 @@ import (
 	"github.com/tphakala/go-opus/opus"
 
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
@@ -246,12 +247,12 @@ func (t *fakeTelegram) records() []string {
 type fakePeer struct {
 	mu       sync.Mutex
 	got      [][]byte
-	incoming chan Packet
+	incoming chan jitter.Packet
 	done     chan struct{}
 }
 
 func newFakePeer(t *testing.T) *fakePeer {
-	p := &fakePeer{incoming: make(chan Packet, 100), done: make(chan struct{})}
+	p := &fakePeer{incoming: make(chan jitter.Packet, 100), done: make(chan struct{})}
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: 48000, Channels: 1, Bitrate: 32000})
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +267,7 @@ func newFakePeer(t *testing.T) *fakePeer {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.incoming <- Packet{Sequence: uint16(i), Opus: append([]byte(nil), packet[:n]...)}
+		p.incoming <- jitter.Packet{Sequence: uint16(i), Opus: append([]byte(nil), packet[:n]...)}
 	}
 	return p
 }
@@ -278,8 +279,8 @@ func (p *fakePeer) Send(opus []byte) error {
 	return nil
 }
 
-func (p *fakePeer) Receive() <-chan Packet { return p.incoming }
-func (p *fakePeer) Done() <-chan struct{}  { return p.done }
+func (p *fakePeer) Receive() <-chan jitter.Packet { return p.incoming }
+func (p *fakePeer) Done() <-chan struct{}         { return p.done }
 
 func (p *fakePeer) Route() (string, time.Duration, bool) {
 	return "host/host", 3 * time.Millisecond, true
@@ -436,40 +437,10 @@ func TestAnsweredCallBridgesAudioBothWays(t *testing.T) {
 	}
 }
 
-func TestPlayoutBoundsLatency(t *testing.T) {
-	var q playout
-	packet := make([]int16, 480) // 60 ms
-	for i := range packet {
-		packet[i] = int16(i + 1)
-	}
-	// Up to playoutMax queues without loss.
-	for range 4 {
-		if dropped := q.push(packet); dropped != 0 {
-			t.Fatalf("dropped %d samples within the bound", dropped)
-		}
-	}
-	// One more packet goes past it: the oldest audio goes, down to playoutTrim.
-	if dropped := q.push(packet); dropped != 5*480-playoutTrim || len(q.queue) != playoutTrim {
-		t.Fatalf("dropped %d, queued %d", dropped, len(q.queue))
-	}
-	// The newest audio is kept, in order.
-	frame := make([]int16, voice.FrameSamples)
-	q.pop(frame)
-	if frame[0] != packet[0] || frame[len(frame)-1] != packet[len(frame)-1] {
-		t.Fatalf("frame starts %d, ends %d", frame[0], frame[len(frame)-1])
-	}
-	// Running dry pads with silence.
-	q.queue = q.queue[:10]
-	q.pop(frame)
-	if frame[9] == 0 || frame[10] != 0 || frame[len(frame)-1] != 0 || len(q.queue) != 0 {
-		t.Fatalf("frame %v, queued %d", frame[8:12], len(q.queue))
-	}
-}
-
 func TestReportWarnsAboutSilence(t *testing.T) {
 	h := newHarness(t)
 	speech := audioStats{simFrames: 250, simSamples: 40000, simSquares: 40000 * 1000 * 1000,
-		tgPackets: 250, tgSamples: 40000, tgSquares: 40000 * 1000 * 1000}
+		tg: jitter.Stats{Packets: 250, Samples: 40000, Squares: 40000 * 1000 * 1000}}
 	h.gw.report(modemPath, "SIM call ended", 5*time.Second, speech)
 	if strings.Contains(h.logs.String(), "level=WARN") {
 		t.Fatalf("speech reported as silence:\n%s", h.logs.String())
@@ -477,7 +448,7 @@ func TestReportWarnsAboutSilence(t *testing.T) {
 
 	h.logs.Reset()
 	silent := speech
-	silent.simSquares, silent.tgPackets = 0, 0
+	silent.simSquares, silent.tg.Packets = 0, 0
 	h.gw.report(modemPath, "SIM call ended", 5*time.Second, silent)
 	for _, want := range []string{"no audio from the SIM call", "no audio from the Telegram call"} {
 		if !strings.Contains(h.logs.String(), want) {

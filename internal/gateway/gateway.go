@@ -20,6 +20,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
@@ -69,7 +70,7 @@ type Chat interface {
 // Peer is a connected Telegram call carrying Opus audio.
 type Peer interface {
 	Send(opus []byte) error
-	Receive() <-chan Packet
+	Receive() <-chan jitter.Packet
 	// Done is closed when the call ends on the Telegram side.
 	Done() <-chan struct{}
 	// Route reports the media's network path and round-trip time once connected.

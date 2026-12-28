@@ -1,4 +1,4 @@
-package gateway
+package jitter
 
 import (
 	"math"
@@ -13,8 +13,7 @@ import (
 // network plays a simulated call to a receiver: one 20 ms packet of speech per frame, 0.8 s of sound and
 // 0.4 s of pause in turn, that arrives when delay says, or not at all when that is negative.
 type network struct {
-	receiver *receiver
-	stats    audioStats
+	receiver *Receiver
 	// lag is the queue in milliseconds after each frame, silent whether the frame was sound that was missing.
 	lag    []int
 	silent []bool
@@ -24,11 +23,11 @@ type network struct {
 
 func (n *network) run(t *testing.T, length time.Duration, delay func(at time.Duration) time.Duration) {
 	t.Helper()
-	receiver, err := newReceiver()
+	receiver, err := NewReceiver()
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
+	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: 24000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,13 +53,13 @@ func (n *network) run(t *testing.T, length time.Duration, delay func(at time.Dur
 
 		// Take what has arrived and play one frame.
 		for _, packet := range arriving[i] {
-			receiver.take(packet, &n.stats)
+			receiver.Take(packet)
 		}
 		starved, waiting := receiver.queue.starved, receiver.queue.queue
 		sound := len(waiting) >= len(pcm) && maxAbs(waiting[:len(pcm)]) > 4000
-		left := receiver.queue.pop(pcm)
-		n.stats.tgShortened += int64(left)
-		if left > 0 && sound {
+		shortened := receiver.Stats.Shortened
+		receiver.Next(pcm)
+		if receiver.Stats.Shortened > shortened && sound {
 			n.cut++
 		}
 		n.lag = append(n.lag, len(receiver.queue.queue)*1000/voice.SampleRate)
@@ -100,7 +99,7 @@ func TestLagFromJitterGoesAwayInPauses(t *testing.T) {
 	if want := 24 * 50 * 40 / 60; call.loud < want-3 || call.cut != 0 {
 		t.Errorf("%d frames of sound played, %d left out, %d sent", call.loud, call.cut, want)
 	}
-	if shortened := call.stats.tgShortened * 1000 / voice.SampleRate; shortened < 100 || shortened > 180 {
+	if shortened := call.receiver.Stats.Shortened * 1000 / voice.SampleRate; shortened < 100 || shortened > 180 {
 		t.Errorf("shortened by %d ms", shortened)
 	}
 }
@@ -133,10 +132,10 @@ func TestLostPacketsAreConcealed(t *testing.T) {
 		}
 		return 0
 	})
-	if call.stats.tgLost < 48 || call.stats.tgLost > 50 || call.stats.tgLate != 0 {
-		t.Fatalf("lost %d, late %d", call.stats.tgLost, call.stats.tgLate)
+	if call.receiver.Stats.Lost < 48 || call.receiver.Stats.Lost > 50 || call.receiver.Stats.Late != 0 {
+		t.Fatalf("lost %d, late %d", call.receiver.Stats.Lost, call.receiver.Stats.Late)
 	}
-	if concealed, lost := call.stats.tgConcealed/voice.FrameSamples, call.stats.tgLost; concealed != lost {
+	if concealed, lost := call.receiver.Stats.Concealed/voice.FrameSamples, call.receiver.Stats.Lost; concealed != lost {
 		t.Errorf("concealed %d of %d lost frames", concealed, lost)
 	}
 	if want := 10 * 50 * 40 / 60; call.loud < want-20 {
@@ -153,17 +152,17 @@ func TestConcealmentAddsNoLag(t *testing.T) {
 		}
 		return 0
 	})
-	if lag := call.average(9*time.Second, 10*time.Second); lag > 0 || call.stats.tgConcealed != 0 {
-		t.Fatalf("lag %d ms, concealed %d samples", lag, call.stats.tgConcealed)
+	if lag := call.average(9*time.Second, 10*time.Second); lag > 0 || call.receiver.Stats.Concealed != 0 {
+		t.Fatalf("lag %d ms, concealed %d samples", lag, call.receiver.Stats.Concealed)
 	}
 }
 
 func TestPacketNumbers(t *testing.T) {
-	receiver, err := newReceiver()
+	receiver, err := NewReceiver()
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
+	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: 24000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +172,6 @@ func TestPacketNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var stats audioStats
 	// Each number, with how many packets count as lost and late up to and including it.
 	for _, step := range []struct {
 		sequence   uint16
@@ -184,9 +182,48 @@ func TestPacketNumbers(t *testing.T) {
 		{40000, 1, 2}, {40001, 1, 2}, // A new count loses nothing.
 		{39000, 1, 2}, {39001, 1, 2},
 	} {
-		receiver.take(Packet{Sequence: step.sequence, Opus: buffer[:size]}, &stats)
-		if stats.tgLost != step.lost || stats.tgLate != step.late {
-			t.Fatalf("packet %d: lost %d, late %d", step.sequence, stats.tgLost, stats.tgLate)
+		receiver.Take(Packet{Sequence: step.sequence, Opus: buffer[:size]})
+		stats := receiver.Stats
+		if stats.Lost != step.lost || stats.Late != step.late {
+			t.Fatalf("packet %d: lost %d, late %d", step.sequence, stats.Lost, stats.Late)
 		}
 	}
+}
+
+func TestPlayoutBoundsLatency(t *testing.T) {
+	var q playout
+	packet := make([]int16, 480) // 60 ms
+	for i := range packet {
+		packet[i] = int16(i + 1)
+	}
+	// Up to playoutMax queues without loss.
+	for range 4 {
+		if dropped := q.push(packet); dropped != 0 {
+			t.Fatalf("dropped %d samples within the bound", dropped)
+		}
+	}
+	// One more packet goes past it: the oldest audio goes, down to playoutTrim.
+	if dropped := q.push(packet); dropped != 5*480-playoutTrim || len(q.queue) != playoutTrim {
+		t.Fatalf("dropped %d, queued %d", dropped, len(q.queue))
+	}
+	// The newest audio is kept, in order.
+	frame := make([]int16, voice.FrameSamples)
+	q.pop(frame)
+	if frame[0] != packet[0] || frame[len(frame)-1] != packet[len(frame)-1] {
+		t.Fatalf("frame starts %d, ends %d", frame[0], frame[len(frame)-1])
+	}
+	// Running dry pads with silence.
+	q.queue = q.queue[:10]
+	q.pop(frame)
+	if frame[9] == 0 || frame[10] != 0 || frame[len(frame)-1] != 0 || len(q.queue) != 0 {
+		t.Fatalf("frame %v, queued %d", frame[8:12], len(q.queue))
+	}
+}
+
+func maxAbs(pcm []int16) int {
+	peak := 0
+	for _, s := range pcm {
+		peak = max(peak, int(s), -int(s))
+	}
+	return peak
 }

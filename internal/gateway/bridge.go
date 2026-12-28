@@ -10,6 +10,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	"github.com/tphakala/go-opus/opus"
 
+	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/voice"
 )
 
@@ -33,21 +34,8 @@ type audioStats struct {
 	sendErrors int64
 	// sim is how loud that was, and by how much it was amplified; it includes what the assistant heard before.
 	sim voice.Levels
-	// Telegram to SIM: what the recipient said, as played to the far end.
-	tgPackets    int64
-	tgBadPackets int64
-	tgSamples    int64
-	tgSquares    float64
-	tgDropped    int64
-	// Packets that never came or came too late, the sound made up for them, and the pauses left out to
-	// catch up after jitter.
-	tgLost      int64
-	tgLate      int64
-	tgConcealed int64
-	tgShortened int64
-	// playoutSum adds up the queued samples at each of playoutFrames frames played.
-	playoutSum    int64
-	playoutFrames int64
+	// tg is Telegram to SIM: what the recipient said, as played to the far end.
+	tg jitter.Stats
 	// route and rtt are the Telegram media path, last seen while the call was up.
 	route string
 	rtt   time.Duration
@@ -64,11 +52,11 @@ func (s *audioStats) attrs() []any {
 	return []any{
 		"sim_frames", s.simFrames, "sim_rms", rms(s.simSquares, s.simSamples),
 		"sim_loudest", s.sim.Loudest, "sim_noise", s.sim.Noise, "sim_gain", s.sim.Gain, "telegram_send_errors", s.sendErrors,
-		"telegram_packets", s.tgPackets, "telegram_bad_packets", s.tgBadPackets,
-		"telegram_rms", rms(s.tgSquares, s.tgSamples), "telegram_dropped_ms", s.tgDropped * 1000 / voice.SampleRate,
-		"telegram_lost_packets", s.tgLost, "telegram_late_packets", s.tgLate,
-		"telegram_concealed_ms", s.tgConcealed * 1000 / voice.SampleRate, "playout_shortened_ms", s.tgShortened * 1000 / voice.SampleRate,
-		"playout_ms", s.playoutSum * 1000 / voice.SampleRate / max(s.playoutFrames, 1),
+		"telegram_packets", s.tg.Packets, "telegram_bad_packets", s.tg.Bad,
+		"telegram_rms", rms(s.tg.Squares, s.tg.Samples), "telegram_dropped_ms", s.tg.Dropped * 1000 / voice.SampleRate,
+		"telegram_lost_packets", s.tg.Lost, "telegram_late_packets", s.tg.Late,
+		"telegram_concealed_ms", s.tg.Concealed * 1000 / voice.SampleRate, "playout_shortened_ms", s.tg.Shortened * 1000 / voice.SampleRate,
+		"playout_ms", s.tg.Queued * 1000 / voice.SampleRate / max(s.tg.Frames, 1),
 		"telegram_route", s.route, "telegram_rtt_ms", s.rtt.Milliseconds(),
 	}
 }
@@ -86,7 +74,7 @@ func (g *Gateway) report(device dbus.ObjectPath, reason string, duration time.Du
 	if s.simFrames == 0 || rms(s.simSquares, s.simSamples) < silenceRMS {
 		g.log.Warn("no audio from the SIM call; the voice route may not work on this modem", "modem", device)
 	}
-	if s.tgPackets == 0 {
+	if s.tg.Packets == 0 {
 		g.log.Warn("no audio from the Telegram call", "modem", device)
 	}
 }
@@ -184,10 +172,11 @@ func uplink(line Line, level *voice.Leveler, peer Peer, stats *audioStats) strin
 }
 
 func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) string {
-	receiver, err := newReceiver()
+	receiver, err := jitter.NewReceiver()
 	if err != nil {
 		return fmt.Sprintf("Opus decoder: %v", err)
 	}
+	defer func() { stats.tg = receiver.Stats }()
 	frame := make([]int16, voice.FrameSamples)
 	ticker := time.NewTicker(frameTime)
 	defer ticker.Stop()
@@ -200,14 +189,12 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 			if !ok {
 				return "Telegram audio ended"
 			}
-			receiver.take(packet, stats)
+			receiver.Take(packet)
 		case <-ticker.C:
 			due := int(time.Since(start) / frameTime)
 			written = max(written, due-maxCatchUp)
 			for ; written < due; written++ {
-				stats.playoutSum += int64(len(receiver.queue.queue))
-				stats.playoutFrames++
-				stats.tgShortened += int64(receiver.queue.pop(frame))
+				receiver.Next(frame)
 				if err := line.Write(frame); err != nil {
 					return fmt.Sprintf("SIM audio: %v", err)
 				}
