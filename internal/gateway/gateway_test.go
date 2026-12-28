@@ -138,6 +138,8 @@ type fakeTelegram struct {
 	// ringErr fails every Telegram call; unreachable is a chat the bot cannot send to.
 	ringErr     error
 	unreachable string
+	// failures is how many messages fail before the bot can send again.
+	failures int
 	// uneditable refuses changes to messages.
 	uneditable bool
 	// to is the chat of each message in sent.
@@ -152,12 +154,15 @@ type fakeTelegram struct {
 }
 
 func (t *fakeTelegram) Ring(ctx context.Context, _ int64, wait time.Duration) (Peer, error) {
+	t.mu.Lock()
+	answer := t.answer
+	t.mu.Unlock()
 	t.rang <- time.Now()
 	switch {
 	case t.ringErr != nil:
 		return nil, t.ringErr
-	case t.answer != nil:
-		return t.answer, nil
+	case answer != nil:
+		return answer, nil
 	case t.decline:
 		return nil, &tgcalls.DiscardedError{Reason: tgcalls.DiscardBusy, Known: true}
 	}
@@ -180,6 +185,10 @@ func (t *fakeTelegram) Send(_ context.Context, chat string, text string, keyboar
 	if n := len(keyboard); n > 0 && keyboard[n-1][0].Data == telegram.ActionHangup {
 		t.keypads = append(t.keypads, text)
 		return int64(100 + len(t.keypads)), nil
+	}
+	if t.failures > 0 {
+		t.failures--
+		return 0, errors.New("no network")
 	}
 	if chat == t.unreachable {
 		return 0, errors.New("chat not reachable")
@@ -303,6 +312,8 @@ type fakeLine struct {
 	once    sync.Once
 	samples int
 	peak    int
+	// stuck holds up every Write until the line is closed.
+	stuck bool
 }
 
 func newFakeLine() *fakeLine { return &fakeLine{closed: make(chan struct{})} }
@@ -320,6 +331,10 @@ func (l *fakeLine) Read(frame []int16) error {
 }
 
 func (l *fakeLine) Write(pcm []int16) error {
+	if l.stuck {
+		<-l.closed
+		return io.ErrClosedPipe
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.samples += len(pcm)
@@ -350,7 +365,7 @@ func newHarness(t *testing.T) *harness {
 		{ICCID: iccidA, Recipients: []string{"700000001"}},
 		{ICCID: iccidB, Name: "work", Recipients: []string{"700000001", "42"}},
 	}}
-	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio,
+	h.gw = New(cfg, h.modem, h.tg, h.tg, h.audio, nil,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.gw.poll, h.gw.ringTimeout, h.gw.answerWait, h.gw.dialTimeout =
 		5*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond

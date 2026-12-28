@@ -11,6 +11,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
 	"github.com/samuelncui/djisimbox/internal/voice"
@@ -159,6 +160,18 @@ func (p *peer) Receive() <-chan Packet { return p.incoming }
 func (p *peer) Done() <-chan struct{}  { return p.done }
 
 func (p *peer) Route() (string, time.Duration, bool) { return p.conn.Route() }
+
+// Gemini adapts assistant.Client to Assistant.
+type Gemini struct{ Client assistant.Client }
+
+// Start connects the model.
+func (g Gemini) Start(ctx context.Context, rules string) (Talk, error) {
+	talk, err := g.Client.Start(ctx, rules)
+	if err != nil {
+		return nil, err // Not a nil *assistant.Talk inside a Talk.
+	}
+	return talk, nil
+}
 
 // SoundCards adapts internal/voice to Audio.
 type SoundCards struct {

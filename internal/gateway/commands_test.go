@@ -437,7 +437,7 @@ func TestReplyToNotice(t *testing.T) {
 	sms := telegram.Format(telegram.Message{Language: config.LanguageEnglish, Label: "work", Sender: "+6591234567",
 		Text: "Running late?"})[0]
 	record := telegram.FormatCallRecord(telegram.CallRecord{Language: config.LanguageEnglish, Label: "+6581234567",
-		Number: "+6598765432", Outcome: telegram.Missed})
+		Number: "+6598765432", Outcome: telegram.Missed})[0]
 	stale := telegram.FormatCall(telegram.Call{Language: config.LanguageEnglish, Label: "old", Number: "+6591234567"})
 
 	// Text replied to an SMS notice goes back to its sender, from the notice's SIM.
@@ -528,7 +528,7 @@ func TestNoticeButtons(t *testing.T) {
 
 func TestWithoutPhoneCalls(t *testing.T) {
 	h := newHarness(t)
-	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio,
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, nil,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.run()
 	h.message(user, "/call +6591234567")
@@ -597,7 +597,7 @@ func TestCommandsAskForWhatIsMissing(t *testing.T) {
 
 	// Without phone calls, /call says so instead of asking.
 	h = newHarness(t)
-	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio,
+	h.gw = New(h.gw.cfg, h.modem, nil, h.tg, h.audio, nil,
 		slog.New(slog.NewTextHandler(&h.logs, nil)))
 	h.run()
 	h.message(user, "/call")

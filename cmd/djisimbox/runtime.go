@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/samuelncui/djisimbox/internal/app"
+	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/gateway"
 	"github.com/samuelncui/djisimbox/internal/modem"
@@ -134,9 +135,16 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		account = telegram.NewAccount(cfg.Account, cfg.SessionFile, logger)
 		phone = gateway.TelegramAccount{Account: account}
 	}
+
+	// An AI can answer calls to the SIMs that have rules for it.
+	var helper gateway.Assistant
+	if cfg.GeminiKey != "" {
+		speaker, language := cfg.Speaker()
+		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey, Voice: speaker, Language: language}}
+	}
 	calls := gateway.New(cfg, inbox, phone, chat,
 		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
-			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, logger)
+			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, helper, logger)
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
 		return bot.Poll(ctx, logger, calls.Message, calls.Press)

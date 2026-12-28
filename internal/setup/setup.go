@@ -355,22 +355,21 @@ func (s *session) startingPoint(existing *config.Config, loadErr error) (*config
 		fresh.SessionFile = s.opts.SessionFile
 	}
 
-	// Keep the bot token and API settings when the old secrets file is still valid.
-	fresh.BotToken, fresh.Account = savedSecrets(fresh.SecretsFile)
+	keepSecrets(fresh)
 	return fresh, nil
 }
 
-// savedSecrets returns the bot token and API settings of a valid secrets file, or none.
-func savedSecrets(path string) (string, telegram.Credentials) {
-	data, err := os.ReadFile(path)
+// keepSecrets fills in the credentials of cfg's secrets file when that is still valid.
+func keepSecrets(cfg *config.Config) {
+	data, err := os.ReadFile(cfg.SecretsFile)
 	if err != nil || len(data) > 1<<20 {
-		return "", telegram.Credentials{}
+		return
 	}
-	parsed, err := config.Parse([]byte(fmt.Sprintf("version: %d\n", config.Version)), data)
+	saved, err := config.Parse([]byte(fmt.Sprintf("version: %d\n", config.Version)), data)
 	if err != nil {
-		return "", telegram.Credentials{}
+		return
 	}
-	return parsed.BotToken, parsed.Account
+	cfg.BotToken, cfg.Account, cfg.GeminiKey = saved.BotToken, saved.Account, saved.GeminiKey
 }
 
 // chooseBot settles the bot token: from --token-file, else the saved one, else a prompt.

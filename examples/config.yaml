@@ -18,12 +18,19 @@ routes:
     # Keep this SIM out of phone calls: incoming calls get only the text notice and ring on
     # until they end by themselves, and nobody can call out from it. SMS are not affected.
     # calls: false
+    # Let an AI answer the calls to this SIM: the file holds your rules for it. This needs phone calls
+    # and gemini.api_key in the credentials, and sends the calls' sound to Google; see docs/assistant.md.
+    # assistant_file: /etc/djisimbox/assistant.txt
     # The people the bot sends this SIM's notifications to, by Telegram user ID (groups
     # and channels are not supported). They can also use the bot's commands and buttons.
     recipients:
       - "123456789"
 
 # Optional settings, shown with their defaults:
+# assistant:             # how the AI that answers calls speaks, and for how long at most
+#   voice: Kore          # zh-cn-techagent-1 when the notifications are in Chinese
+#   language: en-US      # zh-CN likewise
+#   limit: 3m
 # secrets_file: /etc/djisimbox/secrets.yaml
 # session_file: /var/lib/djisimbox/telegram-session.json  # the phone-call account's login, written by setup
 # max_pending: 10000     # notifications kept in memory, including held ones

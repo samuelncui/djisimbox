@@ -36,6 +36,8 @@ SOURCE_FILES = (
     "docs/operations.zh-CN.md",
     "docs/voice.md",
     "docs/voice.zh-CN.md",
+    "docs/assistant.md",
+    "docs/assistant.zh-CN.md",
 )
 # Modules compiled into the release binaries (both architectures) and the license files to bundle.
 MODULE_LICENSES = {

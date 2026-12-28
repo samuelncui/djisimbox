@@ -40,6 +40,8 @@ type words struct {
 	smsDelivered, smsRetrying, smsUndelivered, seconds, minutes, hours string
 	// What to say when a Telegram call fails, and when phone calls stop altogether.
 	noMedia, phoneStopped string
+	// That the assistant cannot take a call, and why it passes one on when the caller did not say it.
+	assistFailed, assistLost, assistUnclear string
 	// What to say when a SIM stops receiving, with noModem, noNetwork or seeLog as the reason, and when it is back.
 	simLost, simBack, noNetwork string
 	callReasons                 map[telegram.Reason]string
@@ -96,6 +98,10 @@ var replies = map[string]words{
 			telegram.ReasonLoggedOut:  "Telegram 电话没有打通：通话账号需要重新登录，请在设备上运行 sudo djisimbox setup。",
 			telegram.ReasonOffline:    "Telegram 电话没有打通：通话账号暂时连不上 Telegram，请稍后再试。",
 		},
+		assistFailed:  "AI 现在接不了这通电话，改为打给你。原因见日志。",
+		assistLost:    "AI 中途断线了",
+		assistUnclear: "聊到时间上限还没有弄清楚",
+
 		calling:    "先打给你，接起后再拨出",
 		menuCall:   "打电话",
 		menuSMS:    "发短信",
@@ -152,6 +158,10 @@ var replies = map[string]words{
 			telegram.ReasonOffline: "The Telegram call did not go through: the phone-call account cannot reach Telegram " +
 				"at the moment. Try again later.",
 		},
+		assistFailed:  "The AI cannot take this call, so I call you instead; details in the log.",
+		assistLost:    "the AI was cut off",
+		assistUnclear: "still unclear when the AI's time was over",
+
 		calling:    "Calling you first; I dial once you answer",
 		menuCall:   "Make a call",
 		menuSMS:    "Send an SMS",

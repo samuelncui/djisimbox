@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -52,11 +54,15 @@ type Config struct {
 	MaxPending  int     `yaml:"max_pending"`
 	MaxBytes    int64   `yaml:"max_bytes"`
 	Routes      []Route `yaml:"routes"`
+	// Assistant is how the AI speaks and how long it may take, on the SIMs that have rules for it.
+	Assistant Assistant `yaml:"assistant,omitempty"`
 	// BotToken is the bot that carries notifications, commands and buttons.
 	BotToken string `yaml:"-"`
 	// Account identifies the API application the phone-call account signs in through;
 	// zero when phone calls are not set up.
 	Account telegram.Credentials `yaml:"-"`
+	// GeminiKey lets the AI answer calls; empty when it is not set up.
+	GeminiKey string `yaml:"-"`
 
 	routeIndexes map[string]int
 }
@@ -74,6 +80,9 @@ type Route struct {
 	// Calls set to false keeps the SIM out of phone calls: an incoming call gets only its
 	// text notice, and nobody can call out from the SIM. Omitted means true.
 	Calls *bool `yaml:"calls,omitempty"`
+	// AssistantFile holds the owner's rules for the AI, in plain words. With it, the AI answers the calls to this
+	// SIM and passes on to the first recipient those that the rules say.
+	AssistantFile string `yaml:"assistant_file,omitempty"`
 
 	// shared is set when another route has the same name.
 	shared bool
@@ -93,12 +102,42 @@ func (r Route) Label(language, ownNumber string) string {
 // CallsOff reports whether the SIM is kept out of phone calls.
 func (r Route) CallsOff() bool { return r.Calls != nil && !*r.Calls }
 
+// Assistant is how the AI that answers calls speaks.
+type Assistant struct {
+	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag of the language it speaks natively.
+	// Speaker fills in what is left out.
+	Voice    string `yaml:"voice,omitempty"`
+	Language string `yaml:"language,omitempty"`
+	// Limit is how long the AI may talk before the call goes to the recipient anyway.
+	Limit time.Duration `yaml:"limit,omitempty"`
+}
+
+// assistants are the defaults for each language of the notifications.
+var assistants = map[string]Assistant{
+	LanguageChinese: {Voice: "zh-cn-techagent-1", Language: "zh-CN"},
+	LanguageEnglish: {Voice: "Kore", Language: "en-US"},
+}
+
+// Speaker is the AI's voice and its language, which follow the language of the notifications unless set.
+func (c *Config) Speaker() (voice, language string) {
+	preset := assistants[c.Language]
+	return cmp.Or(c.Assistant.Voice, preset.Voice), cmp.Or(c.Assistant.Language, preset.Language)
+}
+
+// Assisted reports whether the AI answers the calls to a route's SIM.
+func (c *Config) Assisted(r Route) bool {
+	return c.GeminiKey != "" && c.Calls() && r.AssistantFile != "" && !r.CallsOff()
+}
+
 type secrets struct {
 	Telegram struct {
 		BotToken string `yaml:"bot_token"`
 		APIID    int    `yaml:"api_id"`
 		APIHash  string `yaml:"api_hash"`
 	} `yaml:"telegram"`
+	Gemini struct {
+		APIKey string `yaml:"api_key"`
+	} `yaml:"gemini"`
 }
 
 // Load reads strict YAML configuration and a separate private secrets file.
@@ -147,6 +186,7 @@ func Defaults() *Config {
 		SessionFile: "/var/lib/djisimbox/telegram-session.json",
 		MaxPending:  10000,
 		MaxBytes:    16777216,
+		Assistant:   Assistant{Limit: 3 * time.Minute},
 	}
 }
 
@@ -175,7 +215,13 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	if account != (telegram.Credentials{}) && !ValidCredentials(account) {
 		return errors.New("credentials for phone calls need telegram.api_id and a 32-character telegram.api_hash")
 	}
-	c.BotToken, c.Account = parsed.Telegram.BotToken, account
+	if !ValidGeminiKey(parsed.Gemini.APIKey) {
+		return errors.New("credentials contain an invalid gemini.api_key")
+	}
+	if parsed.Gemini.APIKey == "" && slices.ContainsFunc(c.Routes, func(r Route) bool { return r.AssistantFile != "" }) {
+		return errors.New("a route with assistant_file needs gemini.api_key in the credentials")
+	}
+	c.BotToken, c.Account, c.GeminiKey = parsed.Telegram.BotToken, account, parsed.Gemini.APIKey
 	return nil
 }
 
@@ -215,6 +261,11 @@ func ValidCredentials(account telegram.Credentials) bool {
 	return account.APIID > 0 && apiHashPattern.MatchString(account.APIHash)
 }
 
+// ValidGeminiKey reports whether key can go in a request header, as the key of Google AI Studio does; it may be empty.
+func ValidGeminiKey(key string) bool {
+	return !strings.ContainsFunc(key, func(char rune) bool { return char <= ' ' || char > '~' })
+}
+
 // Route looks up a configured SIM in constant time. An unknown SIM has no route.
 func (c *Config) Route(iccid string) (Route, bool) {
 	index, ok := c.routeIndexes[iccid]
@@ -251,6 +302,10 @@ func (c *Config) validate() error {
 		return errors.New("max_bytes must be between 1024 and 1073741824")
 	}
 
+	if c.Assistant.Limit < 30*time.Second || c.Assistant.Limit > 10*time.Minute {
+		return errors.New("assistant limit must be between 30s and 10m")
+	}
+
 	// Each SIM owns one explicit recipient set; absent routes stay quarantined.
 	c.routeIndexes = make(map[string]int, len(c.Routes))
 	names := make(map[string]int, len(c.Routes))
@@ -274,6 +329,9 @@ func (c *Config) validate() error {
 		}
 		if route.Number != "" && !ValidNumber(route.Number) {
 			return fmt.Errorf("route %d number must be a phone number such as +6581234567", i+1)
+		}
+		if route.AssistantFile != "" && !filepath.IsAbs(route.AssistantFile) {
+			return fmt.Errorf("route %d assistant_file must be an absolute path", i+1)
 		}
 		if len(route.Recipients) == 0 {
 			return fmt.Errorf("route %d must have at least one recipient", i+1)

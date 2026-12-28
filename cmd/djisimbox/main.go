@@ -103,6 +103,20 @@ func execute(args []string, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+		// The rules of the AI are read only when it answers a call, which is late to find out that they cannot be.
+		for i, route := range cfg.Routes {
+			if route.AssistantFile == "" {
+				continue
+			}
+			rules, err := os.ReadFile(route.AssistantFile)
+			if err != nil {
+				return fmt.Errorf("read assistant_file of route %d: %w", i+1, err)
+			}
+			if strings.TrimSpace(string(rules)) == "" {
+				return fmt.Errorf("assistant_file of route %d is empty", i+1)
+			}
+		}
+
 		// Report each modem's call-audio path, or why calls cannot use it yet.
 		type audio struct {
 			Modem     string `json:"modem"`

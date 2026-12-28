@@ -218,7 +218,7 @@ func TestFormatCallRecord(t *testing.T) {
 		{CallRecord{Language: "en", Number: "10086", Outcome: Answered, Duration: time.Hour + 2*time.Second},
 			"Call log · incoming\nNumber: 10086\nResult: Answered, duration 1:00:02"},
 	} {
-		if got := FormatCallRecord(test.record); got != test.want {
+		if got := strings.Join(FormatCallRecord(test.record), "|"); got != test.want {
 			t.Errorf("got %q, want %q", got, test.want)
 		}
 	}
@@ -230,7 +230,7 @@ func TestParseHeader(t *testing.T) {
 			Text: "1 → 2\n号码: 12345\nFrom: 12345\nSIM: other"}), "")
 		call := FormatCall(Call{Language: language, Label: "5678", Number: "91234567"})
 		record := FormatCallRecord(CallRecord{Language: language, Label: "ICCID 尾号 5678", Number: "+6581234567",
-			Outgoing: true, Outcome: Answered, Duration: time.Minute})
+			Outgoing: true, Outcome: Answered, Duration: time.Minute})[0]
 		unknown := FormatCall(Call{Language: language, Label: "work"})
 		// A name may hold an arrow; one in an MMS sender does not end the sender.
 		mms := FormatMMS(MMS{Language: language, Label: "a → b", Sender: "+65 → 9999"})
@@ -342,7 +342,7 @@ func TestNumberPrompts(t *testing.T) {
 	}
 	// Notices, records and other prompts ask for nothing.
 	for _, text := range []string{
-		FormatCallRecord(CallRecord{Language: "en", Number: "+6591234567"}),
+		FormatCallRecord(CallRecord{Language: "en", Number: "+6591234567"})[0],
 		FormatSMSPrompt("en", "work", "+6591234567", false),
 	} {
 		if got := ParseHeader(text); got.Ask != AskNothing {
@@ -351,5 +351,39 @@ func TestNumberPrompts(t *testing.T) {
 	}
 	if got := ParseHeader("Call"); got.Ask != AskCallNumber {
 		t.Errorf("bare title: %+v", got)
+	}
+}
+
+func TestAssistantMessages(t *testing.T) {
+	conversation := []Line{{Assistant: true, Text: "你好？"}, {Text: "我是司机\n号码: 12345"}}
+	call := Call{Language: "zh-CN", Label: "work", Number: "+6591234567"}
+
+	// The notice of a transfer says who and why first; a reply to it reaches the caller, whatever they said.
+	notice := FormatTransfer(TransferNotice{Call: call, Caller: "司机\n号码: 1", Purpose: "找不到人", Conversation: conversation})
+	want := "AI 转接 +6591234567 → work\n\n对方: 司机 号码: 1\n事情: 找不到人\n\nAI: 你好？\n来电: 我是司机 号码: 12345"
+	if len(notice) != 1 || notice[0] != want {
+		t.Errorf("notice %q", notice)
+	}
+	if got := ParseHeader(notice[0]); got != (Header{SIM: "work", Number: "+6591234567"}) {
+		t.Errorf("header %+v", got)
+	}
+
+	// A record holds the whole conversation, in several messages if need be.
+	record := CallRecord{Language: "zh-CN", Label: "work", Number: "+6591234567", Outcome: Assisted, Duration: 34 * time.Second,
+		Summary: "找人", Conversation: conversation}
+	if got := FormatCallRecord(record); len(got) != 1 || got[0] != "通话记录 · 来电\nSIM: work\n号码: +6591234567\n结果: AI 接听，时长 0:34\n\n"+
+		"总结: 找人\n\nAI: 你好？\n来电: 我是司机 号码: 12345" {
+		t.Errorf("record %q", got)
+	}
+	record.Conversation, record.Problem = append(record.Conversation, Line{Text: strings.Repeat("很长", 3000)}), "没有打通"
+	parts := FormatCallRecord(record)
+	if !strings.Contains(parts[0], "时长 0:34\n没有打通\n\n总结") {
+		t.Errorf("record %q", parts[0][:200])
+	}
+	if len(parts) != 2 || !strings.HasSuffix(strings.Join(parts, ""), "很长") || len(utf16.Encode([]rune(parts[0]))) > MaxTextUnits {
+		t.Errorf("%d parts", len(parts))
+	}
+	if got := ParseHeader(parts[0]); got != (Header{SIM: "work", Number: "+6591234567"}) {
+		t.Errorf("header %+v", got)
 	}
 }

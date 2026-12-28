@@ -340,6 +340,22 @@ func TestRerunKeepsEverything(t *testing.T) {
 	if route, _ := h.load().Route(iccidA); !route.CallsOff() {
 		t.Errorf("calls turned on by a rerun:\n%s", h.read(h.configPath()))
 	}
+
+	// So do the settings of the AI that answers calls, and its key.
+	assistant := strings.NewReplacer("    recipients:", "    assistant_file: /etc/djisimbox/assistant.txt\n    recipients:",
+		"\nsecrets_file:", "\nassistant:\n  limit: 2m0s\n  voice: zh-cn-concierge-1\n  language: zh-CN\n\nsecrets_file:").Replace(before)
+	if err := errors.Join(os.WriteFile(h.configPath(), []byte(assistant), 0600),
+		os.WriteFile(h.secretsPath(), []byte(h.read(h.secretsPath())+"gemini:\n  api_key: synthetic-key\n"), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	secrets := h.read(h.secretsPath())
+	h.mustRun("\n\n\n", Options{})
+	if after := h.read(h.configPath()); after != assistant {
+		t.Errorf("config changed on a no-op rerun:\n%s\nvs\n%s", assistant, after)
+	}
+	if h.load().GeminiKey != "synthetic-key" {
+		t.Errorf("key lost; secrets were %d bytes and are %d", len(secrets), len(h.read(h.secretsPath())))
+	}
 }
 
 func TestChangeRecipients(t *testing.T) {

@@ -23,6 +23,7 @@
 | 安装与升级 | [docs/install.md](docs/install.md) / [docs/install.zh-CN.md](docs/install.zh-CN.md) | 同上；`docs/` 新增文件要加入 `scripts/build-release.py` 的 `SOURCE_FILES` |
 | 日常使用与排错 | [docs/operations.md](docs/operations.md) / [docs/operations.zh-CN.md](docs/operations.zh-CN.md) | 同上 |
 | 打电话 | [docs/voice.md](docs/voice.md) / [docs/voice.zh-CN.md](docs/voice.zh-CN.md) | 同上 |
+| 让 AI 接电话 | [docs/assistant.md](docs/assistant.md) / [docs/assistant.zh-CN.md](docs/assistant.zh-CN.md) | 同上 |
 | 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | |
 | 构建、CI 与发布 | [.agents/releasing.md](.agents/releasing.md) | |

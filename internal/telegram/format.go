@@ -37,6 +37,9 @@ type wording struct {
 	callPrompt, callAsk, newSMS, smsNumberAsk string
 	// simAsk asks which SIM to call or send from, above a button for each, and recent does the same with numbers.
 	simAsk, recent string
+	// The AI that answers calls: the title of its transfer notice, the result in the call record, and the parts
+	// of the conversation.
+	transfer, assisted, caller, purpose, summary, callerSaid, assistantSaid string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -51,7 +54,9 @@ var wordings = map[string]wording{
 		smsPrompt: "回短信", smsAsk: "直接回复这条消息，写下要发的短信内容。",
 		callPrompt: "打电话", callAsk: "直接回复这条消息，写下要拨的号码，或分享一个联系人。",
 		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。",
-		simAsk: "用哪张卡？", recent: "最近联系的号码："},
+		simAsk: "用哪张卡？", recent: "最近联系的号码：",
+		transfer: "AI 转接", assisted: "AI 接听，时长 ",
+		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: "},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "Content not downloaded: MMS content can only be fetched over this SIM's cellular data.",
@@ -64,7 +69,9 @@ var wordings = map[string]wording{
 		keypadHint: "Tap a key to send its tone.", smsPrompt: "Reply by SMS", smsAsk: "Reply to this message with the SMS text.",
 		callPrompt: "Call", callAsk: "Reply to this message with the number to call, or share a contact.",
 		newSMS: "Send an SMS", smsNumberAsk: "Reply to this message with the recipient's number, or share a contact; the text comes next.",
-		simAsk: "From which SIM?", recent: "Recent numbers:"},
+		simAsk: "From which SIM?", recent: "Recent numbers:",
+		transfer: "Call from the AI", assisted: "Answered by the AI, duration ",
+		caller: "Caller: ", purpose: "About: ", summary: "Summary: ", callerSaid: "Caller: ", assistantSaid: "AI: "},
 }
 
 func wordingFor(language string) wording {
@@ -166,6 +173,8 @@ const (
 	Missed
 	Declined
 	Failed
+	// Assisted means that the AI took the call and the recipient did not.
+	Assisted
 )
 
 // CallRecord describes one call the phone gateway handled.
@@ -177,11 +186,24 @@ type CallRecord struct {
 	Outcome  Outcome
 	// Duration counts from the moment both sides were connected; only answered calls have one.
 	Duration time.Duration
+	// Problem tells why Telegram did not connect, if there is something to tell.
+	Problem string
+	// Summary and Conversation are what the AI reports of a call it took.
+	Summary      string
+	Conversation []Line
+}
+
+// Line is what one side of a call that the AI took said without a break.
+type Line struct {
+	// Assistant is set for the AI's words; the others are the caller's.
+	Assistant bool
+	Text      string
 }
 
 // FormatCallRecord renders the message sent after a call ends; it carries the number
-// because the Telegram call itself shows only the gateway account.
-func FormatCallRecord(r CallRecord) string {
+// because the Telegram call itself shows only the gateway account. Only after a long
+// conversation with the AI does it take several parts.
+func FormatCallRecord(r CallRecord) []string {
 	w := wordingFor(r.Language)
 	direction := w.incoming
 	if r.Outgoing {
@@ -191,7 +213,7 @@ func FormatCallRecord(r CallRecord) string {
 	if number == "" {
 		number = w.unknownNumber
 	}
-	result := [...]string{w.answered + clock(r.Duration), w.missed, w.declined, w.failed}[r.Outcome]
+	result := [...]string{w.answered + clock(r.Duration), w.missed, w.declined, w.failed, w.assisted + clock(r.Duration)}[r.Outcome]
 	var b strings.Builder
 	b.WriteString(w.record + " · " + direction)
 	if label := headerValue(r.Label); label != "" {
@@ -199,7 +221,50 @@ func FormatCallRecord(r CallRecord) string {
 	}
 	b.WriteString("\n" + w.number + number)
 	b.WriteString("\n" + w.result + result)
-	return b.String()
+	if r.Problem != "" {
+		b.WriteString("\n" + r.Problem)
+	}
+	if summary := headerValue(r.Summary); summary != "" {
+		b.WriteString("\n\n" + w.summary + summary)
+	}
+	writeConversation(&b, w, r.Conversation)
+	return split(b.String())
+}
+
+// TransferNotice is a call the AI passes on to the recipient.
+type TransferNotice struct {
+	Call
+	// Caller and Purpose are who called and why, as the caller told the AI.
+	Caller, Purpose string
+	Conversation    []Line
+}
+
+// FormatTransfer renders what the recipient sees when the AI passes a call on, by which they decide whether to take it.
+func FormatTransfer(n TransferNotice) []string {
+	w := wordingFor(n.Language)
+	var b strings.Builder
+	b.WriteString(formatHeader(w, w.transfer+" ", n.Label, n.Number) + "\n")
+	if caller := headerValue(n.Caller); caller != "" {
+		b.WriteString("\n" + w.caller + caller)
+	}
+	b.WriteString("\n" + w.purpose + headerValue(n.Purpose))
+	writeConversation(&b, w, n.Conversation)
+	return split(b.String())
+}
+
+// writeConversation appends what was said, under a blank line: ParseHeader does not read beyond one, so no
+// caller can talk the program into another number.
+func writeConversation(b *strings.Builder, w wording, lines []Line) {
+	if len(lines) > 0 {
+		b.WriteByte('\n')
+	}
+	for _, line := range lines {
+		speaker := w.callerSaid
+		if line.Assistant {
+			speaker = w.assistantSaid
+		}
+		b.WriteString("\n" + speaker + strings.Join(strings.Fields(line.Text), " "))
+	}
 }
 
 // clock renders a duration as m:ss, or h:mm:ss from one hour on.
@@ -221,10 +286,11 @@ func FormatCall(call Call) string {
 // Joining all returned parts reproduces the header and complete original SMS body.
 // Metadata is bounded and kept on that one line.
 func Format(message Message) []string {
-	// Separate the header from the unmodified SMS body.
-	text := formatHeader(wordingFor(message.Language), "", message.Label, message.Sender) + "\n\n" + message.Text
+	return split(formatHeader(wordingFor(message.Language), "", message.Label, message.Sender) + "\n\n" + message.Text)
+}
 
-	// Slice the original bytes at rune boundaries; no body bytes are inserted or removed.
+// split slices text at rune boundaries into parts that fit a message; no bytes are inserted or removed.
+func split(text string) []string {
 	var parts []string
 	start, units := 0, 0
 	for offset, value := range text {
@@ -503,7 +569,7 @@ func ParseHeader(text string) Header {
 // empty when the notice says that it is unknown.
 func partyNumber(party string) string {
 	for _, w := range wordings {
-		for _, title := range [...]string{w.call, w.mms} {
+		for _, title := range [...]string{w.call, w.mms, w.transfer} {
 			if number, ok := strings.CutPrefix(party, title+" "); ok {
 				return knownNumber(number)
 			}

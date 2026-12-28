@@ -18,7 +18,9 @@ Status: verified on an Orange Pi Zero 2W (Armbian / Debian 13) with modem firmwa
 - Decline: the SIM call is hung up, so the caller hears it end.
 - No answer: the SIM call keeps ringing for the caller; when they hang up, the Telegram call stops.
 
-While a call is connected, the bot shows a keypad: tap a key to send its tone, for menus, or Hang up to end the call. After every call the bot sends a call log message: answered (with duration), missed, declined or failed, with the number and the SIM. If the account cannot call you on Telegram at all, for example because you and the account have not added each other as contacts, the bot tells you why.
+When the SIM has the [AI assistant](assistant.md) set up, it answers first, and your Telegram rings only when it needs you.
+
+While a call is connected, the bot shows a keypad: tap a key to send its tone, for menus, or Hang up to end the call. After every call the bot sends a call log message: answered (with duration), missed, declined or failed, or answered by the AI, with the number and the SIM. If the account cannot call you on Telegram at all, for example because you and the account have not added each other as contacts, the bot tells you why.
 
 **Buttons and commands.** Notices and call logs that name a number carry two buttons: Call back, and Reply by SMS, which asks for the text. The commands are also in the menu next to the bot's input field. Only recipients configured for a SIM can use them; messages, taps and calls from anyone else are ignored.
 

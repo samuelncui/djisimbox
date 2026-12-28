@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -637,5 +638,67 @@ func TestCallsPerSIM(t *testing.T) {
 	}
 	if _, err := Parse([]byte(document+"    calls: never\n"), credentials); err == nil {
 		t.Error("a word was accepted for calls")
+	}
+}
+
+func TestAssistant(t *testing.T) {
+	const secrets = "telegram:\n  bot_token: \"" + testToken + "\"\n  api_id: 1\n  api_hash: " + testHash + "\n"
+	const key = "gemini:\n  api_key: synthetic-key\n"
+	document := func(language, route, more string) []byte {
+		return []byte("version: 2\nlanguage: " + language + "\nroutes:\n  - iccid: \"89000000000000000001\"\n" + route +
+			"    recipients: [\"123\"]\n" + more)
+	}
+	const rules = "    assistant_file: /etc/djisimbox/assistant.txt\n"
+
+	// The voice follows the language of the notifications, and one setting leaves the others alone.
+	for _, test := range []struct {
+		language, more, voice, spoken string
+		limit                         time.Duration
+	}{
+		{"zh-CN", "", "zh-cn-techagent-1", "zh-CN", 3 * time.Minute},
+		{"en", "", "Kore", "en-US", 3 * time.Minute},
+		{"zh-CN", "assistant:\n  voice: zh-cn-concierge-1\n", "zh-cn-concierge-1", "zh-CN", 3 * time.Minute},
+		{"en", "assistant:\n  language: de-DE\n  limit: 90s\n", "Kore", "de-DE", 90 * time.Second},
+	} {
+		cfg, err := Parse(document(test.language, rules, test.more), []byte(secrets+key))
+		if err != nil {
+			t.Errorf("%+v: %v", test, err)
+			continue
+		}
+		voice, spoken := cfg.Speaker()
+		if voice != test.voice || spoken != test.spoken || cfg.Assistant.Limit != test.limit || cfg.GeminiKey != "synthetic-key" {
+			t.Errorf("%+v gave %q, %q, %v", test, voice, spoken, cfg.Assistant.Limit)
+		}
+		if !cfg.Assisted(cfg.Routes[0]) {
+			t.Errorf("%+v: the AI cannot answer", test)
+		}
+	}
+
+	// It answers only calls that would also ring the recipient, on a SIM that has rules for it.
+	for _, test := range []struct{ route, secrets string }{
+		{"", secrets + key},
+		{rules + "    calls: false\n", secrets + key},
+		{rules, "telegram:\n  bot_token: \"" + testToken + "\"\n" + key},
+	} {
+		cfg, err := Parse(document("en", test.route, ""), []byte(test.secrets))
+		if err != nil {
+			t.Errorf("%q: %v", test.route, err)
+		} else if cfg.Assisted(cfg.Routes[0]) {
+			t.Errorf("%q: the AI can answer", test.route)
+		}
+	}
+
+	// Settings that could not work are refused, without quoting the key.
+	for name, test := range map[string]struct{ route, more, secrets string }{
+		"no key":        {rules, "", secrets},
+		"bad key":       {rules, "", secrets + "gemini:\n  api_key: \"synthetic\\nkey\"\n"},
+		"relative path": {"    assistant_file: assistant.txt\n", "", secrets + key},
+		"no time":       {rules, "assistant:\n  limit: 5s\n", secrets + key},
+		"too long":      {rules, "assistant:\n  limit: 1h\n", secrets + key},
+		"no unit":       {rules, "assistant:\n  limit: soon\n", secrets + key},
+	} {
+		if _, err := Parse(document("en", test.route, test.more), []byte(test.secrets)); err == nil || strings.Contains(err.Error(), "synthetic") {
+			t.Errorf("%s: error %v", name, err)
+		}
 	}
 }

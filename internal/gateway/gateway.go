@@ -18,6 +18,7 @@ import (
 
 	"github.com/godbus/dbus/v5"
 
+	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
@@ -93,6 +94,24 @@ type Line interface {
 	Close() error
 }
 
+// Assistant is the AI that can answer a call.
+type Assistant interface {
+	// Start connects it to a conversation that follows the owner's rules.
+	Start(ctx context.Context, rules string) (Talk, error)
+}
+
+// Talk is a conversation of the AI with a caller (assistant.Talk).
+type Talk interface {
+	// Hear passes on the caller's next sound, and Pause says that none follows for a while.
+	Hear(frame []int16) error
+	Pause() error
+	Tell(notice assistant.Notice) error
+	// Events closes when the conversation is over; Result then tells why.
+	Events() <-chan any
+	Result() (assistant.Usage, error)
+	Close()
+}
+
 // Ring is an incoming SIM call to forward, with the routing the app resolved for it.
 type Ring struct {
 	Call modem.Message
@@ -146,7 +165,9 @@ type Gateway struct {
 	phone Phone
 	chat  Chat
 	audio Audio
-	log   *slog.Logger
+	// assistant is nil when no AI is set up.
+	assistant Assistant
+	log       *slog.Logger
 	// requests hands calls to the Run loop.
 	requests chan job
 
@@ -157,6 +178,8 @@ type Gateway struct {
 	contacts map[int64][]string
 	// tasks tracks replies and SMS sent outside the call loop; Run waits for them.
 	tasks sync.WaitGroup
+	// stopped closes when Run ends, for the tasks that would otherwise go on.
+	stopped chan struct{}
 
 	// prepared remembers the last runtime problem reported per modem, to report each once.
 	prepared map[dbus.ObjectPath]string
@@ -173,12 +196,15 @@ type Gateway struct {
 	// smsWait is how long a send stays silent: most report within seconds, and a user
 	// who hears nothing for much longer is likely to send the message again.
 	smsWait time.Duration
+	// resend is the wait before a call record that did not get through is sent again.
+	resend time.Duration
+	desk   deskTimes
 }
 
 // New builds a gateway; phone is nil when phone calls are not set up, which leaves
-// the commands that need no call.
-func New(cfg *config.Config, m Modem, phone Phone, chat Chat, audio Audio, logger *slog.Logger) *Gateway {
-	return &Gateway{cfg: cfg, modem: m, phone: phone, chat: chat, audio: audio, log: logger,
+// the commands that need no call, and helper is nil without an AI that answers calls.
+func New(cfg *config.Config, m Modem, phone Phone, chat Chat, audio Audio, helper Assistant, logger *slog.Logger) *Gateway {
+	return &Gateway{cfg: cfg, modem: m, phone: phone, chat: chat, audio: audio, assistant: helper, log: logger, desk: defaultDeskTimes, stopped: make(chan struct{}), resend: 15 * time.Second,
 		requests: make(chan job), callers: map[int64]caller{}, contacts: map[int64][]string{}, prepared: map[dbus.ObjectPath]string{},
 		prepareEvery: 15 * time.Second, watchEvery: 30 * time.Second, simLost: 5 * time.Minute, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 5 * time.Second, smsWait: 40 * time.Second}
@@ -267,6 +293,7 @@ func (g *Gateway) PhoneStopped(ctx context.Context) {
 // Run handles calls until ctx ends, and keeps the voice runtime loaded in every modem.
 func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()
+	defer close(g.stopped)
 	g.tasks.Go(func() { g.watchSIMs(ctx) })
 	if g.phone != nil {
 		g.tasks.Go(func() { g.keepPrepared(ctx) })
@@ -361,12 +388,16 @@ func (g *Gateway) incoming(ctx context.Context, ring Ring) {
 
 	// The text notice, sent meanwhile, carries the caller's number, which the Telegram call cannot show.
 	record := telegram.CallRecord{Language: g.cfg.Language, Label: ring.Label, Number: call.Sender}
-	problem := ""
-	defer func() { g.sendRecord(ctx, ring.User, record, problem) }()
+	defer func() { g.sendRecord(ctx, ring.User, record) }()
 
+	// The assistant takes the call on a SIM that has rules for it, and the recipient when it cannot.
+	if talk := g.startAssistant(ctx, call, ring.User); talk != nil {
+		g.assisted(ctx, ring, path, talk, &record)
+		return
+	}
 	g.log.Info("incoming call: ringing the recipient on Telegram", "modem", call.Modem)
 	peer, outcome, problem := g.ring(ctx, call, ring.User)
-	record.Outcome = outcome
+	record.Outcome, record.Problem = outcome, problem
 	if peer == nil {
 		return
 	}
@@ -439,7 +470,7 @@ func (g *Gateway) place(ctx context.Context, peer Peer, device modem.Device, pat
 	route config.Route, number string) {
 	record := telegram.CallRecord{Language: g.cfg.Language, Outgoing: true, Number: number, Outcome: telegram.Failed,
 		Label: route.Label(g.cfg.Language, device.OwnNumber)}
-	defer func() { g.sendRecord(ctx, g.activeUser(), record, "") }()
+	defer func() { g.sendRecord(ctx, g.activeUser(), record) }()
 
 	// Dial, and from then on end both calls however this ends.
 	callPath, err := g.modem.Dial(ctx, device.Path, number)
@@ -594,28 +625,40 @@ func (g *Gateway) connect(ctx context.Context, call modem.Message, path voice.Pa
 	// Answer the caller, and end both calls however this ends.
 	end := sync.OnceFunc(func() { g.endCalls(ctx, call) })
 	defer end()
-	if err := g.modem.Accept(ctx, call.Path); err != nil {
-		g.log.Warn("answer SIM call failed", "modem", call.Modem, "error", err)
-		return 0, telegram.Failed
-	}
-	g.setCall(call.Path)
-	if err := g.waitActive(ctx, call.Path); err != nil {
-		g.log.Warn("SIM call did not connect", "modem", call.Modem, "error", err)
+	line := g.answer(ctx, call, path, end)
+	if line == nil {
 		return 0, telegram.Failed
 	}
 
 	// Carry the conversation.
-	line, err := g.audio.Open(ctx, path, end)
-	if err != nil {
-		g.log.Warn("call audio failed", "modem", call.Modem, "error", err)
-		return 0, telegram.Failed
-	}
-	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
 	g.contacted(g.activeUser(), call.Sender)
 	defer g.keypad(ctx, g.activeUser(), label, call.Sender)()
 	reason, duration, stats := g.bridge(ctx, line, peer, call.Path, end)
 	g.report(call.Modem, reason, duration, stats)
 	return duration, telegram.Answered
+}
+
+// answer takes the SIM call and returns its audio, or nil when it did not connect; end hangs up both calls.
+func (g *Gateway) answer(ctx context.Context, call modem.Message, path voice.Path, end func()) Line {
+	// Take the call.
+	if err := g.modem.Accept(ctx, call.Path); err != nil {
+		g.log.Warn("answer SIM call failed", "modem", call.Modem, "error", err)
+		return nil
+	}
+	g.setCall(call.Path)
+	if err := g.waitActive(ctx, call.Path); err != nil {
+		g.log.Warn("SIM call did not connect", "modem", call.Modem, "error", err)
+		return nil
+	}
+
+	// Its audio can only be routed once it is connected.
+	line, err := g.audio.Open(ctx, path, end)
+	if err != nil {
+		g.log.Warn("call audio failed", "modem", call.Modem, "error", err)
+		return nil
+	}
+	g.log.Info("call connected", "modem", call.Modem, "sound_card", path.Card)
+	return line
 }
 
 func (g *Gateway) waitActive(ctx context.Context, call dbus.ObjectPath) error {
@@ -698,16 +741,51 @@ func (g *Gateway) endTelegram(ctx context.Context) {
 	}
 }
 
-// sendRecord sends a call's record, with one more line when there is a problem to tell.
-func (g *Gateway) sendRecord(ctx context.Context, user int64, record telegram.CallRecord, problem string) {
-	if user == 0 {
-		return
+// sendRecord sends a call's record. One with a conversation may hold the only copy of a message for the user, so
+// it is sent in the background until it arrives.
+func (g *Gateway) sendRecord(ctx context.Context, user int64, record telegram.CallRecord) {
+	parts := telegram.FormatCallRecord(record)
+	switch {
+	case user == 0:
+	case len(record.Conversation) > 0:
+		g.tasks.Go(func() { g.deliver(user, parts) })
+	default:
+		g.sendParts(ctx, user, parts)
 	}
-	text := telegram.FormatCallRecord(record)
-	if problem != "" {
-		text += "\n" + problem
+}
+
+// deliver sends a text about a call as sendParts does, but tries again until Telegram takes it, refuses it for
+// good, or the service stops.
+func (g *Gateway) deliver(user int64, parts []string) {
+	keyboard := telegram.NoticeKeyboard(g.cfg.Language, parts[0], true)
+	for i := 0; i < len(parts); {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := g.chat.Send(ctx, strconv.FormatInt(user, 10), parts[i], keyboard)
+		cancel()
+		var failure *telegram.Error
+		if err == nil || errors.As(err, &failure) && failure.Permanent {
+			if err != nil {
+				g.log.Warn("call record not sent", "error", err)
+			}
+			i, keyboard = i+1, nil
+			continue
+		}
+		g.log.Warn("call record not sent yet", "error", err)
+		select {
+		case <-g.stopped:
+			return
+		case <-time.After(g.resend):
+		}
 	}
-	g.sendWith(ctx, user, text, telegram.NoticeKeyboard(g.cfg.Language, text, true))
+}
+
+// sendParts sends a text about a call, with the buttons for its number under the first part.
+func (g *Gateway) sendParts(ctx context.Context, user int64, parts []string) {
+	keyboard := telegram.NoticeKeyboard(g.cfg.Language, parts[0], true)
+	for _, part := range parts {
+		g.sendWith(ctx, user, part, keyboard)
+		keyboard = nil
+	}
 }
 
 func (g *Gateway) send(ctx context.Context, user int64, text string) {
