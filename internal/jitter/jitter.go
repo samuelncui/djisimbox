@@ -3,6 +3,8 @@
 package jitter
 
 import (
+	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -127,6 +129,58 @@ func (r *Receiver) Next(frame []int16) {
 	r.Stats.Frames++
 	r.Stats.Shortened += int64(r.queue.pop(frame))
 }
+
+// maxCatchUp frames are played at once after the player fell behind; more would only add latency in the
+// buffer of a sound card.
+const maxCatchUp = 2
+
+// Pace tells how many frames are due, one every 20 ms since it was started.
+type Pace struct {
+	start time.Time
+	done  int
+}
+
+// StartPace begins to count now.
+func StartPace() Pace { return Pace{start: time.Now()} }
+
+// Due returns how many frames to play now, which then count as played. After a delay it leaves some out.
+func (p *Pace) Due() int {
+	due := int(time.Since(p.start) / frameTime)
+	p.done = max(p.done, due-maxCatchUp)
+	count := due - p.done
+	p.done = due
+	return count
+}
+
+// Play plays packets through write, a frame every 20 ms, until ctx ends, packets closes or write fails. It fails
+// with ErrEnded when packets closed.
+func (r *Receiver) Play(ctx context.Context, packets <-chan Packet, write func([]int16) error) error {
+	frame := make([]int16, voice.FrameSamples)
+	ticker := time.NewTicker(frameTime)
+	defer ticker.Stop()
+	pace := StartPace()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case packet, ok := <-packets:
+			if !ok {
+				return ErrEnded
+			}
+			r.Take(packet)
+		case <-ticker.C:
+			for range pace.Due() {
+				r.Next(frame)
+				if err := write(frame); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+// ErrEnded means that no more packets come.
+var ErrEnded = errors.New("no more sound")
 
 // playout is the decoded audio waiting to be played. How much waits is how far the call lags,
 // and also what a late packet can be bridged with. The queue grows by itself when packets come late, because

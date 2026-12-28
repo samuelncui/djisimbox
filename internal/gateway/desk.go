@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/samuelncui/djisimbox/internal/assistant"
+	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/voice"
@@ -240,7 +241,7 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 	}
 	ticker := time.NewTicker(frameTime)
 	defer ticker.Stop()
-	start, written := time.Now(), 0
+	pace := jitter.StartPace()
 	frame := make([]int16, voice.FrameSamples)
 	for {
 		select {
@@ -273,9 +274,7 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 			}
 		case <-ticker.C:
 			// Play as much as is due.
-			due := int(time.Since(start) / frameTime)
-			written = max(written, due-maxCatchUp)
-			for ; written < due; written++ {
+			for range pace.Due() {
 				d.fill(frame)
 				if err := d.line.Write(frame); err != nil {
 					return over(err)

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -19,9 +20,6 @@ const (
 	opusBitrate = 24000
 	// frameTime is one frame of voice.FrameSamples.
 	frameTime = 20 * time.Millisecond
-	// maxCatchUp frames are written at once after the writer fell behind; more would
-	// only add latency in the card's buffer.
-	maxCatchUp = 2
 )
 
 // audioStats counts what crossed the bridge in each direction, so a log line tells a
@@ -177,28 +175,12 @@ func downlink(ctx context.Context, line Line, peer Peer, stats *audioStats) stri
 		return fmt.Sprintf("Opus decoder: %v", err)
 	}
 	defer func() { stats.tg = receiver.Stats }()
-	frame := make([]int16, voice.FrameSamples)
-	ticker := time.NewTicker(frameTime)
-	defer ticker.Stop()
-	start, written := time.Now(), 0
-	for {
-		select {
-		case <-ctx.Done():
-			return "stopped"
-		case packet, ok := <-peer.Receive():
-			if !ok {
-				return "Telegram audio ended"
-			}
-			receiver.Take(packet)
-		case <-ticker.C:
-			due := int(time.Since(start) / frameTime)
-			written = max(written, due-maxCatchUp)
-			for ; written < due; written++ {
-				receiver.Next(frame)
-				if err := line.Write(frame); err != nil {
-					return fmt.Sprintf("SIM audio: %v", err)
-				}
-			}
-		}
+	switch err := receiver.Play(ctx, peer.Receive(), line.Write); {
+	case ctx.Err() != nil:
+		return "stopped"
+	case errors.Is(err, jitter.ErrEnded):
+		return "Telegram audio ended"
+	default:
+		return fmt.Sprintf("SIM audio: %v", err)
 	}
 }
