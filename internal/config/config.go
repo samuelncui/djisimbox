@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +21,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/samuelncui/djisimbox/internal/link"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 )
 
@@ -56,6 +59,9 @@ type Config struct {
 	Routes      []Route `yaml:"routes"`
 	// Assistant is how the AI speaks and how long it may take, on the SIMs that have rules for it.
 	Assistant Assistant `yaml:"assistant,omitempty"`
+	// Listen makes this machine the hub of a board that has the modems: the address, such as 127.0.0.1:8000,
+	// where it takes the board's connections. Empty means that the modems are plugged in here.
+	Listen string `yaml:"listen,omitempty"`
 	// BotToken is the bot that carries notifications, commands and buttons.
 	BotToken string `yaml:"-"`
 	// Account identifies the API application the phone-call account signs in through;
@@ -63,6 +69,8 @@ type Config struct {
 	Account telegram.Credentials `yaml:"-"`
 	// GeminiKey lets the AI answer calls; empty when it is not set up.
 	GeminiKey string `yaml:"-"`
+	// LinkKey is shared with the board; it is set together with Listen.
+	LinkKey link.Key `yaml:"-"`
 
 	routeIndexes map[string]int
 }
@@ -138,6 +146,7 @@ type secrets struct {
 	Gemini struct {
 		APIKey string `yaml:"api_key"`
 	} `yaml:"gemini"`
+	LinkKey string `yaml:"link_key"`
 }
 
 // Load reads strict YAML configuration and a separate private secrets file.
@@ -221,6 +230,13 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	if parsed.Gemini.APIKey == "" && slices.ContainsFunc(c.Routes, func(r Route) bool { return r.AssistantFile != "" }) {
 		return errors.New("a route with assistant_file needs gemini.api_key in the credentials")
 	}
+	if c.Listen != "" {
+		key, err := link.ParseKey(parsed.LinkKey)
+		if err != nil {
+			return fmt.Errorf("credentials: link_key: %w", err)
+		}
+		c.LinkKey = key
+	}
 	c.BotToken, c.Account, c.GeminiKey = parsed.Telegram.BotToken, account, parsed.Gemini.APIKey
 	return nil
 }
@@ -302,6 +318,9 @@ func (c *Config) validate() error {
 		return errors.New("max_bytes must be between 1024 and 1073741824")
 	}
 
+	if _, _, err := net.SplitHostPort(c.Listen); c.Listen != "" && err != nil {
+		return errors.New("listen must be an address and a port such as 127.0.0.1:8000")
+	}
 	if c.Assistant.Limit < 30*time.Second || c.Assistant.Limit > 10*time.Minute {
 		return errors.New("assistant limit must be between 30s and 10m")
 	}
@@ -349,6 +368,52 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// Board is the configuration of a machine that only has the modems, and leaves the rest to a hub.
+type Board struct {
+	// Hub are the addresses of the hub, wss:// or ws://. They may lead to it on different ways, which are all used.
+	Hub []string `yaml:"hub"`
+	// Key is the hub's link_key.
+	Key string `yaml:"key"`
+	// Connections is how many to keep up in all.
+	Connections int    `yaml:"connections"`
+	RuntimeDir  string `yaml:"runtime_dir"`
+
+	LinkKey link.Key `yaml:"-"`
+}
+
+// LoadBoard reads the configuration of a board, which is private because it has the key.
+func LoadBoard(path string) (*Board, error) {
+	document, err := readFile(path, "config", true)
+	if err != nil {
+		return nil, fmt.Errorf("load configuration: %w", err)
+	}
+	b := &Board{Connections: 4, RuntimeDir: Defaults().RuntimeDir}
+	if err := decodeYAML(document, "config", b); err != nil {
+		return nil, fmt.Errorf("load configuration: %w", err)
+	}
+
+	// The addresses are not quoted in errors, because a path in them can be a secret of its own.
+	if len(b.Hub) == 0 {
+		return nil, errors.New("hub needs at least one address")
+	}
+	for i, address := range b.Hub {
+		u, err := url.Parse(address)
+		if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
+			return nil, fmt.Errorf("hub address %d must begin with wss:// or ws://", i+1)
+		}
+	}
+	if b.Connections < 1 || b.Connections > 32 {
+		return nil, errors.New("connections must be between 1 and 32")
+	}
+	if !filepath.IsAbs(b.RuntimeDir) || filepath.Clean(b.RuntimeDir) != b.RuntimeDir {
+		return nil, errors.New("runtime_dir must be an absolute clean path")
+	}
+	if b.LinkKey, err = link.ParseKey(b.Key); err != nil {
+		return nil, fmt.Errorf("key: %w", err)
+	}
+	return b, nil
+}
+
 func validateRecipients(recipients []string) error {
 	// Canonical user IDs prevent duplicate delivery through alternate spellings.
 	found := make(map[string]struct{}, len(recipients))
@@ -388,7 +453,7 @@ func readFile(path, kind string, private bool) ([]byte, error) {
 		return nil, fmt.Errorf("%s file must be regular", kind)
 	}
 	if private && info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("secrets file must have no group or other permissions")
+		return nil, fmt.Errorf("%s file must have no group or other permissions", kind)
 	}
 	if info.Size() > maxFileSize {
 		return nil, fmt.Errorf("%s file exceeds 1 MiB", kind)

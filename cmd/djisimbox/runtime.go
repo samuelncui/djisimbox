@@ -18,7 +18,6 @@ import (
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/gateway"
-	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/telegram"
 	"github.com/samuelncui/djisimbox/internal/tgcalls"
@@ -102,8 +101,21 @@ func statusListener(dir string, pending *queue.Queue) (*http.Server, net.Listene
 	return server, listener, nil
 }
 
+// source is where the modems are.
+type source struct {
+	Inbox app.Inbox
+	Modem gateway.Modem
+	Audio gateway.Audio
+}
+
+// soundCards are those of the modems plugged in here.
+func soundCards() gateway.SoundCards {
+	return gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
+		Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}
+}
+
 func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue,
-	inbox *modem.Client, logger *slog.Logger) error {
+	modems source, logger *slog.Logger) error {
 	// Join both the application and local status server before returning from shutdown.
 	server, listener, err := statusListener(cfg.RuntimeDir, pending)
 	if err != nil {
@@ -142,9 +154,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		speaker, language := cfg.Speaker()
 		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey, Voice: speaker, Language: language}}
 	}
-	calls := gateway.New(cfg, inbox, phone, chat,
-		gateway.SoundCards{Pairer: voice.Pairer{ADB: voice.RunADB}, ADB: voice.RunADB,
-			Runtime: voice.Runtime{Dir: voice.RuntimeDir, ADB: voice.RunADB}}, helper, logger)
+	calls := gateway.New(cfg, modems.Modem, phone, chat, modems.Audio, helper, logger)
 	jobs = append(jobs, func(ctx context.Context) error {
 		setCommands(ctx, bot, calls.Commands(), logger)
 		return bot.Poll(ctx, logger, calls.Message, calls.Press)
@@ -165,7 +175,7 @@ func runWithStatus(ctx context.Context, cfg *config.Config, pending *queue.Queue
 		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger))
 		forward = calls
 	}
-	go func() { results <- app.Run(ctx, cfg, pending, inbox, bot, forward, logger, jobs...) }()
+	go func() { results <- app.Run(ctx, cfg, pending, modems.Inbox, bot, forward, logger, jobs...) }()
 	first := <-results
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)

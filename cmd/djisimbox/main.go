@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/link"
 	"github.com/samuelncui/djisimbox/internal/modem"
 	"github.com/samuelncui/djisimbox/internal/queue"
 	"github.com/samuelncui/djisimbox/internal/setup"
@@ -55,18 +56,25 @@ func main() {
 func execute(args []string, logger *slog.Logger) error {
 	// Parse one explicit operation rather than starting a daemon on an accidental invocation.
 	if len(args) == 0 {
-		return errors.New("usage: djisimbox {run|check|status|setup|version} [-config /etc/djisimbox/config.yaml]")
+		return errors.New("usage: djisimbox {run|check|status|setup|board|link-key|version} [-config /etc/djisimbox/config.yaml]")
 	}
 	command := args[0]
 	if command == "version" {
 		fmt.Fprintln(os.Stdout, version)
 		return nil
 	}
+	if command == "link-key" {
+		fmt.Fprintln(os.Stdout, link.NewKey())
+		return nil
+	}
 	if command == "setup" {
 		return runSetup(args[1:], logger)
 	}
+	if command == "board" {
+		return runBoard(args[1:], logger)
+	}
 	if command != "run" && command != "check" && command != "status" {
-		return errors.New("unknown command; choose run, check, status, setup, or version")
+		return errors.New("unknown command; choose run, check, status, setup, board, link-key, or version")
 	}
 	flags := flag.NewFlagSet("djisimbox "+command, flag.ContinueOnError)
 	path := flags.String("config", "/etc/djisimbox/config.yaml", "configuration file")
@@ -82,6 +90,11 @@ func execute(args []string, logger *slog.Logger) error {
 	}
 	if command == "status" {
 		return printStatus(context.Background(), cfg.RuntimeDir)
+	}
+
+	// A hub has its modems on a board.
+	if cfg.Listen != "" {
+		return runHub(cfg, command, logger)
 	}
 
 	// Check the host protection before connecting to or enabling any modem.
@@ -141,24 +154,39 @@ func execute(args []string, logger *slog.Logger) error {
 		}{ConfiguredSIMs: len(cfg.Routes), Modems: devices, CallAudio: audios})
 	}
 
-	// Runtime metadata belongs on tmpfs; even accidental disk-based configuration is rejected.
-	if err := prepareRuntime(cfg.RuntimeDir); err != nil {
+	return runService(ctx, cfg, source{Inbox: inbox, Modem: inbox, Audio: soundCards()}, logger)
+}
+
+// runService runs the program with modems that are here or on a board.
+func runService(ctx context.Context, cfg *config.Config, modems source, logger *slog.Logger) error {
+	unlock, err := lockRuntime(cfg.RuntimeDir)
+	if err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(cfg.RuntimeDir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return fmt.Errorf("open service lock: %w", err)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another djisimbox instance owns this runtime directory")
-	}
+	defer unlock()
 	pending, err := queue.New(cfg.MaxPending, cfg.MaxBytes)
 	if err != nil {
 		return err
 	}
 	logger.Info("djisimbox started", "version", version, "storage", "memory", "configured_sims", len(cfg.Routes))
-	return runWithStatus(ctx, cfg, pending, inbox, logger)
+	return runWithStatus(ctx, cfg, pending, modems, logger)
+}
+
+// lockRuntime prepares the runtime directory, which belongs to one instance until the returned function is called.
+func lockRuntime(dir string) (func(), error) {
+	// Runtime metadata belongs on tmpfs; even accidental disk-based configuration is rejected.
+	if err := prepareRuntime(dir); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open service lock: %w", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, errors.New("another djisimbox instance owns this runtime directory")
+	}
+	return func() { lock.Close() }, nil
 }
 
 // routeFlags collects every repeated -route option.

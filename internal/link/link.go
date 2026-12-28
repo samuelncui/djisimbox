@@ -256,6 +256,15 @@ func (p *Peer) Up() bool {
 	return s != nil && len(p.best(s)) > 0
 }
 
+// CloseConnections ends all connections; the end that dials makes new ones.
+func (p *Peer) CloseConnections() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for c := range p.conns {
+		c.stop()
+	}
+}
+
 // pace is how often to ping, and how long a connection may be silent.
 func (p *Peer) pace() (every, patience time.Duration) {
 	if p.busy() {
