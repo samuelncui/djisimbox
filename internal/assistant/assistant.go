@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/samuelncui/djisimbox/internal/agent"
 )
 
 const (
@@ -67,11 +69,12 @@ type Client struct {
 	url string
 }
 
-// Brief is what the model has to know for a call.
+// Brief is what the model has to know for a call: the owner's Rules, in plain words, for one that comes in, and the Callee
+// and a Guide for one that it makes.
 type Brief struct {
-	// Text is in plain words: the owner's rules for incoming calls or, with Outgoing, who is called and the task.
-	Text     string
-	Outgoing bool
+	Rules  string
+	Callee string
+	Guide  *agent.Guide
 	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag it speaks natively. Without a language
 	// the voices speak every language with an American accent, whatever the text says.
 	Voice, Language string
@@ -113,7 +116,7 @@ func (c Client) Start(ctx context.Context, brief Brief) (*Talk, error) {
 	conn.SetReadLimit(maxMessage)
 
 	// Set the conversation up; Gemini refuses a bad key or setting by closing the connection.
-	t := &Talk{conn: conn, words: phrasesFor(brief.Language, brief.Outgoing), outgoing: brief.Outgoing, events: make(chan any, 256)}
+	t := &Talk{conn: conn, words: phrasesFor(brief.Language, brief.Guide != nil), outgoing: brief.Guide != nil, events: make(chan any, 256)}
 	t.closed, t.stop = context.WithCancel(context.Background())
 	err = t.write(ctx, map[string]any{"setup": setup(t.words, brief)})
 	var first message
@@ -142,14 +145,14 @@ func setup(words phrases, brief Brief) object {
 			"parameters": object{"type": "OBJECT", "properties": properties, "required": required}}
 	}
 	text := func(description string) object { return object{"type": "STRING", "description": description} }
-	if brief.Outgoing && brief.Owner != "" {
+	if brief.Guide != nil && brief.Owner != "" {
 		words.summary += " " + writtenIn(brief.Owner)
 		words.purpose += " " + writtenIn(brief.Owner)
 	}
 
 	// Whoever calls has to say what it is about; who is called knows less of it than the model.
 	signals := []object{signal(hangUpSignal, words.hangUp, []string{"summary"}, object{"summary": text(words.summary)})}
-	if brief.Outgoing {
+	if brief.Guide != nil {
 		signals = append(signals,
 			signal(transferSignal, words.transfer, []string{"purpose"}, object{"purpose": text(words.purpose)}),
 			signal(keysSignal, words.pressKeys, []string{"keys"}, object{"keys": text(words.keys)}))
@@ -165,12 +168,20 @@ func setup(words phrases, brief Brief) object {
 		"model": model,
 		"generationConfig": object{"responseModalities": []string{"AUDIO"},
 			"speechConfig": object{"languageCode": brief.Language, "voiceConfig": object{"voice": brief.Voice}}},
-		"systemInstruction":        object{"parts": []object{{"text": words.frame + brief.Text}}},
+		"systemInstruction":        object{"parts": []object{{"text": words.frame + brief.text(words)}}},
 		"inputAudioTranscription":  object{},
 		"outputAudioTranscription": object{},
 		"realtimeInputConfig":      object{"automaticActivityDetection": object{"silenceDurationMs": silenceMS, "prefixPaddingMs": 100}},
 		"tools":                    []object{{"functionDeclarations": signals}},
 	}
+}
+
+// text is what the model goes by, as it reads it.
+func (b Brief) text(words phrases) string {
+	if b.Guide == nil {
+		return b.Rules
+	}
+	return words.callee + b.Callee + "\n" + b.Guide.Text(words.guide)
 }
 
 // The names of the signals.

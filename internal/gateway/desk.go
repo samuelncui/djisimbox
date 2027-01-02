@@ -67,7 +67,7 @@ func (g *Gateway) startAssistant(ctx context.Context, call simbox.Call, user int
 	var talk Talk
 	if err == nil {
 		voice, language := g.cfg.Speaker("")
-		talk, err = g.assistant.Start(ctx, assistant.Brief{Text: string(rules), Voice: voice, Language: language})
+		talk, err = g.assistant.Start(ctx, assistant.Brief{Rules: string(rules), Voice: voice, Language: language})
 	}
 	if err == nil {
 		return talk

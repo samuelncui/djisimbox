@@ -197,7 +197,7 @@ func TestAssistantAnswersAndHangsUp(t *testing.T) {
 		!strings.HasSuffix(records[0], "\n\nSummary: Loan offer, turned down\n\nAI: Hello?\nCaller: We have a loan for you.\nAI: No, thank you. Goodbye.") {
 		t.Errorf("records %q", records)
 	}
-	if want := (assistant.Brief{Text: "Be brief.", Voice: "Kore", Language: "en-US"}); h.helper.briefs[0] != want ||
+	if want := (assistant.Brief{Rules: "Be brief.", Voice: "Kore", Language: "en-US"}); h.helper.briefs[0] != want ||
 		!strings.Contains(h.logs.String(), "audio_in=7") || !strings.Contains(h.logs.String(), "answers=1") ||
 		strings.Contains(h.logs.String(), "answer_ms=0 ") || strings.Contains(h.logs.String(), "sim_loudest=0 ") {
 		t.Errorf("briefs %+v, logs %s", h.helper.briefs, h.logs.String())

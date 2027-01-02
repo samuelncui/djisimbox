@@ -45,6 +45,8 @@ type words struct {
 	errandBegun, errandWithdrawn, errandOver, errandLost, errandFailed string
 	// The same for a call at a later time.
 	errandScheduled, errandCanceled, errandMissed string
+	// The headings of the guide that the AI has for such a call.
+	guide [5]string
 	// What to say when a SIM stops receiving, with noModem, noNetwork, noLink or seeLog as the reason, and when it is
 	// back.
 	simLost, simBack, noNetwork string
@@ -110,12 +112,14 @@ var replies = map[string]words{
 		errandBegun:     "AI 现在打电话。如果要停止，请发 /hangup。",
 		errandWithdrawn: "agent 取消了。AI 不打这个电话。",
 		errandOver:      "这个电话已经打过或者取消了。",
-		errandLost:      "AI 在通话中断线了。任务可能没有办完。",
+		errandLost:      "AI 在通话中断线了。事情可能没有办完。",
 		errandFailed:    "AI 没有准备好，所以没有拨号。细节在设备的日志里。",
 
 		errandScheduled: "这个电话已经定好，离现在还有 %s。到了时间，AI 会打。",
 		errandCanceled:  "你取消了。AI 不打这个电话。",
-		errandMissed:    "AI 没有打这个定时电话，以后也不会再打。可能是线路被占用，卡不能用，程序没有运行，或者设置改过。",
+		errandMissed:    "AI 没有打这个定时电话，以后也不会再打。可能是线路被占用，卡不能用，程序没有运行，或者设置、程序版本改过。",
+
+		guide: [...]string{"替谁打: ", "要办的事: ", "可以说的: ", "可以答应的: ", "其他情况:"},
 
 		calling:    "我先打给你。你接起后，我再拨号。",
 		menuCall:   "打电话",
@@ -177,12 +181,14 @@ var replies = map[string]words{
 		errandBegun:     "The AI makes the call now. To stop it, send /hangup.",
 		errandWithdrawn: "The agent canceled it. The AI does not make this call.",
 		errandOver:      "This call was made or canceled already.",
-		errandLost:      "The AI lost its connection during the call. It is possible that the task is not done.",
+		errandLost:      "The AI lost its connection during the call. It is possible that the matter is not done.",
 		errandFailed:    "The AI was not ready, so it did not dial. The log of the device has the details.",
 
 		errandScheduled: "This call is settled. It is %s until then, and the AI will make it at that time.",
 		errandCanceled:  "You canceled it. The AI does not make this call.",
-		errandMissed:    "The AI did not make this scheduled call, and will not make it later. It is possible that the line was busy, that the SIM could not be used, that the program did not run or that the settings were changed.",
+		errandMissed:    "The AI did not make this scheduled call, and will not make it later. It is possible that the line was busy, that the SIM could not be used, that the program did not run or that the settings or the version of the program were changed.",
+
+		guide: [...]string{"For: ", "Goal: ", "May say: ", "May agree to: ", "Other cases:"},
 
 		calling:    "I call you first. I dial the number after you answer.",
 		menuCall:   "Make a call",

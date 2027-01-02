@@ -87,10 +87,10 @@ func (g *Gateway) loadErrands() error {
 		e := newErrand(a.ID, a.User, route, a.Label, a.Task)
 		e.message, e.asked = a.Message, time.Time{} // It does not count as a new request.
 		g.errands.list = append(g.errands.list, e)
-		if !known || route.CallsOff() || route.Recipients[0] != strconv.FormatInt(a.User, 10) {
-			// The SIM is somebody else's now, or nobody calls from it.
+		if !known || route.CallsOff() || a.Task.Guide.Goal == "" || route.Recipients[0] != strconv.FormatInt(a.User, 10) {
+			// The SIM is somebody else's now, or nobody calls from it, or an earlier version wrote the file.
 			e.route.ICCID = a.ICCID
-			e.refuse(agent.Missed, "the owner changed the configuration of the SIM")
+			e.refuse(agent.Missed, "the configuration or the version of the program has changed")
 		}
 	}
 	return g.saveErrands()

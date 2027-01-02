@@ -32,9 +32,11 @@ const (
 	// is taken or the SIM cannot be used.
 	maxAhead = 30 * 24 * time.Hour
 	tooLate  = 10 * time.Minute
-	// maxCallee and maxTask bound what an agent writes, in characters, so that the user can see all of it in one message.
+	// maxCallee and maxGuide bound what an agent writes, in characters, so that the user can see all of it in one message.
 	maxCallee = 80
-	maxTask   = 1500
+	maxGuide  = 1500
+	// minBranches is one for when the goal cannot be reached, and one for another turn.
+	minBranches = 2
 	// defaultMinutes and maxMinutes are how long a call for an agent may take. Gemini ends a connection after about 10,
 	// which begin before the phone rings.
 	defaultMinutes = 5
@@ -365,7 +367,7 @@ func (g *Gateway) missed(e *errand) {
 func (g *Gateway) notice(e *errand) (string, telegram.Keyboard) {
 	call, w := e.read(), g.words()
 	text := telegram.FormatErrand(telegram.Errand{Language: g.cfg.Language, Label: e.label, Number: e.task.Number,
-		Callee: e.task.Callee, Task: e.task.Task, At: e.task.At, Minutes: e.task.MaxMinutes, Spoken: e.task.Language})
+		Callee: e.task.Callee, Guide: e.task.Guide.Text(g.words().guide), At: e.task.At, Minutes: e.task.MaxMinutes, Spoken: e.task.Language})
 	now := w.errandBegun
 	var keyboard telegram.Keyboard
 	switch {
@@ -395,7 +397,9 @@ func (g *Gateway) attend(e *errand) {
 	// One that the configuration does not allow any more is over already.
 	if e.read().State == agent.Ended {
 		g.missed(e)
-		g.show(e)
+		if e.task.Guide.Goal != "" { // Otherwise only its message still has what an earlier version was told.
+			g.show(e)
+		}
 		return
 	}
 
@@ -559,7 +563,6 @@ func visible(text string) string {
 func checkTask(task agent.Task, now time.Time) (agent.Task, error) {
 	task.Number = normalize(task.Number)
 	task.Callee = strings.Join(strings.Fields(visible(task.Callee)), " ")
-	task.Task = blankLines.ReplaceAllString(strings.TrimSpace(visible(task.Task)), "\n\n")
 	if task.MaxMinutes == 0 {
 		task.MaxMinutes = defaultMinutes
 	}
@@ -568,8 +571,6 @@ func checkTask(task agent.Task, now time.Time) (agent.Task, error) {
 		return task, errors.New("number must be a phone number such as +6591234567; emergency numbers and service codes are refused")
 	case task.Callee == "" || utf8.RuneCountInString(task.Callee) > maxCallee:
 		return task, fmt.Errorf("callee must say who is called in at most %d characters", maxCallee)
-	case task.Task == "" || utf8.RuneCountInString(task.Task) > maxTask:
-		return task, fmt.Errorf("task must say what to do on the call in at most %d characters", maxTask)
 	case !languageTag.MatchString(task.Language):
 		return task, errors.New("language must be the tag of the language to begin in, with its region, such as en-US, zh-CN or ja-JP")
 	case task.MaxMinutes < 1 || task.MaxMinutes > maxMinutes:
@@ -578,7 +579,38 @@ func checkTask(task agent.Task, now time.Time) (agent.Task, error) {
 		return task, fmt.Errorf("at must be a time within the next %d days; the clock of the program shows %s. Leave it out for a call at once",
 			maxAhead/(24*time.Hour), now.In(task.At.Location()).Format(time.RFC3339))
 	}
-	return task, nil
+	guide, err := checkGuide(task.Guide)
+	task.Guide = guide
+	return task, err
+}
+
+// checkGuide cleans a guide, or tells the agent what it lacks.
+func checkGuide(guide agent.Guide) (agent.Guide, error) {
+	// The two turns that every call can take are named, because an agent thinks of the good one only.
+	if len(guide.Branches) < minBranches {
+		return guide, fmt.Errorf("guide.branches needs at least %d entries: what the AI does when the goal cannot be reached, "+
+			"and when somebody else answers or asks for something that you can foresee", minBranches)
+	}
+	type part struct {
+		name string
+		text *string
+	}
+	parts := []part{{"for_whom", &guide.ForWhom}, {"goal", &guide.Goal}, {"may_say", &guide.MaySay}, {"may_agree", &guide.MayAgree}}
+	guide.Branches = slices.Clone(guide.Branches)
+	for i := range guide.Branches {
+		parts = append(parts, part{"branches.if", &guide.Branches[i].If}, part{"branches.then", &guide.Branches[i].Then})
+	}
+
+	for _, part := range parts {
+		*part.text = blankLines.ReplaceAllString(strings.TrimSpace(visible(*part.text)), "\n\n")
+		if *part.text == "" {
+			return guide, fmt.Errorf("guide.%s is empty; the AI knows nothing but the guide, so say it even if there is nothing special", part.name)
+		}
+	}
+	if length := utf8.RuneCountInString(guide.Text([5]string{})); length > maxGuide {
+		return guide, fmt.Errorf("the guide has %d characters, more than %d; leave out what the call does not need", length, maxGuide)
+	}
+	return guide, nil
 }
 
 // errandRoute finds the SIM that an agent chose by its name or number. Without a choice, there must be only one to
@@ -640,7 +672,7 @@ func (g *Gateway) run(ctx, service context.Context, e *errand) {
 		return
 	}
 	voice, language := g.cfg.Speaker(e.task.Language)
-	talk, err := g.assistant.Start(ctx, assistant.Brief{Text: e.task.Callee + "\n\n" + e.task.Task, Outgoing: true,
+	talk, err := g.assistant.Start(ctx, assistant.Brief{Callee: e.task.Callee, Guide: &e.task.Guide,
 		Voice: voice, Language: language, Owner: g.cfg.Language})
 	switch {
 	case err == nil:
@@ -655,7 +687,7 @@ func (g *Gateway) run(ctx, service context.Context, e *errand) {
 		return
 	default:
 		g.log.Warn("assistant not started; no call is made", "error", err)
-		record.Problem, problem = g.words().errandFailed, "the AI that talks on calls could not be reached, so nobody was called"
+		record.Problem, problem = g.words().errandFailed, "nobody was called, because the AI that talks on calls did not start: "+err.Error()
 		return
 	}
 	defer talk.Close()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -100,8 +101,9 @@ func TestAnAgentMakesACall(t *testing.T) {
 	if text, failed := use(t, session, "list_sims", nil); failed || !strings.Contains(text, `"sim":"work"`) {
 		t.Errorf("SIMs %s", text)
 	}
-	task := Task{SIM: "work", Number: "+6591234567", Callee: "诊所", Task: "约时间\n周三", Language: "zh-CN", MaxMinutes: 7,
-		At: time.Date(2027, 3, 1, 10, 0, 0, 0, time.FixedZone("", 8*3600))}
+	task := Task{SIM: "work", Number: "+6591234567", Callee: "诊所", Language: "zh-CN", MaxMinutes: 7,
+		Guide: Guide{"李女士", "约时间\n周三", "姓名", "三点以后", []Branch{{"周三满了", "问别的日子"}, {"要证件号", "到时候带去"}}},
+		At:    time.Date(2027, 3, 1, 10, 0, 0, 0, time.FixedZone("", 8*3600))}
 	arguments := map[string]any{}
 	data, _ := json.Marshal(task)
 	if err := json.Unmarshal(data, &arguments); err != nil {
@@ -126,21 +128,23 @@ func TestAnAgentMakesACall(t *testing.T) {
 
 func TestAnAgentReadsWhyNot(t *testing.T) {
 	session := connect(t, &fakeCalls{})
-	if text, failed := use(t, session, "place_call", map[string]any{"number": "995", "callee": "x", "task": "x", "language": "en-US"}); !failed || text != "emergency numbers are refused" {
+	if text, failed := use(t, session, "place_call", map[string]any{"number": "995", "callee": "x", "language": "en-US",
+		"guide": map[string]any{"for_whom": "x", "goal": "x", "may_say": "x", "may_agree": "x", "branches": []any{map[string]any{"if": "x", "then": "x"}}}}); !failed || text != "emergency numbers are refused" {
 		t.Errorf("refused with %q", text)
 	}
 	if text, failed := use(t, session, "get_call", map[string]any{"id": "../sims"}); !failed || text != "there is no such call" {
 		t.Errorf("refused with %q", text)
 	}
-	if text, failed := use(t, session, "place_call", map[string]any{"number": "+6591234567"}); !failed {
-		t.Errorf("a call without a task was accepted: %q", text)
+	if text, failed := use(t, session, "place_call", map[string]any{"number": "+6591234567", "callee": "x", "language": "en-US",
+		"guide": map[string]any{"goal": "x"}}); !failed || !strings.Contains(text, "for_whom") {
+		t.Errorf("a guide with one part was accepted: %q", text)
 	}
 }
 
 // sameButTime compares tasks whose times may be written in different zones.
 func sameButTime(a, b Task) bool {
 	a.At, b.At = time.Time{}, time.Time{}
-	return a == b
+	return reflect.DeepEqual(a, b)
 }
 
 func TestOnlyWhoKnowsTheTokenIsServed(t *testing.T) {
@@ -180,5 +184,36 @@ func TestAnAgentGoesOnAfterARestart(t *testing.T) {
 	service = Handler(&fakeCalls{}, token, "test")
 	if text, failed := use(t, session, "list_sims", nil); failed || !strings.Contains(text, "work") {
 		t.Errorf("after the restart: %s", text)
+	}
+}
+
+func TestTheExamplesAreCompleteCalls(t *testing.T) {
+	// An agent copies their form, so they have to be right. Some agents read no more than 2000 characters of a description.
+	session := connect(t, &fakeCalls{})
+	tools, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		if len([]rune(tool.Description)) > 2000 {
+			t.Errorf("the description of %s has %d characters", tool.Name, len([]rune(tool.Description)))
+		}
+	}
+	found := 0
+	for line := range strings.Lines(Examples) {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var call map[string]any
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatal(err)
+		}
+		if text, failed := use(t, session, "place_call", call); failed {
+			t.Errorf("example refused: %s", text)
+		}
+		found++
+	}
+	if found != 2 {
+		t.Errorf("%d examples", found)
 	}
 }

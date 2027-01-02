@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/samuelncui/djisimbox/internal/agent"
 )
 
-var rules = Brief{Text: "rules", Voice: "voice", Language: "zh-CN"}
+var rules = Brief{Rules: "rules", Voice: "voice", Language: "zh-CN"}
 
 // server plays Gemini: it accepts the setup and then does as script says.
 func server(t *testing.T, script func(send func(string), receive func() map[string]any)) (Client, chan map[string]any) {
@@ -70,7 +72,7 @@ func TestSetup(t *testing.T) {
 		send(`{"setupComplete":{}}`)
 		receive()
 	})
-	talk, err := client.Start(context.Background(), Brief{Text: "THE OWNER'S RULES", Voice: "voice", Language: "zh-CN"})
+	talk, err := client.Start(context.Background(), Brief{Rules: "THE OWNER'S RULES", Voice: "voice", Language: "zh-CN"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,9 +234,14 @@ func TestPhrasesAreComplete(t *testing.T) {
 			for i := range v.NumField() {
 				// Who is called does not have to say what it is about, and nobody who calls is a menu.
 				name := v.Type().Field(i).Name
-				unused := !out && (name == "pressKeys" || name == "keys" || name == "pressed")
+				unused := !out && (name == "pressKeys" || name == "keys" || name == "pressed" || name == "callee")
 				if field := v.Field(i); field.Kind() == reflect.String && field.String() == "" && !unused {
 					t.Errorf("%s, outgoing %v, has no %s", language, out, name)
+				}
+			}
+			for n, text := range phrasesFor(language, out).guide {
+				if out && text == "" {
+					t.Errorf("%s has no heading %d", language, n)
 				}
 			}
 			for n, text := range phrasesFor(language, out).notices {
@@ -255,7 +262,8 @@ func TestAnOutgoingCallHasATask(t *testing.T) {
 		send(`{"toolCall":{"functionCalls":[{"id":"2","name":"transfer_to_owner","args":{"purpose":"要本人确认"}}]}}`)
 		answers <- receive()
 	})
-	talk, err := client.Start(context.Background(), Brief{Text: "THE TASK", Outgoing: true, Voice: "voice", Language: "zh-CN", Owner: "en"})
+	talk, err := client.Start(context.Background(), Brief{Callee: "诊所", Guide: &agent.Guide{ForWhom: "李女士", Goal: "洗牙",
+		MaySay: "老病人", MayAgree: "周三", Branches: []agent.Branch{{If: "满了", Then: "改天"}, {If: "要押金", Then: "不付"}}}, Voice: "voice", Language: "zh-CN", Owner: "en"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,13 +272,17 @@ func TestAnOutgoingCallHasATask(t *testing.T) {
 	// The model hears that it calls someone, and has keys to press.
 	setup := (<-setups)["setup"].(map[string]any)
 	system := setup["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.HasPrefix(system, "你替机主打一通电话") || !strings.HasSuffix(system, "\nTHE TASK") {
+	if !strings.HasPrefix(system, "你替机主打一通电话") || !strings.HasSuffix(system, "\n打给谁：诊所\n替谁打：李女士\n要办的事：洗牙\n可以告诉对方的：老病人\n可以答应和不能答应的：周三\n遇到这些情况就这样做：\n- 满了 → 改天\n- 要押金 → 不付") {
 		t.Errorf("instructions %q", system)
 	}
 	if functions := setup["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any); len(functions) != 3 {
 		t.Errorf("functions %v", functions)
-	} else if first, _ := json.Marshal(functions[0]); !strings.Contains(string(first), "Write this in English") {
-		t.Errorf("the owner may not be able to read the summary: %s", first)
+	} else {
+		for _, function := range functions[:2] {
+			if data, _ := json.Marshal(function); !strings.Contains(string(data), "Write this in English") {
+				t.Errorf("the owner may not be able to read what the AI writes for them: %s", data)
+			}
+		}
 	}
 
 	// Who is called need not say who they are or what they want for a transfer.

@@ -46,7 +46,7 @@ type wording struct {
 	// of the conversation.
 	transfer, assisted, caller, purpose, summary, callerSaid, assistantSaid string
 	// The same on a call that the AI placed, and the message about one.
-	placed, calleeSaid, request, fromSIM, callee, task, atMost, spoken, chinese, english, cancel string
+	placed, calleeSaid, request, fromSIM, callee, atMost, spoken, chinese, english, cancel string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -67,7 +67,7 @@ var wordings = map[string]wording{
 		simAsk: "用哪张卡？", recent: "最近联系的号码：",
 		transfer: "AI 转接", assisted: "AI 接听，时长 ",
 		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: ",
-		placed: "AI 拨打，时长 ", calleeSaid: "对方: ", request: "AI 打电话", fromSIM: "用这张卡: ", callee: "打给: ", task: "任务: ",
+		placed: "AI 拨打，时长 ", calleeSaid: "对方: ", request: "AI 打电话", fromSIM: "用这张卡: ", callee: "打给: ",
 		atMost: "时长: 最多 %d 分钟", spoken: "语言: ", chinese: "中文", english: "英语", cancel: "取消"},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
@@ -86,7 +86,7 @@ var wordings = map[string]wording{
 		simAsk: "From which SIM?", recent: "Recent numbers:",
 		transfer: "Call from the AI", assisted: "Answered by the AI, duration ",
 		caller: "Caller: ", purpose: "About: ", summary: "Summary: ", callerSaid: "Caller: ", assistantSaid: "AI: ",
-		placed: "Made by the AI, duration ", calleeSaid: "Other side: ", request: "Call by the AI", fromSIM: "From: ", callee: "To: ", task: "Task: ",
+		placed: "Made by the AI, duration ", calleeSaid: "Other side: ", request: "Call by the AI", fromSIM: "From: ", callee: "To: ",
 		atMost: "Duration: at most %d minutes", spoken: "Language: ", chinese: "Chinese", english: "English", cancel: "Cancel"},
 }
 
@@ -531,8 +531,8 @@ func parseChoice(data, call, sms string) (Ask, string) {
 // Errand is a call that the AI makes for an agent.
 type Errand struct {
 	Language string
-	// Label names the SIM, Number and Callee who is called, and Task is all that the AI will know about it.
-	Label, Number, Callee, Task string
+	// Label names the SIM, Number and Callee who is called, and Guide is all that the AI knows about it.
+	Label, Number, Callee, Guide string
 	// At is when to call, zero for at once; Minutes is how long the call may take, and Spoken the tag of the
 	// language that the AI begins in.
 	At      time.Time
@@ -540,12 +540,12 @@ type Errand struct {
 	Spoken  string
 }
 
-// FormatErrand renders what the owner of the SIM is told of such a call. The facts come last, where nothing in the task can
+// FormatErrand renders what the owner of the SIM is told of such a call. The facts come last, where nothing in the guide can
 // pass for them. ParseHeader stops at the blank line under the title, so that a comment written in reply is not sent to the
 // number as an SMS.
 func FormatErrand(r Errand) string {
 	w := wordingFor(r.Language)
-	text := w.request + "\n\n" + w.task + strings.ToValidUTF8(r.Task, "�") + "\n\n" + w.callee + headerValue(r.Callee) +
+	text := w.request + "\n\n" + strings.ToValidUTF8(r.Guide, "�") + "\n\n" + w.callee + headerValue(r.Callee) +
 		"\n" + w.number + headerValue(r.Number) + "\n" + w.fromSIM + headerValue(r.Label)
 	if !r.At.IsZero() {
 		text += "\n" + w.time + r.At.Format(timeFormat)
