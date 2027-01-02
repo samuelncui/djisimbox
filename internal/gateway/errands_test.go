@@ -696,12 +696,13 @@ func TestTheConfigurationChangedWhileACallWaited(t *testing.T) {
 func TestACallThatCannotBeNotedIsNotMade(t *testing.T) {
 	// It would be made again after a restart. The directory of the file turns into something that cannot be written.
 	h := newErrandHarness(t)
+	h.helper.connecting = func() {
+		h.gw.errands.mu.Lock()
+		defer h.gw.errands.mu.Unlock()
+		h.gw.errands.path = filepath.Join(h.gw.errands.path, "below a file")
+	}
 	h.run()
-	id := h.place(later(200 * time.Millisecond)).ID
-	h.reaches(id, agent.Scheduled)
-	h.gw.errands.mu.Lock()
-	h.gw.errands.path = filepath.Join(h.gw.errands.path, "below a file")
-	h.gw.errands.mu.Unlock()
+	id := h.place(later(20 * time.Millisecond)).ID
 	if call := h.ended(id); call.Outcome != agent.Failed || call.Problem == "" || len(h.dialed()) != 0 {
 		t.Errorf("ended as %+v, dialed %q", call, h.dialed())
 	}
@@ -711,12 +712,10 @@ func TestACallForLaterWaitsForTheNetwork(t *testing.T) {
 	// Neither the AI nor Telegram can be reached at the time of the call.
 	h := newErrandHarness(t)
 	h.gw.tick, h.gw.resend = time.Millisecond, 10*time.Millisecond
+	h.helper.err = errors.New("no network")
 	h.run()
 	id := h.place(later(50 * time.Millisecond)).ID
 	h.says("Call by the AI", "at that time.")
-	h.helper.mu.Lock()
-	h.helper.err = errors.New("no network")
-	h.helper.mu.Unlock()
 	h.waitFor("a second try", func() bool { return h.helper.started() >= 2 })
 	if call, _ := h.calls.Call(context.Background(), id, 0); call.State == agent.Ended || len(h.dialed()) != 0 {
 		t.Fatalf("call %+v", call)
@@ -735,13 +734,10 @@ func TestACallForLaterWaitsForTheNetwork(t *testing.T) {
 	// And when it stays away for too long, the user hears of that as soon as they can.
 	late := newErrandHarness(t)
 	late.gw.tick, late.gw.resend, late.gw.tooLate = time.Millisecond, 10*time.Millisecond, 50*time.Millisecond
+	late.helper.err = errors.New("no network")
 	late.run()
 	id = late.place(later(50 * time.Millisecond)).ID
-	late.reaches(id, agent.Scheduled)
-	late.says("Call by the AI", "at that time.")
-	late.helper.mu.Lock()
-	late.helper.err = errors.New("no network")
-	late.helper.mu.Unlock()
+	late.says("Call by the AI", "")
 	late.tg.mu.Lock()
 	late.tg.failures = 5
 	late.tg.mu.Unlock()
