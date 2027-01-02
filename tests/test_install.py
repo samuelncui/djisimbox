@@ -349,6 +349,7 @@ own_files "$FIXTURE/config"
 
     def test_role_is_read_from_the_configuration(self):
         for text, role in (("", "all"), ("version: 2\nrole: server\n", "server"), ('role: "modem"  # here\n', "modem"),
+                           ('"role" : server\n', "server"),
                            ("routes:\n  - role: server\n", "all")):
             (self.config / "config.yaml").write_text(text)
             result = self.bash('config_role "$FIXTURE/config/config.yaml"')

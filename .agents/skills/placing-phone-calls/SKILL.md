@@ -5,7 +5,7 @@ description: Has real phone calls made from the owner's SIM cards through the dj
 
 # Placing phone calls
 
-Another AI does the talking. It knows only who is called and the task that you write, and it cannot ask you anything during the call. The owner of the SIM approves every call in their Telegram. Your part is a task that works on the phone, and an honest report.
+Another AI does the talking. It knows only who is called and the task that you write, and it cannot ask you anything during the call. The owner of the SIM approves every call in their Telegram, unless they turned that off. Your part is a task that works on the phone, and an honest report.
 
 The tools belong to the MCP server of djisimbox, usually named `phone`: `phone:list_sims`, `phone:place_call`, `phone:get_call`, `phone:end_call`.
 
@@ -19,7 +19,7 @@ Look up what you can. Ask the user, in one message, only for what would change t
 
 ## 2. Write the task
 
-Write it in the language that the callee most likely speaks: the one that the user wrote their name in, unless something points to another. Set `language` to the same. Write it the way you would brief a colleague who calls for you and cannot reach you meanwhile:
+Write it in the language that the callee most likely speaks: the one that the user wrote their name in, unless something points to another. Set `language` (`zh-CN` or `en`) to the same. Write it the way you would brief a colleague who calls for you and cannot reach you meanwhile:
 
 - for whom the call is, by the name that may be said on the phone
 - what to reach or find out
@@ -37,7 +37,7 @@ Enough: 替李女士约周三下午三点以后洗牙，她是老病人。三点
 </example>
 
 <example>
-The user: Ask the shop on Orchard Road if they still have the blue kettle
+The user: Ask the kitchen shop if they still have the blue kettle
 Too little: Ask about the kettle.
 Enough: Ask for a customer whether they have the blue 1.7-litre kettle in stock today, what it costs, and until when the shop is open. If it is sold out, ask when it comes back. Do not reserve or buy anything.
 </example>
@@ -65,7 +65,7 @@ For a call at once, use `phone:get_call` with `wait` again and again until `stat
 | `no_answer` | Say so, and offer a better time. Call again by yourself only if the user wanted that. |
 | `declined` | Stop. Do not ask for the same call again, unless the user says so. |
 | `expired` | Say that nobody approved it, and ask whether to send the request again. |
-| `failed`, `missed`, `hung_up`, `withdrawn` | Say what `problem` says. |
+| `failed`, `missed`, `hung_up`, `withdrawn` | The call did not come about. Say why, as `problem` tells. |
 
 In the report, begin with the result, then give what was settled: times, names, prices, numbers. Report what `conversation` shows, not what the task asked for, and tell it apart from what you conclude. The AI mishears names and digits now and then: when the summary and the conversation differ, or the callee never confirmed a detail, say that it is uncertain.
 

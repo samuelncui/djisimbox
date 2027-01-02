@@ -11,7 +11,7 @@
 
 有意义的改动在验证后推送到 `main`。用户安装的二进制来自 GitHub Release，由标签触发构建，不提交进仓库；`main` 上的 `install.sh` 要能安装最新的 Release。
 
-机器人发给用户的文字按 STE100 的写法：一句只说一件事，先说发生了什么，再说用户要不要做什么；同一样东西始终用同一个名字，例如「模块」「打电话账号」；不写用户看不懂的原因。
+机器人发给用户的文字按 STE100 的写法：一句只说一件事，先说发生了什么，再说用户要不要做什么；同一样东西始终用同一个名字，例如「模块」「打电话账号」；不写用户看不懂的原因。这些文字按语言放在表里，中英文都要写：`internal/gateway/commands.go`、`internal/telegram/format.go`、`internal/setup/text.go`；说给 AI 听的在 `internal/assistant/phrases.go`。
 
 提交前运行 `scripts/check.sh`（文档、安装器、代码和测试，不需要设备），再通读完整 diff 和提交说明，逐个确认值和描述的来源。`scripts/check-secrets.sh` 只能发现已知格式的密钥，不能代替阅读。
 
@@ -29,7 +29,7 @@
 | 模块和主程序分在两台机器 | [docs/split.md](docs/split.md) / [docs/split.zh-CN.md](docs/split.zh-CN.md) | 同上 |
 | 教 AI agent 请求电话的 skill | [.agents/skills/placing-phone-calls/SKILL.md](.agents/skills/placing-phone-calls/SKILL.md) | 随运行包安装；工具本身的说明写在 `internal/agent` |
 | 让 AI agent 打电话 | [docs/agent.md](docs/agent.md) / [docs/agent.zh-CN.md](docs/agent.zh-CN.md) | 同上 |
-| 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论 |
+| 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论和它的依据 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | |
 | 构建、CI 与发布 | [.agents/releasing.md](.agents/releasing.md) | |
 | 系统部署件 | `deploy/` 与 `install.sh` | 新增或改名要同步 `install.sh` 与 `scripts/build-release.py` |

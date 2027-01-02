@@ -350,7 +350,7 @@ func TestACallThatReachesNobody(t *testing.T) {
 		"busy":      {func(h *errandHarness) { h.box.dialTo = simbox.Ended }, nil, agent.NoAnswer, 1, "Result: Missed", ""},
 		"no answer": {func(h *errandHarness) { h.box.dialTo, h.gw.dialTimeout = simbox.Dialing, 50*time.Millisecond }, nil, agent.NoAnswer, 1, "Result: Missed", ""},
 		"dial fails": {func(h *errandHarness) { h.box.dialErr = errors.New("refused") }, nil, agent.Failed, 0,
-			"Result: Could not connect", ""},
+			"Result: Could not connect", "the call could not be placed; the log of the device has the details"},
 		"AI fails": {func(h *errandHarness) { h.helper.err = errors.New("no network") }, nil, agent.Failed, 0,
 			"Could not connect\nThe AI was not ready, so it did not dial. The log of the device has the details.",
 			"the AI that talks on calls could not be reached, so nobody was called"},
@@ -716,6 +716,16 @@ func TestTheConfigurationChangedWhileACallWaited(t *testing.T) {
 		}
 	})
 
+	t.Run("a request that waited still does", func(t *testing.T) {
+		// It said that the AI would not call without an answer.
+		h := newErrandHarness(t)
+		id := h.place(later(time.Hour)).ID
+		next := h.restarted(func(next *errandHarness) { next.gw.cfg.Agents.CallWithoutApproval = true })
+		if call, _ := next.calls.Call(context.Background(), id, 0); call.State != agent.Waiting {
+			t.Errorf("call %+v", call)
+		}
+	})
+
 	t.Run("the AI is gone", func(t *testing.T) {
 		h, id := approved(t, false)
 		next := h.restarted(func(next *errandHarness) { next.gw.assistant, next.gw.tooLate = nil, 50*time.Millisecond })
@@ -736,7 +746,7 @@ func TestACallThatCannotBeNotedIsNotMade(t *testing.T) {
 	h.gw.errands.mu.Lock()
 	h.gw.errands.path = filepath.Join(h.gw.errands.path, "below a file")
 	h.gw.errands.mu.Unlock()
-	if call := h.ended(id); call.Outcome != agent.Failed || call.Problem == "" || len(h.dialed()) != 0 || h.helper.started() != 0 {
+	if call := h.ended(id); call.Outcome != agent.Failed || call.Problem == "" || len(h.dialed()) != 0 {
 		t.Errorf("ended as %+v, dialed %q", call, h.dialed())
 	}
 }
@@ -766,4 +776,63 @@ func TestADoubleTapDoesNotCancel(t *testing.T) {
 		h.gw.errands.find(id).approve(false)
 	}
 	h.place(dentist)
+}
+
+func TestACallForLaterWaitsForTheNetwork(t *testing.T) {
+	// Neither the AI nor Telegram can be reached at the time of the call.
+	h := newErrandHarness(t)
+	h.gw.tick, h.gw.resend = time.Millisecond, 10*time.Millisecond
+	h.run()
+	id := h.place(later(50 * time.Millisecond)).ID
+	h.press(user, 0)
+	h.helper.mu.Lock()
+	h.helper.err = errors.New("no network")
+	h.helper.mu.Unlock()
+	h.waitFor("a second try", func() bool { return h.helper.started() >= 2 })
+	if call, _ := h.calls.Call(context.Background(), id, 0); call.State == agent.Ended || len(h.dialed()) != 0 {
+		t.Fatalf("call %+v", call)
+	}
+	h.waitFor("the call kept", func() bool { return len(h.kept()) == 1 })
+
+	// It is made once the network is back.
+	h.helper.mu.Lock()
+	h.helper.err = nil
+	h.helper.mu.Unlock()
+	h.reaches(id, agent.Talking)
+	if len(h.dialed()) != 1 || len(h.kept()) != 0 {
+		t.Errorf("dialed %q, kept %+v", h.dialed(), h.kept())
+	}
+
+	// And when it stays away for too long, the user hears of that as soon as they can.
+	late := newErrandHarness(t)
+	late.gw.tick, late.gw.resend, late.gw.tooLate = time.Millisecond, 10*time.Millisecond, 50*time.Millisecond
+	late.run()
+	id = late.place(later(50 * time.Millisecond)).ID
+	late.press(user, 0)
+	late.reaches(id, agent.Scheduled)
+	late.says("The AI asks", "at that time.")
+	late.helper.mu.Lock()
+	late.helper.err = errors.New("no network")
+	late.helper.mu.Unlock()
+	late.tg.mu.Lock()
+	late.tg.failures = 5
+	late.tg.mu.Unlock()
+	if call := late.ended(id); call.Outcome != agent.Missed {
+		t.Errorf("ended as %+v", call)
+	}
+	late.says("Call log · outgoing", late.gw.words().errandMissed)
+}
+
+func TestTheOnlySIMThatWorksIsTaken(t *testing.T) {
+	h := newErrandHarness(t)
+	h.box.mu.Lock()
+	h.box.sims = h.box.sims[:1]
+	h.box.mu.Unlock()
+	h.box.push()
+	h.run()
+	task := dentist
+	task.SIM = ""
+	h.place(task)
+	h.press(user, 0)
+	h.waitFor("the call", func() bool { return slices.Equal(h.dialed(), []string{iccidA + " +6591234567"}) })
 }

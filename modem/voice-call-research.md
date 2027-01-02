@@ -24,7 +24,7 @@ iOS 只允许 App 通过 CallKit 显示来电，后台 App 必须由该 App 自�
 ## 模块取音
 
 - DJI 固件去掉了 `AT+QPCMV` 的设置能力，这是 Quectel 标准的"通话声音走 USB"指令。只打开 USB 声卡时，通话中录到的是静音。
-- 可行的做法是启用模块的 ADB 和 USB 声卡（[unlock.md](unlock.md)，每个模块一次），再加载三个运行时文件。文件来源、版本和校验值见 [runtime.manifest](../deploy/voice/runtime.manifest)，只支持模块内核 `3.18.44`。模块重启后要重新加载。
+- 可行的做法是启用模块的 ADB 和 USB 声卡（[unlock.md](unlock.md)，每个模块一次），再加载三个运行时文件。文件来源、版本、支持的内核和校验值见 [runtime.manifest](../deploy/voice/runtime.manifest)，程序什么时候加载它们见[通话音频](../.agents/architecture.md#通话音频与电话网关实验)。
 - 桥接程序要在一个保持打开的 ADB 会话里运行整通电话：放到后台启动时，ADB 会话一结束它就退出，电话接通但没有声音。
 - 结束时在模块内给它发 SIGTERM，它会恢复音频路由。直接断开 ADB 会话会留下未恢复的路由。
 - 每通电话重建一次路由。

@@ -260,7 +260,7 @@ choose_language() {
 # Print what a configuration file says this machine does; everything unless it says otherwise.
 config_role() {
   local value=''
-  if [[ -f $1 ]]; then value=$(sed -n 's/^role:[[:space:]]*//p' "$1" | head -n1); fi
+  if [[ -f $1 ]]; then value=$(sed -nE "s/^[\"']?role[\"']?[[:space:]]*:[[:space:]]*//p" "$1" | head -n1); fi
   value=${value%%#*}
   value=${value//[[:space:]\"\']/}
   printf '%s\n' "${value:-all}"
@@ -309,7 +309,7 @@ setup_step() {
   fi
 }
 
-# Give the service the files in the configuration directory that it cannot read, such as those copied there by root.
+# Give the service the files in a directory of its own that it cannot read, such as those copied there by root.
 own_files() {
   local file
   for file in "$1"/*; do
@@ -365,6 +365,7 @@ main() {
   fi
   install -d -m 0750 -o root -g djisimbox /etc/djisimbox
   own_files /etc/djisimbox
+  own_files /var/lib/djisimbox
   install -m 0644 "$package/deploy/systemd/djisimbox.service" /etc/systemd/system/
   install -m 0644 "$package/deploy/systemd/journald@djisimbox.conf" /etc/systemd/
   install -d -m 0755 /etc/systemd/system/systemd-journald@djisimbox.service.d
@@ -401,6 +402,7 @@ main() {
   systemctl enable djisimbox
   # The setup guide may already have started the service with the new settings.
   if ! systemctl is-active --quiet djisimbox; then systemctl start djisimbox; fi
+  sleep 3 # A service that cannot go on ends soon after it was started.
   systemctl is-active --quiet djisimbox ||
     fail 'djisimbox 服务未能启动，请查看：journalctl -u djisimbox' 'djisimbox failed to start. See: journalctl -u djisimbox'
   say '安装完成。给 SIM 发一条测试短信，确认 Telegram 收到。' \

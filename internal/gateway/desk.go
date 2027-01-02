@@ -44,9 +44,9 @@ var defaultDeskTimes = deskTimes{owner: 30 * time.Second, message: time.Minute, 
 	stall: 30 * time.Second, hearOut: 2 * time.Second}
 
 // defaultErrandTimes are those for a call that the assistant placed. Who is called lets it wait while they look something
-// up, in silence or with music, which the model may take for someone who speaks on and on.
+// up, in silence or with music, which the model may take for someone who speaks on and on: only the time limit ends that.
 var defaultErrandTimes = deskTimes{owner: 30 * time.Second, message: 30 * time.Second, quiet: 15 * time.Second, giveUp: 90 * time.Second, lastWords: 10 * time.Second,
-	stall: 3 * time.Minute, hearOut: 2 * time.Second, opening: 3 * time.Second}
+	stall: time.Hour, hearOut: 2 * time.Second, opening: 3 * time.Second}
 
 // tailFrames of silence follow the last words, so that the sound card has played them before the call ends.
 const tailFrames = 20

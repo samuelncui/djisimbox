@@ -1,6 +1,6 @@
 # QDC507 VoLTE 研究
 
-本文区分被测结果、公开线索与尚未证明的推断，供新硬件诊断使用。程序的来电功能只观察 ModemManager 属性；它不会自动配置 IMS、选择 MBN 或更新固件。批量解锁时的 IMS/MBN 参数操作见 [unlock.md](unlock.md)。
+本文区分被测结果、公开线索与尚未证明的推断，供新硬件诊断使用。程序不会自动配置 IMS、选择 MBN 或更新固件。批量解锁时的 IMS/MBN 参数操作见 [unlock.md](unlock.md)。
 
 ## 被测结果与解释
 

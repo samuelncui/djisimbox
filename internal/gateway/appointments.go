@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/samuelncui/djisimbox/internal/agent"
 	"github.com/samuelncui/djisimbox/internal/atomicfile"
@@ -88,7 +89,7 @@ func (g *Gateway) loadErrands() error {
 	for _, a := range waiting {
 		route, known := g.cfg.Route(a.ICCID)
 		e := newErrand(a.ID, a.User, route, a.Label, a.Task)
-		e.message = a.Message
+		e.message, e.asked = a.Message, time.Time{} // It does not count as a new request.
 		g.errands.list = append(g.errands.list, e)
 		switch {
 		case !known || route.CallsOff() || route.Recipients[0] != strconv.FormatInt(a.User, 10):
@@ -97,7 +98,7 @@ func (g *Gateway) loadErrands() error {
 			e.refuse(agent.Missed, "the owner changed the configuration of the SIM")
 		case a.Approved:
 			e.approve(false)
-		case g.cfg.Agents.CallWithoutApproval:
+		case a.Unasked && g.cfg.Agents.CallWithoutApproval:
 			e.approve(true)
 		case a.Unasked:
 			e.message = 0 // The user has to be asked after all.

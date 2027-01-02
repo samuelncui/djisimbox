@@ -2,7 +2,7 @@
 
 **English** · [简体中文](split.zh-CN.md)
 
-djisimbox has two parts. One handles the modems: it receives and sends SMS and carries the calls. The other is the main program with the bot, the Telegram calls, the AI and all settings. Normally both are on one machine. When they are apart, the board with the modems can be somewhere else, for example where the SIMs are at home, while the main program is where Telegram can be reached.
+djisimbox has two parts. One handles the modems: it receives and sends SMS and carries the calls. The other is the main program with the bot, the Telegram calls, the AI and all settings. Normally both are on one machine. When they are apart, the board with the modems can be somewhere else, while the main program is where Telegram can be reached.
 
 The board connects to the main program, so it needs neither a public address nor access to Telegram. While they are disconnected, SMS stay on the modems and are delivered later; a call ends when the connection is gone for more than 5 seconds.
 
@@ -53,7 +53,7 @@ link:
     - ws://192.0.2.20:8000
 ```
 
-Keep only the same `link_key` in `/etc/djisimbox/secrets.yaml`. Delete the bot token and the rest: the board does not use them, and there they are only one more place that can leak. Then run the install command again: it checks the configuration, starts the service, and has it start at boot. Once everything works, delete `/var/lib/djisimbox/telegram-session.json` on the board.
+Keep only the same `link_key` in `/etc/djisimbox/secrets.yaml`. Delete the bot token and the rest: the board does not use them, and there they are only one more place that can leak. Then run the install command again: it checks the configuration, starts the service, and has it start at boot. Once everything works, delete the two files in `/var/lib/djisimbox/` on the board, so that old ones are not used if you go back.
 
 ## Change settings later
 
@@ -78,10 +78,4 @@ Send an SMS to the SIM, and make a call. You read the logs [as usual](operations
 
 Run the install command on each machine; both need the same version. The order does not matter: they are disconnected for a few minutes, and no SMS is lost.
 
-To go back to one machine, run `sudo systemctl disable --now djisimbox` on the one with the main program first, so that it does not use the same login again after a restart. Copy the files in the two directories back to the board and remove `role` and `link`. Then run this on the board:
-
-```sh
-sudo chown -R djisimbox:djisimbox /var/lib/djisimbox
-```
-
-Finally run the install command on the board.
+To go back to one machine, run `sudo systemctl disable --now djisimbox` on the one with the main program first, so that it does not use the same login again after a restart. Move the files in the two directories back to the board, remove `role` and `link`, and run the install command on the board.

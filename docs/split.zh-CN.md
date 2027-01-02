@@ -2,7 +2,7 @@
 
 [English](split.md) · **简体中文**
 
-djisimbox 有两部分：一部分管模块，收发短信、接通电话；另一部分是主程序，管机器人、Telegram 电话、AI 和所有设置。平时它们在同一台机器上。分开以后，插着模块的板子可以放在别处，比如模块在国内，主程序在能访问 Telegram 的地方。
+djisimbox 有两部分：一部分管模块，收发短信、接通电话；另一部分是主程序，管机器人、Telegram 电话、AI 和所有设置。平时它们在同一台机器上。分开以后，插着模块的板子可以放在别处，主程序放在能访问 Telegram 的地方。
 
 板子主动连主程序，所以板子那边不需要公网地址，也不需要能访问 Telegram。两边断线时，短信留在模块里，恢复后再送；进行中的电话断开超过 5 秒就挂断。
 
@@ -53,7 +53,7 @@ link:
     - ws://192.0.2.20:8000
 ```
 
-`/etc/djisimbox/secrets.yaml` 只留同一个 `link_key`，机器人令牌等都删掉，板子用不到，留着只会多一份泄露的机会。然后再运行一次安装命令，它会检查配置、启动服务，以后开机也会启动。确认一切正常后，再删掉板子上的 `/var/lib/djisimbox/telegram-session.json`。
+`/etc/djisimbox/secrets.yaml` 只留同一个 `link_key`，机器人令牌等都删掉，板子用不到，留着只会多一份泄露的机会。然后再运行一次安装命令，它会检查配置、启动服务，以后开机也会启动。确认一切正常后，再删掉板子上 `/var/lib/djisimbox/` 里的那两个文件，免得以后还原时用到旧的。
 
 ## 以后改设置
 
@@ -78,10 +78,4 @@ sudo -u djisimbox djisimbox status    # 两边都可以：connections 是连着�
 
 两台机器分别运行安装命令升级，版本要一样；先后没有关系，中间几分钟连不上，短信不会丢。
 
-要还原成一台，先在主程序那台运行 `sudo systemctl disable --now djisimbox`，免得它重启后又用同一个登录。再把那两个目录里的文件复制回板子，去掉 `role` 和 `link`，然后在板子上执行：
-
-```sh
-sudo chown -R djisimbox:djisimbox /var/lib/djisimbox
-```
-
-最后在板子上运行安装命令。
+要还原成一台，先在主程序那台运行 `sudo systemctl disable --now djisimbox`，免得它重启后又用同一个登录。再把那两个目录里的文件搬回板子，去掉 `role` 和 `link`，然后在板子上运行安装命令。

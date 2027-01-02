@@ -73,12 +73,14 @@ type errand struct {
 	settled, answered time.Time
 	// decided closes once the call does not wait for approval any more, and over once it has ended.
 	decided, over chan struct{}
+	// ready tells of a call for a later time whether there was an assistant to make it.
+	ready chan bool
 }
 
 func newErrand(id string, user int64, route config.Route, label string, task agent.Task) *errand {
 	e := &errand{id: id, user: user, route: route, label: label, task: task, asked: time.Now(),
 		call:    agent.Call{ID: id, Number: task.Number, Callee: task.Callee, State: agent.Waiting, At: task.At},
-		decided: make(chan struct{}), over: make(chan struct{})}
+		decided: make(chan struct{}), over: make(chan struct{}), ready: make(chan bool, 1)}
 	e.withdrawn, e.withdraw = context.WithCancel(context.Background())
 	return e
 }
@@ -153,6 +155,13 @@ func (e *errand) begin(from agent.State, start func() bool) (in, begun bool) {
 		close(e.decided)
 	}
 	return true, true
+}
+
+// postpone puts a call for a later time back that could not be made yet.
+func (e *errand) postpone() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.call.State = agent.Scheduled
 }
 
 // refuse ends a call that has not begun; false means that it has, or is over.
@@ -374,8 +383,9 @@ func (g *Gateway) resume(e *errand) {
 // missed tells the user that a call for a later time is not made. They count on it, so they get more than a change of an
 // old message.
 func (g *Gateway) missed(e *errand) {
-	g.sendRecord(context.Background(), e.user, telegram.CallRecord{Language: g.cfg.Language, Outgoing: true,
+	parts := telegram.FormatCallRecord(telegram.CallRecord{Language: g.cfg.Language, Outgoing: true,
 		Number: e.task.Number, Outcome: telegram.Failed, Label: e.label, Problem: g.words().errandMissed})
+	g.tasks.Go(func() { g.deliver(e.user, parts) })
 }
 
 // notice is the text of the message with the request, and its buttons, as they are now.
@@ -486,7 +496,24 @@ func (g *Gateway) launch(e *errand) bool {
 		return e.read().State != agent.Scheduled
 	}
 	in, begun := e.begin(agent.Scheduled, func() bool { return g.submit(job{errand: e}) })
-	return begun || !in
+	if !begun {
+		return !in
+	}
+
+	// The network may be away just now, and with it the assistant.
+	select {
+	case ready := <-e.ready:
+		if ready {
+			return true
+		}
+	case <-g.stopped:
+		return true
+	}
+	select {
+	case <-time.After(10 * g.tick):
+	case <-g.stopped:
+	}
+	return false
 }
 
 // alarm returns a channel that closes once the clock shows a time, unless ctx ends before. It looks at the clock again and
@@ -625,6 +652,18 @@ func (g *Gateway) errandRoute(sim string) (config.Route, error) {
 	var fits []config.Route
 	var names []string
 	number := normalize(sim)
+	if sim == "" {
+		// One that is not plugged in is no choice.
+		for _, route := range g.cfg.Routes {
+			if g.callable(route) == nil {
+				fits = append(fits, route)
+			}
+		}
+		if len(fits) == 1 {
+			return fits[0], nil
+		}
+		fits = nil
+	}
 	for _, route := range g.cfg.Routes {
 		label := g.labelFor(route)
 		names = append(names, strconv.Quote(label))
@@ -647,16 +686,14 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	defer context.AfterFunc(e.withdrawn, cancel)()
 	record := telegram.CallRecord{Language: g.cfg.Language, Outgoing: true, Number: e.task.Number, Outcome: telegram.Failed, Label: e.label}
 	problem := ""
+	postponed := false
 	defer func() {
-		g.tasks.Go(func() { g.sendRecord(ctx, e.user, record) }) // The agent may have another call to make.
-		e.finish(ctx, record, problem)
+		if !postponed {
+			g.tasks.Go(func() { g.deliver(e.user, telegram.FormatCallRecord(record)) }) // The agent may have another call to make.
+			e.finish(ctx, record, problem)
+		}
+		e.tell(!postponed)
 	}()
-
-	// A call that stayed in the file would be made again after a restart.
-	if g.keep(e) != nil {
-		record.Problem, problem = g.words().errandFailed, "the device could not note that the call is being made, so nobody was called"
-		return
-	}
 
 	// Nobody is called before there is someone to talk to them.
 	if err := g.ready(e.route.ICCID); err != nil {
@@ -666,14 +703,30 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	}
 	voice, language := g.cfg.Speaker(e.task.Language)
 	talk, err := g.assistant.Start(ctx, assistant.Brief{Text: e.task.Callee + "\n\n" + e.task.Task, Outgoing: true, Voice: voice, Language: language})
-	if err != nil {
-		if ctx.Err() == nil { // Otherwise somebody stopped the call meanwhile.
-			g.log.Warn("assistant not started; no call is made", "error", err)
-			record.Problem, problem = g.words().errandFailed, "the AI that talks on calls could not be reached, so nobody was called"
-		}
+	switch {
+	case err == nil:
+	case ctx.Err() != nil: // Somebody stopped the call meanwhile.
+		return
+	case e.scheduled():
+		// It may work in a moment, and launch knows when it is too late.
+		g.log.Warn("assistant not started; the call for a later time has to wait", "error", err)
+		postponed = true
+		e.postpone()
+		_ = g.keep(e)
+		return
+	default:
+		g.log.Warn("assistant not started; no call is made", "error", err)
+		record.Problem, problem = g.words().errandFailed, "the AI that talks on calls could not be reached, so nobody was called"
 		return
 	}
 	defer talk.Close()
+
+	// A call that stayed in the file would be made again after a restart.
+	if g.keep(e) != nil {
+		record.Problem, problem = g.words().errandFailed, "the device could not note that the call is being made, so nobody was called"
+		return
+	}
+	e.tell(true)
 
 	// Dial. Who does not answer for long is not there.
 	call := simbox.Call{ID: simbox.NewID(), ICCID: e.route.ICCID, Direction: simbox.Out, Number: e.task.Number, State: simbox.Dialing}
@@ -688,6 +741,9 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	})
 	if sound == nil {
 		record.Outcome = outcome
+		if outcome == telegram.Failed && ctx.Err() == nil {
+			problem = "the call could not be placed; the log of the device has the details"
+		}
 		return
 	}
 
@@ -701,6 +757,14 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.call.Summary = d.summary
+}
+
+// tell says whether there was an assistant for the call, to whoever waits for that.
+func (e *errand) tell(ready bool) {
+	select {
+	case e.ready <- ready:
+	default: // It was told before.
+	}
 }
 
 // finish tells the agent how its call went, by the record that the user gets.

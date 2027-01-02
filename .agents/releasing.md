@@ -30,12 +30,9 @@ SHA256SUMS
 
 ## 运行包边界
 
-每个压缩包的根目录都是 `djisimbox/`，文件清单固定在 `scripts/build-release.py` 的 `SOURCE_FILES`：
+每个压缩包的根目录都是 `djisimbox/`，文件清单固定在 `scripts/build-release.py` 的 `SOURCE_FILES`，其中的示例配置只有公开占位值，运行时清单只有来源与校验和。另外加入两个生成的文件：
 
-- `djisimbox`、`install.sh`、`README.md`、`README.zh-CN.md`、项目 `LICENSE`。
-- `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，可选的 USB0 主机口设备树源码，以及通话音频用的 ADB 服务单元和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
-- `examples/config.yaml`、`examples/secrets.yaml`，只包含公开占位值。
-- `docs/` 里给用户的文档，中英文各一份；给 AI agent 的 skill（`.agents/skills/`）。
+- `djisimbox`：程序本身。
 - `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及两个目标架构实际编进二进制的每个模块（`go list -deps ./cmd/djisimbox`）的许可证文件；清单在 `scripts/build-release.py` 的 `MODULE_LICENSES`，只在测试中使用的模块不入包。
 
 脚本逐个复制清单中的普通文件，新增文件需主动加入清单。运行配置、凭证、运行状态、`.git`、开发记录和研究文档不会因位于工作目录而自动入包。依赖许可证从 `go mod download` 后通过 `go mod verify` 的模块目录读取；编进二进制的模块有新增、删除或本地替换时，先审阅并更新许可证清单。压缩包元数据统一为固定时间、UID/GID 和文件权限；`djisimbox` 和 `install.sh` 保留执行权限。
