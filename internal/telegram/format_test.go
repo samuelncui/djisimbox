@@ -408,6 +408,12 @@ func TestCallsTheAIPlaces(t *testing.T) {
 		t.Errorf("request %q", later)
 	}
 
+	for spoken, want := range map[string]string{"en-US": "Language: English", "ja-JP": "Language: ja-JP"} {
+		if got := FormatErrand(Errand{Language: "en", Spoken: spoken}); !strings.HasSuffix(got, "\n"+want) {
+			t.Errorf("%s: %q", spoken, got)
+		}
+	}
+
 	// The button says which call it cancels, and fits into what Telegram allows for one.
 	button := CancelButton("zh-CN", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")[0][0]
 	if got := ParseCancel(button.Data); got != "ABCDEFGHIJKLMNOPQRSTUVWXYZ" || len(button.Data) > 64 {

@@ -33,8 +33,8 @@ type Task struct {
 	SIM        string    `json:"sim,omitempty" jsonschema:"the SIM to call from, as list_sims names it; needed only when several can make calls"`
 	Number     string    `json:"number" jsonschema:"the phone number to call, such as +6591234567; emergency numbers and service codes are refused"`
 	Callee     string    `json:"callee" jsonschema:"who is called, in a few words, such as the name of the clinic"`
-	Task       string    `json:"task" jsonschema:"what the AI is to do on the call, in the language of the call. It knows nothing else, so write all that it needs: for whom it calls, what to reach, what it may agree to, and the facts it may tell. Leave out everything that the other party must not learn. At most 1500 characters."`
-	Language   string    `json:"language,omitempty" jsonschema:"the language that the AI begins in, zh-CN or en; by default that of the owner"`
+	Task       string    `json:"task" jsonschema:"what the AI is to do on the call, written in the language of the call. It knows nothing else, so write all that it needs: for whom it calls, what to reach, what it may agree to, and the facts it may tell. Leave out everything that the other party must not learn. At most 1500 characters."`
+	Language   string    `json:"language" jsonschema:"the language that the AI begins in, as a tag with its region such as en-US or zh-CN. Take the one that is spoken most in the country of the number, such as English for Singapore (+65) and Chinese for China (+86), unless your user says otherwise or the callee is known to prefer another"`
 	At         time.Time `json:"at,omitzero" jsonschema:"when to call, with the UTC offset of the owner, such as 2027-03-01T10:00:00+08:00. Leave it out for a call at once. Place a later call as soon as your user has confirmed it: it is made at its time without you."`
 	MaxMinutes int       `json:"max_minutes,omitempty" jsonschema:"when to end the call at the latest, 1 to 8 minutes after it was answered; 5 by default"`
 }

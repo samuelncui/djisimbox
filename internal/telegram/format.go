@@ -533,8 +533,8 @@ type Errand struct {
 	Language string
 	// Label names the SIM, Number and Callee who is called, and Task is all that the AI will know about it.
 	Label, Number, Callee, Task string
-	// At is when to call, zero for at once; Minutes is how long the call may take, and Spoken the language that the AI
-	// begins in, if the agent chose one.
+	// At is when to call, zero for at once; Minutes is how long the call may take, and Spoken the tag of the
+	// language that the AI begins in.
 	At      time.Time
 	Minutes int
 	Spoken  string
@@ -551,11 +551,15 @@ func FormatErrand(r Errand) string {
 		text += "\n" + w.time + r.At.Format(timeFormat)
 	}
 	text += "\n" + fmt.Sprintf(w.atMost, r.Minutes)
-	switch r.Spoken {
-	case "zh-CN":
-		text += "\n" + w.spoken + w.chinese
-	case "en":
-		text += "\n" + w.spoken + w.english
+	if r.Spoken != "" {
+		spoken := r.Spoken
+		switch primary, _, _ := strings.Cut(strings.ToLower(spoken), "-"); primary {
+		case "zh":
+			spoken = w.chinese
+		case "en":
+			spoken = w.english
+		}
+		text += "\n" + w.spoken + spoken
 	}
 	return text
 }

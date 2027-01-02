@@ -8,9 +8,9 @@ It needs [phone calls](voice.md) and the [key for Gemini](assistant.md#set-it-up
 
 ## What happens in a call
 
-1. The agent first confirms the call with you in the chat: whom it calls at which number, when, what for, and what the AI may tell and agree to. It calls only after your yes.
+1. The agent first confirms the call with you in the chat: whom it calls at which number, when, in which language, what for, and what the AI may tell and agree to. It calls only after your yes.
 2. The bot tells the first recipient of the SIM of the call: the full text of the task, whom it is to at which number, from which SIM, and for how long at most. Who is called and the task are all that the AI knows. This message is for information and needs no answer.
-3. Once the call is answered, the AI says that it is an AI assistant and for whom it calls, and does its task. It presses keys for the menu of a machine. It hangs up on voicemail, unless the task tells it to leave a message. When the task is done, it says goodbye and hangs up.
+3. Once the call is answered, the AI says that it is an AI assistant and for whom it calls, and does its task. It begins in the language spoken most in the country of the number, such as English in Singapore, unless you want another, and goes on in the one that the other side speaks. It presses keys for the menu of a machine. It hangs up on voicemail, unless the task tells it to leave a message. When the task is done, it says goodbye and hangs up.
 4. When the other side insists on you, the AI can pass the call on: the bot sends what was said so far, and your Telegram rings. If you do not answer, the AI asks how to get in touch later and hangs up.
 5. Afterwards you get the call log with a summary and the conversation, and the agent gets the same.
 

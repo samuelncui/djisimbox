@@ -255,7 +255,7 @@ func TestAnOutgoingCallHasATask(t *testing.T) {
 		send(`{"toolCall":{"functionCalls":[{"id":"2","name":"transfer_to_owner","args":{"purpose":"要本人确认"}}]}}`)
 		answers <- receive()
 	})
-	talk, err := client.Start(context.Background(), Brief{Text: "THE TASK", Outgoing: true, Voice: "voice", Language: "zh-CN"})
+	talk, err := client.Start(context.Background(), Brief{Text: "THE TASK", Outgoing: true, Voice: "voice", Language: "zh-CN", Owner: "en"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +269,8 @@ func TestAnOutgoingCallHasATask(t *testing.T) {
 	}
 	if functions := setup["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any); len(functions) != 3 {
 		t.Errorf("functions %v", functions)
+	} else if first, _ := json.Marshal(functions[0]); !strings.Contains(string(first), "Write this in English") {
+		t.Errorf("the owner may not be able to read the summary: %s", first)
 	}
 
 	// Who is called need not say who they are or what they want for a transfer.

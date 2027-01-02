@@ -15,7 +15,7 @@ import (
 const toolWait = 45 * time.Second
 
 const instructions = `Makes real phone calls from the owner's own SIM cards. An AI of the program does the talking; you give it the task and read the result.
-Confirm every call with your user in the chat before place_call: whom to call at which number, when, what for, what the AI may tell and agree to. Only a user who told you to call without asking need not confirm. Nobody else asks them, and a call cannot be taken back.
+Confirm every call with your user in the chat before place_call: whom to call at which number, when, in which language, what for, what the AI may tell and agree to. Only a user who told you to call without asking need not confirm. Nobody else asks them, and a call cannot be taken back.
 Use place_call, also for a call at a later time, then get_call with wait until its state is "ended". You need not stay for a later call: the owner of the SIM also gets the result in Telegram.`
 
 // Handler serves calls as tools of the Model Context Protocol to agents that know the token. It keeps nothing about them
@@ -51,7 +51,7 @@ func newServer(calls Calls, version string) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "place_call",
 		Description: "Makes a phone call to a real person or business, by an AI that follows the task. " +
-			"Use it only after your user has confirmed in the chat whom to call, at which number, when, what for, and what the AI may tell and agree to, or has told you to call without asking. " +
+			"Use it only after your user has confirmed in the chat whom to call, at which number, when, in which language, what for, and what the AI may tell and agree to, or has told you to call without asking. " +
 			"It returns at once with the ID of the call; get_call tells what becomes of it. " +
 			"When the call is for a later time, confirm it and place it now with that time. " +
 			"Call only numbers that your user gave you or that you found for what they asked.",

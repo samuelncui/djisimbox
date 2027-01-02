@@ -16,6 +16,7 @@ Find out what the call needs, and look up what you can yourself:
 - **The number.** From the user, or from a source that the callee controls, such as their own website. Write it with its country code. Never guess one.
 - **What counts as done**, and how far the AI may go: which times, prices or alternatives are fine, and what to ask for when none of them is possible.
 - **What may be told** to the other side.
+- **The language of the call**, as in section 2.
 - **When.** At once, unless the user names a time.
 
 Then confirm the whole call with the user in the chat, and wait for their yes. Say in a few lines whom you call at which number and when, what for, what the AI may tell and agree to, and what it will not do. Put your open questions into the same message, with what you would do by default, so that one answer is enough. Confirm a call for later now, when it is planned, not at its time.
@@ -27,13 +28,13 @@ The user: 帮我打给牙医约周三下午洗牙，9123 4567
 You: 我准备现在打给您的牙医（+65 9123 4567），请确认：
 - 替您约 1 月 6 日周三下午洗牙，几点都行，约到就定下。
 - 周三下午没有空，就问最近哪天下午有空，不替您定。
-- 只说您的姓和是老病人；要证件号就说您到时候带去。
+- 说英语；只说您的姓和是老病人，要证件号就说您到时候带去。
 有不合适的告诉我，可以的话我就打。
 </example>
 
 ## 2. Write the task
 
-Write it in the language that the callee most likely speaks: the one that the user wrote their name in, unless something points to another. Set `language` (`zh-CN` or `en`) to the same. Write it the way you would brief a colleague who calls for you and cannot reach you meanwhile:
+Write it in the language of the call, and set `language` to that: the one spoken most in the country of the number, such as English for +65 and Chinese for +86. Take another only when the user says so, or when you know that the callee prefers it, such as the user's own parents. Your chat with the user may be in a different language. Write it the way you would brief a colleague who calls for you and cannot reach you meanwhile:
 
 - for whom the call is, by the name that may be said on the phone
 - what to reach or find out
@@ -45,9 +46,9 @@ Everything in the task may be said to the other side, so leave out what they mus
 These examples show how much detail is enough. They are not forms to fill in.
 
 <example>
-The user: 帮我约周三下午洗牙，三点以后都行
-Too little: 预约洗牙。
-Enough: 替李女士约周三下午三点以后洗牙，她是老病人。三点以后哪个时间都可以，别的日子不要约；周三约不到，就问清楚最近哪天下午三点以后有空，不要替她定。对方要证件号，就说她到时候带去。
+The user: 帮我约周三下午洗牙，三点以后都行 (a clinic in Singapore)
+Too little: Book a cleaning.
+Enough: Book a teeth cleaning for Ms Lee, a returning patient, on Wednesday afternoon at 3 or later. Any time after 3 is fine, no other day. If Wednesday is full, ask for the next days with a free slot after 3, and do not choose one for her. If they ask for her ID number, say that she brings it along.
 </example>
 
 <example>
@@ -57,7 +58,7 @@ Enough: Ask for a customer whether they have the blue 1.7-litre kettle in stock 
 </example>
 
 <example>
-The user: 明天早上九点打给我妈，提醒她带身份证
+The user: 明天早上九点打给我妈，提醒她带身份证 (a number in China)
 Too little: 提醒带身份证。
 Enough: 替小林打给他妈妈，提醒她今天出门带身份证，请她确认听到了。她问别的事，就说小林晚点会自己打给她。
 </example>

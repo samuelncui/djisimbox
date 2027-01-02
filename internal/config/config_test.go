@@ -679,6 +679,9 @@ func TestAssistant(t *testing.T) {
 	for _, test := range []struct{ more, language, voice, spoken string }{
 		{"assistant:\n  voice: zh-cn-concierge-1\n", "zh-CN", "zh-cn-concierge-1", "zh-CN"},
 		{"assistant:\n  voice: zh-cn-concierge-1\n", "en", "Kore", "en-US"},
+		{"assistant:\n  voice: zh-cn-concierge-1\n", "en-SG", "Kore", "en-US"},
+		{"assistant:\n  voice: zh-cn-concierge-1\n", "cmn-CN", "zh-cn-concierge-1", "zh-CN"},
+		{"assistant:\n  voice: zh-cn-concierge-1\n", "ja-JP", "Kore", "ja-JP"},
 		{"assistant:\n  voice: Puck\n  language: en-GB\n", "en", "Puck", "en-GB"},
 	} {
 		cfg, err := Parse(document("zh-CN", rules, test.more), []byte(secrets+key))

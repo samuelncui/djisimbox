@@ -163,18 +163,26 @@ var assistants = map[string]Assistant{
 }
 
 // Speaker is the AI's voice and the tag of its language, which follow the language of the notifications unless set.
-// For a call in another one of the supported languages, those of that language are taken; an empty language is none.
+// For a call in another language, given by its tag, the voice is one for that language; an empty language is none.
 func (c *Config) Speaker(language string) (voice, tag string) {
 	preset := assistants[c.Language]
 	voice, tag = cmp.Or(c.Assistant.Voice, preset.Voice), cmp.Or(c.Assistant.Language, preset.Language)
 	primary := func(tag string) string {
 		tag, _, _ = strings.Cut(strings.ToLower(tag), "-")
+		if tag == "cmn" {
+			return "zh" // Two names of Mandarin.
+		}
 		return tag
 	}
-	if other, supported := assistants[language]; supported && primary(language) != primary(tag) {
-		return other.Voice, other.Language
+	if language == "" || primary(language) == primary(tag) {
+		return voice, tag
 	}
-	return voice, tag
+	for _, other := range assistants {
+		if primary(language) == primary(other.Language) {
+			return other.Voice, other.Language
+		}
+	}
+	return assistants[LanguageEnglish].Voice, language // It speaks every language of Gemini once it is told which.
 }
 
 // Assisted reports whether the AI answers the calls to a route's SIM.

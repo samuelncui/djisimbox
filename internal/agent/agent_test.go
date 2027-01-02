@@ -126,7 +126,7 @@ func TestAnAgentMakesACall(t *testing.T) {
 
 func TestAnAgentReadsWhyNot(t *testing.T) {
 	session := connect(t, &fakeCalls{})
-	if text, failed := use(t, session, "place_call", map[string]any{"number": "995", "callee": "x", "task": "x"}); !failed || text != "emergency numbers are refused" {
+	if text, failed := use(t, session, "place_call", map[string]any{"number": "995", "callee": "x", "task": "x", "language": "en-US"}); !failed || text != "emergency numbers are refused" {
 		t.Errorf("refused with %q", text)
 	}
 	if text, failed := use(t, session, "get_call", map[string]any{"id": "../sims"}); !failed || text != "there is no such call" {

@@ -45,7 +45,9 @@ var (
 	// errandNumber is a number that agents may call. Emergency numbers have up to three digits nearly everywhere, and
 	// codes with * or # change settings of the SIM, such as where its calls are forwarded.
 	errandNumber = regexp.MustCompile(`^(\+[0-9]{7,20}|[0-9]{4,20})$`)
-	blankLines   = regexp.MustCompile(`\n\s*\n`)
+	// languageTag is the tag of a language with its region, without which Gemini refuses some.
+	languageTag = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z]{4})?-([A-Za-z]{2}|[0-9]{3})$`)
+	blankLines  = regexp.MustCompile(`\n\s*\n`)
 )
 
 // errand is a call that the assistant makes for an agent. The agent has settled it with its own user.
@@ -568,8 +570,8 @@ func checkTask(task agent.Task, now time.Time) (agent.Task, error) {
 		return task, fmt.Errorf("callee must say who is called in at most %d characters", maxCallee)
 	case task.Task == "" || utf8.RuneCountInString(task.Task) > maxTask:
 		return task, fmt.Errorf("task must say what to do on the call in at most %d characters", maxTask)
-	case task.Language != "" && task.Language != config.LanguageChinese && task.Language != config.LanguageEnglish:
-		return task, fmt.Errorf("language must be %s or %s", config.LanguageChinese, config.LanguageEnglish)
+	case !languageTag.MatchString(task.Language):
+		return task, errors.New("language must be the tag of the language to begin in, with its region, such as en-US, zh-CN or ja-JP")
 	case task.MaxMinutes < 1 || task.MaxMinutes > maxMinutes:
 		return task, fmt.Errorf("max_minutes must be between 1 and %d", maxMinutes)
 	case !task.At.IsZero() && (task.At.Before(now) || task.At.Sub(now) > maxAhead):
@@ -638,7 +640,8 @@ func (g *Gateway) run(ctx, service context.Context, e *errand) {
 		return
 	}
 	voice, language := g.cfg.Speaker(e.task.Language)
-	talk, err := g.assistant.Start(ctx, assistant.Brief{Text: e.task.Callee + "\n\n" + e.task.Task, Outgoing: true, Voice: voice, Language: language})
+	talk, err := g.assistant.Start(ctx, assistant.Brief{Text: e.task.Callee + "\n\n" + e.task.Task, Outgoing: true,
+		Voice: voice, Language: language, Owner: g.cfg.Language})
 	switch {
 	case err == nil:
 	case ctx.Err() != nil && (service.Err() == nil || !e.scheduled()): // Somebody stopped the call meanwhile.

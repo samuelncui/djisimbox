@@ -75,6 +75,8 @@ type Brief struct {
 	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag it speaks natively. Without a language
 	// the voices speak every language with an American accent, whatever the text says.
 	Voice, Language string
+	// Owner is the tag of the owner's language, for what they read of an outgoing call; empty for that of the call.
+	Owner string
 }
 
 // Talk is one conversation. Its methods may be used from several goroutines.
@@ -140,6 +142,10 @@ func setup(words phrases, brief Brief) object {
 			"parameters": object{"type": "OBJECT", "properties": properties, "required": required}}
 	}
 	text := func(description string) object { return object{"type": "STRING", "description": description} }
+	if brief.Outgoing && brief.Owner != "" {
+		words.summary += " " + writtenIn(brief.Owner)
+		words.purpose += " " + writtenIn(brief.Owner)
+	}
 
 	// Whoever calls has to say what it is about; who is called knows less of it than the model.
 	signals := []object{signal(hangUpSignal, words.hangUp, []string{"summary"}, object{"summary": text(words.summary)})}
