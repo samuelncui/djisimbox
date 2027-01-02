@@ -13,13 +13,13 @@ djisimbox 有两部分：一部分管模块，收发短信、接通电话；另�
 打电话账号的登录不能同时在两处使用，所以先停掉板子上的服务，再把这些文件原样复制到主程序那台机器的相同位置，只让 root 能读：
 
 - `/etc/djisimbox/` 下的全部文件
-- `/var/lib/djisimbox/telegram-session.json`（设置了打电话才有）
+- `/var/lib/djisimbox/` 下的 `telegram-session.json`（设置了打电话才有）和 `calls.json`（有还没到时间的定时电话才有）；新机器上先建好这个目录
 
 ```sh
 sudo systemctl disable --now djisimbox   # 在板子上
 ```
 
-第一次安装的话，先在板子上[装好并走完引导](install.zh-CN.md)，确认能收到短信，再分开。引导暂时还不会写分开运行的配置。
+第一次安装的话，先在能访问 Telegram 的地方，[在板子上装好并走完引导](install.zh-CN.md)，要打电话就再[装上通话音频](voice.zh-CN.md#安装)，确认能收到短信，再分开。
 
 ## 主程序那台
 
@@ -37,11 +37,13 @@ sudo systemctl disable --now djisimbox   # 在板子上
      listen: 192.0.2.20:8000
    ```
 
+   设置过 [agent 打电话](agent.zh-CN.md)的，把 `agents.listen` 也换成这台机器的地址，agent 里的网址跟着改。
+
 3. 运行和板子上相同的[安装命令](install.zh-CN.md#安装)。安装器看到 `role: server`，就不碰这台机器的网络，也不装模块要用的东西。装好后服务就启动，开始等板子连接。
 
 ## 板子那台
 
-把 `/etc/djisimbox/config.yaml` 换成下面这样。收件人、机器人令牌和登录信息都不再需要，留在板子上只会多一份泄露的机会，确认分开后一切正常就删掉：
+把 `/etc/djisimbox/config.yaml` 换成下面这样。收件人和其他设置都归主程序管：
 
 ```yaml
 version: 2
@@ -51,7 +53,11 @@ link:
     - ws://192.0.2.20:8000
 ```
 
-`/etc/djisimbox/secrets.yaml` 只留同一个 `link_key`。然后再运行一次安装命令，它会检查配置、启动服务，以后开机也会启动。
+`/etc/djisimbox/secrets.yaml` 只留同一个 `link_key`，机器人令牌等都删掉，板子用不到，留着只会多一份泄露的机会。然后再运行一次安装命令，它会检查配置、启动服务，以后开机也会启动。确认一切正常后，再删掉板子上的 `/var/lib/djisimbox/telegram-session.json`。
+
+## 以后改设置
+
+都在主程序那台改，做法和[平时](operations.zh-CN.md)一样；打电话账号被登出时，也在那里运行 `sudo djisimbox setup` 重新登录。引导在那里看不到模块，只列出配置里已有的卡，所以新卡要自己在 `routes` 里加一项。
 
 ## 检查
 
@@ -72,4 +78,10 @@ sudo -u djisimbox djisimbox status    # 两边都可以：connections 是连着�
 
 两台机器分别运行安装命令升级，版本要一样；先后没有关系，中间几分钟连不上，短信不会丢。
 
-要还原成一台，先停掉主程序那台的服务，再把它的配置、凭据和会话文件复制回板子，去掉 `role` 和 `link`，然后在板子上运行安装命令。
+要还原成一台，先在主程序那台运行 `sudo systemctl disable --now djisimbox`，免得它重启后又用同一个登录。再把那两个目录里的文件复制回板子，去掉 `role` 和 `link`，然后在板子上执行：
+
+```sh
+sudo chown -R djisimbox:djisimbox /var/lib/djisimbox
+```
+
+最后在板子上运行安装命令。

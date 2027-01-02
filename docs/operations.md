@@ -49,7 +49,7 @@ The token is kept in `/etc/djisimbox/secrets.yaml` as `telegram.bot_token`. To u
 
 ### The phone-call account
 
-Only with [phone calls](voice.md). The login is kept in `/var/lib/djisimbox/telegram-session.json`. The file is a complete login of the account: keep it private, never copy it to another machine, and do not use the same file in two places at once. The box shows up in the account's active sessions in Telegram as `djisimbox`; ending that session there logs the box out.
+Only with [phone calls](voice.md). The login is kept in `/var/lib/djisimbox/telegram-session.json`. The file is a complete login of the account: keep it private, and never use it on two machines at once. To move it to another machine, follow [split](split.md#if-it-already-runs-on-one-board). The box shows up in the account's active sessions in Telegram as `djisimbox`; ending that session there logs the box out.
 
 To sign in again or switch to another account, stop the service, delete the session file, and run the guide:
 
@@ -75,7 +75,7 @@ After successful delivery, `queue.Messages` should return to `0`. Check status a
 - **No SMS on the modem:** Use the number from `mmcli -L` in `sudo mmcli -m MODEM_ID` and `sudo mmcli -m MODEM_ID --messaging-list-sms`. Check that the SIM is ready and registered. If a new SMS still does not appear, test the SIM in a phone.
 - **SMS present, but no Telegram notification:** Check status and logs, Wi-Fi access to Telegram, the configured ICCID and user ID, and that the recipient has written to the bot. `Telegram destination requires attention` in the log means Telegram refused that chat, often because the person never wrote to the bot or blocked it. `rate limited` means Telegram asked the bot to wait; delivery resumes on its own. After fixing the issue, check the configuration, restart the service, and send another test SMS.
 - **Cellular interface protection fails:** Confirm systemd-networkd is active and the modem's USB identity is `2c7c:0125`, then run the install command again. Other hardware or network managers need their own interface protection setup.
-- **SMS works, but call alerts do not:** The installer does not configure voice or VoLTE. Call alerts require a real incoming-call test with each SIM, firmware, and carrier combination.
+- **SMS works, but call alerts do not:** The installer does not set up VoLTE. Call alerts require a real incoming-call test with each SIM, firmware, and carrier combination.
 - **Alerts arrive, but calls do not ring on Telegram:** see the [phone calls check](voice.md#check).
 - **Notifications arrive, but commands and buttons do nothing:** another program or a webhook may be receiving this bot's messages; the log then says so. Stop that program or remove the webhook, or use a bot of its own for djisimbox.
 

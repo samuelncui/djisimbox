@@ -4,7 +4,7 @@
 
 With call audio installed and a phone-call account set up, djisimbox works as a phone gateway: calls to the SIM ring on your Telegram, and you can call out from the SIM with the bot's buttons and commands. Bots cannot place Telegram calls, so the calls come from a separate, dedicated Telegram account (the phone-call account); the bot keeps sending the notices and takes the commands. The official Telegram app shows the calls like any Telegram call, with the system call screen on iPhone.
 
-To set it up, run `sudo djisimbox setup` and answer yes to phone calls; see [install](install.md#prepare) for the account it needs.
+To set it up, [install the call audio](#install) with `--voice` first, then run `sudo djisimbox setup` and answer yes to phone calls; see [install](install.md#prepare) for the account it needs.
 
 The modem's firmware removes the standard commands that route call audio over USB. The `--voice` option installs the missing piece: djisimbox loads a set of runtime files into each modem, after which the board exchanges call audio with the modem through a USB sound card (8 kHz mono).
 

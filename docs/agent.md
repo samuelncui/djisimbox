@@ -55,14 +55,15 @@ Then ask the agent which SIMs can make calls; if it lists them, it is connected.
 **Teach the agent how to use it.** The installation comes with a skill on how to brief the AI and how to read the result. Link it into the skills of the agent, for example for Claude Code:
 
 ```sh
+mkdir -p ~/.claude/skills
 ln -s /usr/local/share/djisimbox/skills/placing-phone-calls ~/.claude/skills/
 ```
 
-For an agent on another computer, copy [this folder](https://github.com/samuelncui/djisimbox/tree/main/.agents/skills/placing-phone-calls). Calls also work without the skill, but the agent more easily leaves out details.
+For an agent on another computer, copy [this folder](https://github.com/samuelncui/djisimbox/tree/main/.agents/skills/placing-phone-calls) to the same place there. Calls also work without the skill, but the agent more easily leaves out details.
 
 The connection is not encrypted, so use it like this only in a network that you trust. To connect over the Internet, have the service listen on `127.0.0.1` only, behind a reverse proxy with HTTPS.
 
-The agent gets four tools: `list_sims` lists the SIMs, `place_call` asks for a call, `get_call` tells how it is and what came of it, and `end_call` withdraws the request or hangs up, except on a call that you have taken over. The agent chooses the SIM, and does not have to when only one can make calls. It sees no SMS and cannot send any.
+The agent gets four tools: `list_sims` lists the SIMs, `place_call` asks for a call, `get_call` tells how it is and what came of it, and `end_call` withdraws the request or hangs up, except on a call that you have taken over. The agent chooses the SIM, and does not have to when calls are turned off for all others. It sees no SMS and cannot send any.
 
 ## Safety
 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/samuelncui/djisimbox/internal/atomicfile"
 	"github.com/samuelncui/djisimbox/internal/config"
+	"github.com/samuelncui/djisimbox/internal/link"
 )
 
 const serviceAccount = "djisimbox"
@@ -53,6 +54,10 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 		for _, recipient := range route.Recipients {
 			fmt.Fprintf(&b, "      - %s\n", scalar(recipient))
 		}
+	}
+	if cfg.Role != defaults.Role {
+		fmt.Fprintf(&b, "\nrole: %s\n", scalar(cfg.Role))
+		fmt.Fprintf(&b, "link:\n  listen: %s\n", scalar(cfg.Link.Listen))
 	}
 	if cfg.Agents != defaults.Agents {
 		b.WriteString("\nagents:\n")
@@ -105,9 +110,13 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 		Telegram telegramSecrets `yaml:"telegram"`
 		Gemini   *geminiSecrets  `yaml:"gemini,omitempty"`
 		Agents   *agentsSecrets  `yaml:"agents,omitempty"`
+		LinkKey  string          `yaml:"link_key,omitempty"`
 	}{Telegram: telegramSecrets{cfg.BotToken, cfg.Account.APIID, cfg.Account.APIHash}}
 	if cfg.GeminiKey != "" {
 		secrets.Gemini = &geminiSecrets{cfg.GeminiKey}
+	}
+	if cfg.LinkKey != (link.Key{}) {
+		secrets.LinkKey = cfg.LinkKey.String()
 	}
 	if cfg.AgentsToken != "" {
 		secrets.Agents = &agentsSecrets{cfg.AgentsToken}
@@ -116,7 +125,7 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode credentials: %w", err)
 	}
-	credentials = append([]byte("# The bot token, the API application of the phone-call account when calls are set up, the key of Gemini for the AI on calls, and the token of AI agents.\n"+
+	credentials = append([]byte("# The bot token, the API application of the phone-call account when calls are set up, the key of Gemini for the AI on calls,\n# the token of AI agents, and the key that both machines of a split installation have.\n"+
 		"# Keep this file private: mode 0600.\n"), body...)
 
 	// Refuse to write anything the service would reject at startup.

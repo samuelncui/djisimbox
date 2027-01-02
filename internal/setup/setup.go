@@ -156,7 +156,7 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	}
 
 	// Find the SIMs and decide their recipients.
-	sims, err := s.findSIMs(specs)
+	sims, err := s.findSIMs(next, specs)
 	if err != nil {
 		return err
 	}
@@ -327,8 +327,11 @@ func (s *session) chooseLanguage(existing *config.Config) (string, error) {
 func (s *session) startingPoint(existing *config.Config, loadErr error) (*config.Config, error) {
 	// Edit a working configuration in place. The whole file is written again, without what the guide does not know.
 	if existing != nil {
-		if existing.Split() {
-			return nil, errors.New("the guide cannot change a configuration with role or link yet; edit " + s.opts.ConfigPath + " instead")
+		switch {
+		case existing.Role == config.RoleModem:
+			return nil, errors.New("this machine has only the modems; run the guide on the one with the role server")
+		case existing.Role != config.RoleServer && existing.Split():
+			return nil, errors.New("the configuration has a link but no role that uses it; remove one or add the other in " + s.opts.ConfigPath)
 		}
 		next := *existing
 		next.Routes = slices.Clone(existing.Routes)
@@ -695,7 +698,16 @@ func providedCredentials(path string) (telegram.Credentials, error) {
 	return creds, nil
 }
 
-func (s *session) findSIMs(specs []routeSpec) ([]sim, error) {
+func (s *session) findSIMs(saved *config.Config, specs []routeSpec) ([]sim, error) {
+	// The server has no modems, so the SIMs are those of the configuration.
+	if saved.Role == config.RoleServer {
+		sims := make([]sim, 0, len(saved.Routes))
+		for _, route := range saved.Routes {
+			sims = append(sims, sim{ICCID: route.ICCID, Number: route.Number})
+		}
+		s.listSIMs(sims)
+		return sims, nil
+	}
 	for {
 		// List the modems once they are ready, and say what each of them offers.
 		devices, err := s.waitModems(specs)

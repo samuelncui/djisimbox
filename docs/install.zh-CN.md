@@ -32,7 +32,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 
 1. 选择语言（中文或 English），通知文字也用这种语言。
 2. 粘贴机器人令牌（不会显示）。
-3. 回答是否设置打电话。选是的话，输入这个账号的 `api_id` 和 `api_hash`，然后登录：手机号、Telegram 发到该账号 App 或短信里的验证码，以及两步验证密码。它们只在板子上使用、不会保存；登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。
+3. 回答是否设置打电话。打电话还需要[通话音频](voice.zh-CN.md#安装)，这条命令不会装。选是的话，输入这个账号的 `api_id` 和 `api_hash`，然后登录：手机号、Telegram 发到该账号 App 或短信里的验证码，以及两步验证密码。它们只在板子上使用、不会保存；登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。
 4. 列出识别到的每张 SIM（显示电话号码），给每张卡选收件人：从最近给机器人发过消息的人里选编号，或直接输入用户编号。列表里少了谁，请他现在给机器人发一条消息，再输入 `r` 刷新。
 
 看到 `安装完成` 就好了。给 SIM 发一条短信，收件人会收到机器人发来的消息，下面带回复按钮。第一行是发件人和收到短信的卡：

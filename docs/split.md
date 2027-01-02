@@ -13,13 +13,13 @@ Both use the same program, the same install command and configuration files of t
 The login of the phone-call account must not be used in two places at once. So stop the service on the board first, then copy these files to the same places on the machine for the main program, readable by root only:
 
 - everything in `/etc/djisimbox/`
-- `/var/lib/djisimbox/telegram-session.json`, which exists when phone calls are set up
+- from `/var/lib/djisimbox/`, `telegram-session.json`, which exists when phone calls are set up, and `calls.json`, which exists while calls for a later time wait; create the directory on the new machine first
 
 ```sh
 sudo systemctl disable --now djisimbox   # on the board
 ```
 
-For a first installation, [install it on the board and complete the guide](install.md), see that SMS arrive, and split it then. The guide cannot write a configuration for two machines yet.
+For a first installation, begin where the board can reach Telegram: [install it on the board and complete the guide](install.md), add the [call audio](voice.md#install) if you want calls, see that SMS arrive, and split it then.
 
 ## The machine with the main program
 
@@ -37,11 +37,13 @@ For a first installation, [install it on the board and complete the guide](insta
      listen: 192.0.2.20:8000
    ```
 
+   If [agents make calls](agent.md), replace the address in `agents.listen` with that of this machine as well, and the one in the agents.
+
 3. Run the same [install command](install.md#install) as on the board. With `role: server` the installer leaves the network of the machine alone and installs nothing for modems. Afterwards the service runs and waits for the board.
 
 ## The board
 
-Replace `/etc/djisimbox/config.yaml` with this. The board no longer needs the recipients, the bot token or the login; left there, they are only one more place that can leak. Delete them once everything works:
+Replace `/etc/djisimbox/config.yaml` with this. The recipients and all other settings belong to the main program:
 
 ```yaml
 version: 2
@@ -51,7 +53,11 @@ link:
     - ws://192.0.2.20:8000
 ```
 
-Keep only the same `link_key` in `/etc/djisimbox/secrets.yaml`. Then run the install command again: it checks the configuration, starts the service, and has it start at boot.
+Keep only the same `link_key` in `/etc/djisimbox/secrets.yaml`. Delete the bot token and the rest: the board does not use them, and there they are only one more place that can leak. Then run the install command again: it checks the configuration, starts the service, and has it start at boot. Once everything works, delete `/var/lib/djisimbox/telegram-session.json` on the board.
+
+## Change settings later
+
+Do that on the machine with the main program, [as usual](operations.md). If the phone-call account is signed out, run `sudo djisimbox setup` there to sign in again. The guide cannot see the modems from there and lists only the SIMs in the configuration, so add an entry to `routes` yourself for a new SIM.
 
 ## Check
 
@@ -72,4 +78,10 @@ Send an SMS to the SIM, and make a call. You read the logs [as usual](operations
 
 Run the install command on each machine; both need the same version. The order does not matter: they are disconnected for a few minutes, and no SMS is lost.
 
-To go back to one machine, stop the service of the main program first. Then copy its configuration, credentials and session file back to the board, remove `role` and `link`, and run the install command on the board.
+To go back to one machine, run `sudo systemctl disable --now djisimbox` on the one with the main program first, so that it does not use the same login again after a restart. Copy the files in the two directories back to the board and remove `role` and `link`. Then run this on the board:
+
+```sh
+sudo chown -R djisimbox:djisimbox /var/lib/djisimbox
+```
+
+Finally run the install command on the board.

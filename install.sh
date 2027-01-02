@@ -216,8 +216,9 @@ fetch_voice_runtime() {
 voice_step() {
   local package=$1
   say '正在安装通话音频运行时...' 'Installing the call-audio runtime...'
-  if ! command -v adb >/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends adb >/dev/null
+  # adb loads the runtime, and arecord and aplay carry the sound.
+  if ! command -v adb >/dev/null || ! command -v arecord >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends adb alsa-utils >/dev/null
   fi
   fetch_voice_runtime "$package/deploy/voice/runtime.manifest" "$VOICE_DIR"
   install -m 0644 "$package/deploy/systemd/djisimbox-adb.service" "$VOICE_UNIT"

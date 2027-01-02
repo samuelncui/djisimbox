@@ -50,7 +50,7 @@ Enough: 替小林打给他妈妈，提醒她今天出门带身份证，请她确
 
 ## 3. Ask for the call
 
-- **SIM.** Use the one that the user named. Otherwise look at `phone:list_sims`: with one SIM that can make calls, leave `sim` out; with several, take the one from the country of the number, and ask when that does not settle it.
+- **SIM.** Use the one that the user named. Otherwise look at `phone:list_sims`: take the one that can make calls; with several, the one from the country of the number, and ask when that does not settle it.
 - **A later call.** Call `phone:place_call` now with `at`, and never wait for the time yourself: the owner approves it now, and it is made without you. Work out the date from today's date where the user is, and write it with their UTC offset. Write the task for the day of the call (「今天」, not 「明天」).
 - **Check the answer.** `number` and `callee` in it are what will be called. If they are not what the user meant, use `phone:end_call` at once and ask again correctly.
 - **Then tell the user** whom you asked to call, at which number and when, and that the request waits in the Telegram of the SIM's owner. They have 10 minutes for a call at once, and until its time for a later one.

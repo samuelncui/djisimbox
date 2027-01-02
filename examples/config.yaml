@@ -34,6 +34,11 @@ routes:
 #   voice: Kore          # zh-cn-techagent-1 when the notifications are in Chinese
 #   language: en-US      # zh-CN likewise
 #   limit: 3m
+# role: all              # modem or server when the two parts are on two machines; see docs/split.md
+# link:                  # only with one of those roles
+#   listen: 192.0.2.20:8000             # role server: where it waits for the board
+#   connect: ["ws://192.0.2.20:8000"]   # role modem: where the server is
+#   connections: 4
 # secrets_file: /etc/djisimbox/secrets.yaml
 # session_file: /var/lib/djisimbox/telegram-session.json  # the phone-call account's login, written by setup
 # max_pending: 10000     # notifications kept in memory, including held ones

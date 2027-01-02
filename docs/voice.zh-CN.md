@@ -4,7 +4,7 @@
 
 装上通话音频、设置好打电话账号后，djisimbox 就是一个电话网关：打到这张 SIM 的电话会在你的 Telegram 上响，你也可以用机器人的按钮和命令，用这张卡打出去。机器人不能打 Telegram 电话，所以电话由另一个专门的 Telegram 账号（打电话账号）打给你；通知和命令仍然走机器人。官方 Telegram App 把这些电话当普通的 Telegram 通话，iPhone 上是系统来电界面。
 
-设置方法：运行 `sudo djisimbox setup`，在问到打电话时选是；需要的账号见[安装准备](install.zh-CN.md#准备)。
+设置方法：先用 `--voice` [装上通话音频](#安装)，再运行 `sudo djisimbox setup`，在问到打电话时选是；需要的账号见[安装准备](install.zh-CN.md#准备)。
 
 DJI 模块的固件关掉了"通话声音走 USB"的标准指令。`--voice` 装的就是补上这一块的部分：djisimbox 往每个模块里加载一组运行时文件，之后板子就能通过一块 USB 声卡和模块收发通话声音（8 kHz 单声道）。
 

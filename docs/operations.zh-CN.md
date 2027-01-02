@@ -49,7 +49,7 @@ sudo systemctl restart djisimbox
 
 ### 打电话账号
 
-只有设置了[打电话](voice.zh-CN.md)才有。登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。这个文件等同于账号的完整登录：要保密，不要复制到别的机器，也不要在两处同时使用同一个文件。在 Telegram 的"设备"列表里，盒子显示为 `djisimbox`；在那里结束这个会话，盒子就会被登出。
+只有设置了[打电话](voice.zh-CN.md)才有。登录状态保存在 `/var/lib/djisimbox/telegram-session.json`。这个文件等同于账号的完整登录：要保密，绝不能在两台机器上同时使用。要搬到另一台机器，见[分开运行](split.zh-CN.md#已经在一台板子上用着)。在 Telegram 的"设备"列表里，盒子显示为 `djisimbox`；在那里结束这个会话，盒子就会被登出。
 
 要重新登录或换一个账号，先停止服务、删掉会话文件，再运行引导：
 
@@ -75,7 +75,7 @@ sudo journalctl --namespace=djisimbox -u djisimbox --no-pager -n 30
 - **模块没有短信**：将 `mmcli -L` 显示的编号填入 `sudo mmcli -m MODEM_ID` 和 `sudo mmcli -m MODEM_ID --messaging-list-sms`，确认 SIM 就绪并已注册网络。新发短信仍未出现时，把 SIM 放进手机测试。
 - **模块有短信，Telegram 没有**：检查状态、日志、Wi-Fi 能否访问 Telegram、配置中的 ICCID 和用户编号，以及收件人是否给机器人发过消息。日志里出现 `Telegram destination requires attention` 表示 Telegram 拒绝发往这个聊天，常见原因是对方从没给机器人发过消息或屏蔽了它；出现 `rate limited` 表示 Telegram 要求机器人等待，之后会自动继续投递。修正后检查配置并重启服务，再发测试短信。
 - **蜂窝网口保护失败**：确认 systemd-networkd 正在运行、模块 USB 身份为 `2c7c:0125`，再运行一次安装命令。其他硬件或网络管理器需另行配置网口保护。
-- **短信正常，来电没有通知**：安装器不会配置语音或 VoLTE。每种 SIM、固件和运营商组合都需实际拨入测试。
+- **短信正常，来电没有通知**：安装器不会配置 VoLTE。每种 SIM、固件和运营商组合都需实际拨入测试。
 - **有来电提醒，但 Telegram 不响**：见[打电话的检查方法](voice.zh-CN.md#检查)。
 - **能收到通知，但命令和按钮没反应**：可能有别的程序或 webhook 在接收这个机器人的消息，这时日志里会写明。停掉那个程序或删除 webhook，或者给 djisimbox 单独建一个机器人。
 

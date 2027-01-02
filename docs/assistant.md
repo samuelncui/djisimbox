@@ -21,7 +21,7 @@ When the AI does not end the call by its rules, the program does:
 
 - If there is no result by the time limit, 3 minutes unless you change it, the call goes to you; if you do not answer, the caller has 1 more minute for a message before the call ends.
 - After 10 seconds without a word the AI asks whether the caller is still there, and after another 10 seconds the call ends.
-- If the connection to Gemini breaks off, or nothing comes from it any more, the call goes to you, or ends if you had not answered before.
+- If the connection to Gemini breaks off, or nothing comes from it any more, the call goes to you. If it had already rung you and you did not answer, it ends.
 
 ## What the AI can do
 

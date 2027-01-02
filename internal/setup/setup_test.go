@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -517,22 +518,6 @@ func TestBrokenConfigDeclined(t *testing.T) {
 	}
 }
 
-func TestSplitConfigIsLeftAlone(t *testing.T) {
-	// The guide would write it again without the role and the link.
-	h := newHarness(t)
-	document := "version: 2\nrole: modem\nlink:\n  connect: [\"wss://server.example.com\"]\nsecrets_file: " + h.secretsPath() + "\n"
-	secrets := "link_key: " + strings.Repeat("A", 42) + "Q=\n"
-	if err := errors.Join(os.WriteFile(h.configPath(), []byte(document), 0600), os.WriteFile(h.secretsPath(), []byte(secrets), 0600)); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.run("", Options{Language: "en"}); err == nil || !strings.Contains(err.Error(), h.configPath()) {
-		t.Errorf("error %v", err)
-	}
-	if h.read(h.configPath()) != document || h.read(h.secretsPath()) != secrets {
-		t.Error("the configuration was changed")
-	}
-}
-
 func TestBrokenConfigStartOver(t *testing.T) {
 	h := newHarness(t)
 	// A file of an earlier format is replaced the same way as any unusable one.
@@ -1031,5 +1016,36 @@ func TestFactoryModemNote(t *testing.T) {
 	if strings.Count(out, "modem/unlock.md") != 1 || !strings.Contains(out, "2 个出厂状态") ||
 		strings.Index(out, "modem/unlock.md") < strings.Index(out, "发现的 SIM 卡") {
 		t.Errorf("note wrong:\n%s", out)
+	}
+}
+
+func TestTheServerOfASplitInstallation(t *testing.T) {
+	// The modems are on another machine, which the guide does not ask for them.
+	h := newHarness(t)
+	h.firstRun()
+	h.listing = func(int) []modem.Device { t.Error("looked for modems"); return nil }
+	config := strings.Replace(h.read(h.configPath()), "\nsecrets_file:", "\nrole: server\nlink:\n  listen: 127.0.0.1:8000\n\nsecrets_file:", 1)
+	key := "link_key: " + strings.Repeat("A", 42) + "Q=\n"
+	if err := errors.Join(os.WriteFile(h.configPath(), []byte(config), 0600),
+		os.WriteFile(h.secretsPath(), []byte(h.read(h.secretsPath())+key), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	before := h.load()
+	h.mustRun("\n\n+6581234567\n\n", Options{})
+	after := h.load()
+	if after.Role != "server" || after.Link.Listen != before.Link.Listen || after.LinkKey != before.LinkKey ||
+		after.Routes[0].Number != "+6581234567" || !slices.Equal(after.Routes[0].Recipients, before.Routes[0].Recipients) {
+		t.Errorf("the guide wrote:\n%s", h.read(h.configPath()))
+	}
+
+	// The machine with the modems has nothing for the guide.
+	board := "version: 2\nsecrets_file: " + h.secretsPath() + "\nrole: modem\nlink:\n  connect: [\"ws://192.0.2.1:8000\"]\n"
+	for document, reason := range map[string]string{board: "role server", strings.Replace(board, "role: modem\n", "", 1): "no role"} {
+		if err := os.WriteFile(h.configPath(), []byte(document), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.run("", Options{Yes: true}); err == nil || !strings.Contains(err.Error(), reason) || h.read(h.configPath()) != document {
+			t.Errorf("%s: error %v", reason, err)
+		}
 	}
 }

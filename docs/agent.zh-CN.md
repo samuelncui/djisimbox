@@ -55,14 +55,15 @@ AI 不按要求结束时，由程序来管：到了 agent 定的时长（默认 
 **教 agent 怎么用。** 安装时附带一份 skill，写着怎样交代任务、怎样读结果。把它链接到 agent 的 skill 目录，例如 Claude Code：
 
 ```sh
+mkdir -p ~/.claude/skills
 ln -s /usr/local/share/djisimbox/skills/placing-phone-calls ~/.claude/skills/
 ```
 
-agent 在别的电脑上时，复制[这个目录](https://github.com/samuelncui/djisimbox/tree/main/.agents/skills/placing-phone-calls)。没有 skill 也能打电话，只是 agent 更容易漏掉细节。
+agent 在别的电脑上时，把[这个目录](https://github.com/samuelncui/djisimbox/tree/main/.agents/skills/placing-phone-calls)复制到那台电脑的同一位置。没有 skill 也能打电话，只是 agent 更容易漏掉细节。
 
 连接没有加密，所以只在你信得过的网络里这样用。要从互联网连接，就让服务只听 `127.0.0.1`，前面加一个提供 HTTPS 的反向代理。
 
-agent 得到四个工具：`list_sims` 列出卡，`place_call` 请求打电话，`get_call` 查进展和结果，`end_call` 取消请求或挂断；你接过去的电话，它不能挂断。用哪张卡由 agent 选，只有一张能打时可以不选。它看不到短信，也不能发短信。
+agent 得到四个工具：`list_sims` 列出卡，`place_call` 请求打电话，`get_call` 查进展和结果，`end_call` 取消请求或挂断；你接过去的电话，它不能挂断。用哪张卡由 agent 选，其他卡都关掉了通话时可以不选。它看不到短信，也不能发短信。
 
 ## 安全
 

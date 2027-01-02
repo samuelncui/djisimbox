@@ -32,7 +32,7 @@ It downloads the latest version, first turns off the DJI modem's USB network int
 
 1. Choose a language (中文 or English); notifications use it too.
 2. Paste the bot token; it is hidden.
-3. Answer whether to set up phone calls. If yes, enter the account's `api_id` and `api_hash`, then sign in: the phone number, the login code Telegram sends to the account's app or by SMS, and the two-step verification password. They are used on the board only and not saved; the login is kept in `/var/lib/djisimbox/telegram-session.json`.
+3. Answer whether to set up phone calls. They also need the [call audio](voice.md#install), which this command does not install. If yes, enter the account's `api_id` and `api_hash`, then sign in: the phone number, the login code Telegram sends to the account's app or by SMS, and the two-step verification password. They are used on the board only and not saved; the login is kept in `/var/lib/djisimbox/telegram-session.json`.
 4. For each detected SIM, shown by its phone number, choose recipients: pick numbers from the people who recently wrote to the bot, or type user IDs. If someone is missing, have them write to the bot now and enter `r` to refresh the list.
 
 You're done when it prints `Installed.` Send the SIM an SMS and the recipient gets a message from the bot, with buttons to reply. The first line names the sender and the SIM that received it:
