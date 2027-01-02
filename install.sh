@@ -91,6 +91,8 @@ ASKED=0
 VOICE=0
 VOICE_DIR=/usr/local/lib/djisimbox/voice
 VOICE_UNIT=/etc/systemd/system/djisimbox-adb.service
+# The skill for AI agents that have calls made (docs/agent.md); agents link to it here.
+SKILL_DIR=/usr/local/share/djisimbox/skills
 
 # Validate the command line; fill SETUP_MODE, SETUP_ARGS (forwarded verbatim) and OPT_LANG.
 parse_args() {
@@ -254,6 +256,15 @@ choose_language() {
   esac
 }
 
+# Print what a configuration file says this machine does; everything unless it says otherwise.
+config_role() {
+  local value=''
+  if [[ -f $1 ]]; then value=$(sed -n 's/^role:[[:space:]]*//p' "$1" | head -n1); fi
+  value=${value%%#*}
+  value=${value//[[:space:]\"\']/}
+  printf '%s\n' "${value:-all}"
+}
+
 # Print the format version a configuration file declares.
 config_format() { sed -n 's/^version:[[:space:]]*\([0-9]*\).*/\1/p' "$1"; }
 
@@ -297,28 +308,19 @@ setup_step() {
   fi
 }
 
-main() {
-  local arg
-  for arg in "$@"; do
-    if [[ $arg == --help || $arg == -h ]]; then usage; return; fi
+# Give the service the files in the configuration directory that it cannot read, such as those copied there by root.
+own_files() {
+  local file
+  for file in "$1"/*; do
+    if [[ -f $file ]] && ! runuser -u djisimbox -- test -r "$file"; then chown djisimbox:djisimbox "$file"; fi
   done
-  parse_args "$@"
-  [[ $EUID == 0 ]] || die 'Run as root, for example with sudo. / 请以 root 运行，例如使用 sudo。'
+}
 
-  local package='' binary
-  if [[ -f $SCRIPT ]]; then package=$(cd -- "$(dirname -- "$SCRIPT")" && pwd); fi
-  if ! binary=$(find_binary "$package"); then
-    bootstrap "$@"
-    return
-  fi
-
-  [[ -f /etc/debian_version && -d /run/systemd/system ]] ||
-    die 'Debian/Armbian with systemd is required. / 需要使用 systemd 的 Debian/Armbian。'
+# Keep the modems' network interfaces down, and install what the modems need.
+modem_step() {
+  local package=$1
   systemctl is-active --quiet systemd-networkd ||
     die 'systemd-networkd must already manage networking. / 需要 systemd-networkd 已在管理网络。'
-  choose_language "$CONF_DIR/config.yaml"
-  say "正在安装 djisimbox $("$binary" version)" "Installing djisimbox $("$binary" version)"
-
   install -D -m 0644 "$package/deploy/networkd/05-djisimbox-sms-only.network" \
     /etc/systemd/network/05-djisimbox-sms-only.network
   networkctl reload
@@ -330,26 +332,54 @@ main() {
   systemctl enable --now ModemManager
   udevadm trigger --action=change --subsystem-match=tty --sysname-match='ttyUSB*'
   udevadm settle --timeout=30
+  install -m 0644 "$package/deploy/polkit/50-djisimbox.rules" /etc/polkit-1/rules.d/
+}
+
+main() {
+  local arg
+  for arg in "$@"; do
+    if [[ $arg == --help || $arg == -h ]]; then usage; return; fi
+  done
+  parse_args "$@"
+  [[ $EUID == 0 ]] || die 'Run as root, for example with sudo. / 请以 root 运行，例如使用 sudo。'
+
+  local package='' binary role
+  if [[ -f $SCRIPT ]]; then package=$(cd -- "$(dirname -- "$SCRIPT")" && pwd); fi
+  if ! binary=$(find_binary "$package"); then
+    bootstrap "$@"
+    return
+  fi
+
+  [[ -f /etc/debian_version && -d /run/systemd/system ]] ||
+    die 'Debian/Armbian with systemd is required. / 需要使用 systemd 的 Debian/Armbian。'
+  choose_language "$CONF_DIR/config.yaml"
+  say "正在安装 djisimbox $("$binary" version)" "Installing djisimbox $("$binary" version)"
+
+  # The server of a split installation has no modems, and its network is none of our business.
+  role=$(config_role "$CONF_DIR/config.yaml")
+  if [[ $role != server ]]; then modem_step "$package"; fi
 
   if ! getent passwd djisimbox >/dev/null; then
     useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin djisimbox
   fi
   install -d -m 0750 -o root -g djisimbox /etc/djisimbox
-  install -m 0644 "$package/deploy/polkit/50-djisimbox.rules" /etc/polkit-1/rules.d/
+  own_files /etc/djisimbox
   install -m 0644 "$package/deploy/systemd/djisimbox.service" /etc/systemd/system/
   install -m 0644 "$package/deploy/systemd/journald@djisimbox.conf" /etc/systemd/
   install -d -m 0755 /etc/systemd/system/systemd-journald@djisimbox.service.d
   install -m 0644 "$package/deploy/systemd/journald-djisimbox-volatile.conf" \
     /etc/systemd/system/systemd-journald@djisimbox.service.d/50-volatile.conf
   systemctl daemon-reload
-  if (( VOICE )) || [[ -f $VOICE_UNIT ]]; then voice_step "$package"; fi
+  if [[ $role != server ]] && { (( VOICE )) || [[ -f $VOICE_UNIT ]]; }; then voice_step "$package"; fi
 
   check_config_format "$package"
   if (( KEEP )); then
     "$binary" check >/dev/null ||
-      fail '新版本未通过配置或调制解调器检查，已保留正在运行的服务。' \
-        'The new version failed the configuration or modem check; the running service is untouched.'
+      fail '新版本没有通过检查，已保留正在运行的服务。' \
+        'The new version failed its check; the running service is untouched.'
   fi
+  install -D -m 0644 "$package/.agents/skills/placing-phone-calls/SKILL.md" \
+    "$SKILL_DIR/placing-phone-calls/SKILL.md"
   if systemctl is-active --quiet djisimbox; then
     if (( KEEP )); then trap 'if (( $? != 0 )); then systemctl start djisimbox || true; fi' EXIT; fi
     systemctl stop djisimbox
@@ -366,7 +396,7 @@ main() {
   fi
 
   runuser -u djisimbox -- /usr/local/bin/djisimbox check >/dev/null
-  say '配置和调制解调器检查通过。' 'Configuration and modem check passed.'
+  say '检查通过。' 'The check passed.'
   systemctl enable djisimbox
   # The setup guide may already have started the service with the new settings.
   if ! systemctl is-active --quiet djisimbox; then systemctl start djisimbox; fi

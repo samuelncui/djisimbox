@@ -13,7 +13,7 @@
 
 机器人发给用户的文字按 STE100 的写法：一句只说一件事，先说发生了什么，再说用户要不要做什么；同一样东西始终用同一个名字，例如「模块」「打电话账号」；不写用户看不懂的原因。
 
-提交前通读完整 diff 和提交说明，逐个确认值和描述的来源。`scripts/check-secrets.sh` 只能发现已知格式的密钥，不能代替阅读。
+提交前运行 `scripts/check.sh`（文档、安装器、代码和测试，不需要设备），再通读完整 diff 和提交说明，逐个确认值和描述的来源。`scripts/check-secrets.sh` 只能发现已知格式的密钥，不能代替阅读。
 
 ## 文档与目录
 
@@ -26,6 +26,8 @@
 | 日常使用与排错 | [docs/operations.md](docs/operations.md) / [docs/operations.zh-CN.md](docs/operations.zh-CN.md) | 同上 |
 | 打电话 | [docs/voice.md](docs/voice.md) / [docs/voice.zh-CN.md](docs/voice.zh-CN.md) | 同上 |
 | 让 AI 接电话 | [docs/assistant.md](docs/assistant.md) / [docs/assistant.zh-CN.md](docs/assistant.zh-CN.md) | 同上 |
+| 模块和主程序分在两台机器 | [docs/split.md](docs/split.md) / [docs/split.zh-CN.md](docs/split.zh-CN.md) | 同上 |
+| 教 AI agent 请求电话的 skill | [.agents/skills/placing-phone-calls/SKILL.md](.agents/skills/placing-phone-calls/SKILL.md) | 随运行包安装；工具本身的说明写在 `internal/agent` |
 | 让 AI agent 打电话 | [docs/agent.md](docs/agent.md) / [docs/agent.zh-CN.md](docs/agent.zh-CN.md) | 同上 |
 | 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | |

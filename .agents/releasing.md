@@ -6,7 +6,7 @@
 
 `.github/workflows/ci.yml` 在 PR、`main` 推送和手动运行时执行同一条验证与打包流程：
 
-1. 以 `fetch-depth: 0` 获取全部历史，通过 `bash scripts/check-secrets.sh` 检查工作目录和所有已获取 Git refs 的历史；脚本固定 Gitleaks 版本和下载摘要，输出脱敏。然后执行安装器测试，并检查 Go 格式、依赖完整性、`go vet` 和 `go test -race -count=1 ./...`。测试使用独立的 D-Bus 守护进程与合成数据，无需真实 modem、Telegram bot 或主机 `/etc` 配置。
+1. 以 `fetch-depth: 0` 获取全部历史，通过 `bash scripts/check-secrets.sh` 检查工作目录和所有已获取 Git refs 的历史；脚本固定 Gitleaks 版本和下载摘要，输出脱敏。然后执行 `scripts/check.sh`，里面是其余的全部检查。测试使用独立的 D-Bus 守护进程与合成数据，无需真实 modem、Telegram bot 或主机 `/etc` 配置。
 2. 验证成功后，以 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 编译 ARM64 和 amd64。检查包内 ELF 架构、动态解释器与动态库依赖，并在 amd64 构建机执行包内 `djisimbox version`。
 3. 上传名为 `djisimbox-dev-<12 位提交 SHA>-linux` 的 Actions artifact，保留 14 天，供测试未发布的提交。手动运行不会创建 Release。
 
@@ -35,7 +35,7 @@ SHA256SUMS
 - `djisimbox`、`install.sh`、`README.md`、`README.zh-CN.md`、项目 `LICENSE`。
 - `deploy/` 中随项目维护的 systemd、polkit、networkd 文件，可选的 USB0 主机口设备树源码，以及通话音频用的 ADB 服务单元和运行时清单（清单只含来源与校验和，不含模块运行时文件本身）。
 - `examples/config.yaml`、`examples/secrets.yaml`，只包含公开占位值。
-- `docs/install.md`、`operations.md`、`voice.md` 及对应的 `*.zh-CN.md`。
+- `docs/` 里给用户的文档，中英文各一份；给 AI agent 的 skill（`.agents/skills/`）。
 - `THIRD_PARTY_NOTICES`，包含构建所用 Go 运行时及内置依赖的许可证、PATENTS，以及两个目标架构实际编进二进制的每个模块（`go list -deps ./cmd/djisimbox`）的许可证文件；清单在 `scripts/build-release.py` 的 `MODULE_LICENSES`，只在测试中使用的模块不入包。
 
 脚本逐个复制清单中的普通文件，新增文件需主动加入清单。运行配置、凭证、运行状态、`.git`、开发记录和研究文档不会因位于工作目录而自动入包。依赖许可证从 `go mod download` 后通过 `go mod verify` 的模块目录读取；编进二进制的模块有新增、删除或本地替换时，先审阅并更新许可证清单。压缩包元数据统一为固定时间、UID/GID 和文件权限；`djisimbox` 和 `install.sh` 保留执行权限。
@@ -49,14 +49,8 @@ GitHub 自动生成的 Source code 压缩包是标签对应的公开仓库源码
 在 Linux amd64（x86_64）上准备 Go 1.27 或更新版本、Python 3、Bash、curl、binutils（提供 `readelf`）、`dbus-daemon` 和 C 编译工具链（Debian/Ubuntu 为 `build-essential`），从仓库根目录运行：
 
 ```sh
-command -v dbus-daemon
 bash scripts/check-secrets.sh
-python3 -B -m unittest discover -s tests -p 'test_*.py' -v
-test -z "$(gofmt -l cmd internal)"
-go mod download
-go mod verify
-go vet ./...
-go test -race -count=1 ./...
+scripts/check.sh
 python3 scripts/build-release.py v0.1.0 --output-dir dist
 cd dist
 sha256sum --check --strict SHA256SUMS

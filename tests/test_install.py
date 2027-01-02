@@ -337,6 +337,24 @@ printf 'START=%s\\n' "$START"
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("START=", result.stdout)
 
+    def test_files_that_the_service_cannot_read_are_given_to_it(self):
+        for name in ("config.yaml", "secrets.yaml"):
+            (self.config / name).write_text("x\n")
+        result = self.bash('''
+runuser() { [[ $6 == */config.yaml ]]; }
+chown() { printf '%s\\n' "$*"; }
+own_files "$FIXTURE/config"
+''')
+        self.assertEqual(result.stdout, f"djisimbox:djisimbox {self.config}/secrets.yaml\n", result.stderr)
+
+    def test_role_is_read_from_the_configuration(self):
+        for text, role in (("", "all"), ("version: 2\nrole: server\n", "server"), ('role: "modem"  # here\n', "modem"),
+                           ("routes:\n  - role: server\n", "all")):
+            (self.config / "config.yaml").write_text(text)
+            result = self.bash('config_role "$FIXTURE/config/config.yaml"')
+            self.assertEqual(result.stdout.strip(), role, text)
+        self.assertEqual(self.bash('config_role "$FIXTURE/none"').stdout.strip(), "all")
+
     def test_language_option_skips_prompt(self):
         result = self.bash('parse_args --language en\nchoose_language "$FIXTURE/none.yaml"\nprintf "%s" "$lang"\n', input="1\n")
         self.assertEqual(result.stdout, "en")

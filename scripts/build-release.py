@@ -40,6 +40,9 @@ SOURCE_FILES = (
     "docs/assistant.zh-CN.md",
     "docs/agent.md",
     "docs/agent.zh-CN.md",
+    "docs/split.md",
+    "docs/split.zh-CN.md",
+    ".agents/skills/placing-phone-calls/SKILL.md",
 )
 # Modules compiled into the release binaries (both architectures) and the license files to bundle.
 MODULE_LICENSES = {

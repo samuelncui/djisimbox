@@ -130,9 +130,11 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 - 只有配置里的收件人能下命令、点按钮、打给打电话账号；其他人的消息、点击和来电一律忽略。
 - 网关只协商音频，对方开的视频不接收。
 
-## 分开运行（实验，未发布）
+## 分开运行（实验）
 
 程序分两部分：模块端管模块、短信收发和通话声音，主程序端管其余的一切。它们可以在一个程序里，也可以在两台机器上。两者之间就是 `simbox.Box`：合在一起时用 `internal/local`，直接调用函数；分开时用 `internal/remote`，主程序的其余部分不知道差别。
+
+给用户的步骤见[分在两台机器上](../docs/split.zh-CN.md)。
 
 命令表示做什么（`run`、`check`、`status`、`setup`、`version`），角色表示这台机器负责哪部分：`all`（默认）、`modem`、`server`。
 
@@ -161,9 +163,7 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 在源码根目录执行：
 
 ```sh
-go test -race -count=1 ./...
-go vet ./...
-go mod verify
+scripts/check.sh    # 全部检查：文档、安装器、格式、依赖、go vet 和测试，CI 也用它
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/djisimbox-linux-arm64 ./cmd/djisimbox
 ```
 
