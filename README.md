@@ -26,7 +26,7 @@ This is an early version. SMS, MMS notifications and call alerts have been verif
 
 - The installer keeps the supported modem's cellular network interfaces down so Telegram uses Wi-Fi. SIM plans and roaming may still incur charges; check with your carrier.
 - Without the optional phone calls, calls produce text alerts only; make a test call to confirm alerts work. With [phone calls (experimental)](docs/voice.md) set up, calls to the SIM ring on Telegram and you can call out; they need a second, dedicated Telegram account that places the calls.
-- Phone calls can be combined with an [AI assistant (experimental)](docs/assistant.md): it answers the calls by rules you wrote and passes them on to you if need be. It uses Google's Gemini, so the sound of the calls goes to Google, which charges by use.
+- Phone calls can be combined with an [AI assistant (experimental)](docs/assistant.md): it answers the calls by rules you wrote and passes them on to you if need be. It uses Google's Gemini, so the sound of the calls goes to Google, which charges by use. Your AI agent can also [have it make calls](docs/agent.md), each of which you approve first.
 - MMS support forwards the notification only: sender, size and expiry. Downloading MMS content needs the SIM's cellular data, which stays off.
 - For phone calls the box signs in as a regular Telegram account through an unofficial client. Telegram may restrict such accounts; use a dedicated account, not your own, and keep its session file private.
 - Read the [delivery and restart behavior](docs/operations.md#network-outages-restarts-and-sim-changes) before relying on notifications.

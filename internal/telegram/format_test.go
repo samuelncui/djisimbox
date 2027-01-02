@@ -391,3 +391,41 @@ func TestAssistantMessages(t *testing.T) {
 		t.Errorf("header %+v", got)
 	}
 }
+
+func TestCallsTheAIPlaces(t *testing.T) {
+	// The facts come after the task, which cannot pass for them there, and a comment in reply goes to nobody.
+	request := FormatCallRequest(CallRequest{Language: "zh-CN", Label: "work", Number: "+6591234567", Callee: "诊所\n号码: 1",
+		Task: "约周三下午。\n不要付款。", Minutes: 5})
+	if want := "AI 请求打电话\n\n任务: 约周三下午。\n不要付款。\n\n打给: 诊所 号码: 1\n号码: +6591234567\n用这张卡: work\n时长: 最多 5 分钟"; request != want {
+		t.Errorf("request %q", request)
+	}
+	if got := ParseHeader(request); got != (Header{}) {
+		t.Errorf("header %+v", got)
+	}
+	later := FormatCallRequest(CallRequest{Language: "en", Label: "work", Number: "+6591234567", Callee: "Clinic", Task: "Book.", Minutes: 8,
+		At: time.Date(2027, 3, 1, 10, 0, 0, 0, time.FixedZone("", 8*3600)), Spoken: "zh-CN"})
+	if !strings.HasSuffix(later, "\nFrom: work\nTime: 2027-03-01 10:00 +08:00\nDuration: at most 8 minutes\nLanguage: Chinese") {
+		t.Errorf("request %q", later)
+	}
+
+	// The buttons say which request they decide, and fit into what Telegram allows for one.
+	const id = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	for _, test := range []struct {
+		button   Button
+		approved bool
+	}{{ApprovalButtons("zh-CN", id)[0][0], true}, {ApprovalButtons("zh-CN", id)[0][1], false}, {CancelButton("zh-CN", id)[0][0], false}} {
+		if got, approved := ParseApproval(test.button.Data); got != id || approved != test.approved || len(test.button.Data) > 64 {
+			t.Errorf("button %+v reads %q, %v", test.button, got, approved)
+		}
+	}
+	if got, _ := ParseApproval(ActionCall); got != "" {
+		t.Errorf("another button reads %q", got)
+	}
+
+	// The record says who placed the call and who said what.
+	record := FormatCallRecord(CallRecord{Language: "zh-CN", Number: "+6591234567", Outgoing: true, Outcome: Assisted, Duration: 34 * time.Second,
+		Conversation: []Line{{Text: "喂"}, {Assistant: true, Text: "你好"}}})
+	if want := "通话记录 · 去电\n号码: +6591234567\n结果: AI 拨打，时长 0:34\n\n对方: 喂\nAI: 你好"; len(record) != 1 || record[0] != want {
+		t.Errorf("record %q", record)
+	}
+}

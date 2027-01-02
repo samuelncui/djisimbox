@@ -341,11 +341,11 @@ func TestRerunKeepsEverything(t *testing.T) {
 		t.Errorf("calls turned on by a rerun:\n%s", h.read(h.configPath()))
 	}
 
-	// So do the settings of the AI that answers calls, and its key.
+	// So do the settings of the AI and of the agents, with their credentials.
 	assistant := strings.NewReplacer("    recipients:", "    assistant_file: /etc/djisimbox/assistant.txt\n    recipients:",
-		"\nsecrets_file:", "\nassistant:\n  limit: 2m0s\n  voice: zh-cn-concierge-1\n  language: zh-CN\n\nsecrets_file:").Replace(before)
+		"\nsecrets_file:", "\nagents:\n  listen: 127.0.0.1:8001\n  call_without_approval: true\n\nassistant:\n  limit: 2m0s\n  voice: zh-cn-concierge-1\n  language: zh-CN\n\nsecrets_file:").Replace(before)
 	if err := errors.Join(os.WriteFile(h.configPath(), []byte(assistant), 0600),
-		os.WriteFile(h.secretsPath(), []byte(h.read(h.secretsPath())+"gemini:\n  api_key: synthetic-key\n"), 0600)); err != nil {
+		os.WriteFile(h.secretsPath(), []byte(h.read(h.secretsPath())+"gemini:\n  api_key: synthetic-key\nagents:\n  token: "+strings.Repeat("0a", 32)+"\n"), 0600)); err != nil {
 		t.Fatal(err)
 	}
 	secrets := h.read(h.secretsPath())
@@ -353,7 +353,7 @@ func TestRerunKeepsEverything(t *testing.T) {
 	if after := h.read(h.configPath()); after != assistant {
 		t.Errorf("config changed on a no-op rerun:\n%s\nvs\n%s", assistant, after)
 	}
-	if h.load().GeminiKey != "synthetic-key" {
+	if cfg := h.load(); cfg.GeminiKey != "synthetic-key" || cfg.AgentsToken != strings.Repeat("0a", 32) {
 		t.Errorf("key lost; secrets were %d bytes and are %d", len(secrets), len(h.read(h.secretsPath())))
 	}
 }

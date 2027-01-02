@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/samuelncui/djisimbox/internal/agent"
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/jitter"
@@ -40,8 +41,8 @@ type Chat interface {
 	Send(ctx context.Context, chatID, text string, keyboard telegram.Keyboard) (int64, error)
 	// Prompt asks for text that comes back as a reply to the prompt.
 	Prompt(ctx context.Context, chatID, text string) (int64, error)
-	// Edit replaces the text of a message.
-	Edit(ctx context.Context, chatID string, messageID int64, text string) error
+	// Edit replaces the text of a message, and the buttons under it.
+	Edit(ctx context.Context, chatID string, messageID int64, text string, keyboard telegram.Keyboard) error
 	ClearKeyboard(ctx context.Context, chatID string, messageID int64) error
 	// Answer acknowledges a button press, showing text briefly when it is not empty.
 	Answer(ctx context.Context, pressID, text string) error
@@ -57,15 +58,15 @@ type Peer interface {
 	Route() (path string, rtt time.Duration, ok bool)
 }
 
-// Assistant is the AI that can answer a call.
+// Assistant is the AI that can talk on a call.
 type Assistant interface {
-	// Start connects it to a conversation that follows the owner's rules.
-	Start(ctx context.Context, rules string) (Talk, error)
+	// Start connects it for a call.
+	Start(ctx context.Context, brief assistant.Brief) (Talk, error)
 }
 
-// Talk is a conversation of the AI with a caller (assistant.Talk).
+// Talk is a conversation of the AI on a call (assistant.Talk).
 type Talk interface {
-	// Hear passes on the caller's next sound, and Pause says that none follows for a while.
+	// Hear passes on the next sound of the other party, and Pause says that none follows for a while.
 	Hear(frame []int16) error
 	Pause() error
 	Tell(notice assistant.Notice) error
@@ -104,6 +105,7 @@ type job struct {
 	ring     *ring
 	dial     *dial
 	callback *Callback
+	errand   *errand
 }
 
 // caller is the last incoming caller of a recipient, for call-back.
@@ -163,16 +165,31 @@ type Gateway struct {
 	smsWait time.Duration
 	// resend is the wait before a call record that did not get through is sent again.
 	resend time.Duration
-	desk   deskTimes
+	// desk is for the calls that the assistant answers, and errand for those it makes.
+	desk, errand deskTimes
+	// approval is how long the user may take to approve a call that an agent wants made at once, tooLate how long after
+	// its time a later one is still made, and tick how often the clock is looked at for that.
+	approval, tooLate, tick time.Duration
+	// doubleTap is how soon after an approval a tap on the same spot is taken for a part of it.
+	doubleTap time.Duration
+	errands   errands
+	// resumed are the errands of an earlier run of the program, which Run attends to.
+	resumed []*errand
 }
 
 // New builds a gateway; phone is nil when phone calls are not set up, which leaves
-// the commands that need no call, and helper is nil without an AI that answers calls.
+// the commands that need no call, and helper is nil without an AI for calls.
 func New(cfg *config.Config, box simbox.Box, phone Phone, chat Chat, helper Assistant, logger *slog.Logger) *Gateway {
-	return &Gateway{cfg: cfg, box: box, phone: phone, chat: chat, assistant: helper, log: logger, desk: defaultDeskTimes, stopped: make(chan struct{}), resend: 15 * time.Second,
+	g := &Gateway{cfg: cfg, box: box, phone: phone, chat: chat, assistant: helper, log: logger, desk: defaultDeskTimes, errand: defaultErrandTimes, approval: agent.ApprovalTime, tooLate: tooLate, tick: time.Second, doubleTap: 2 * time.Second, stopped: make(chan struct{}), resend: 15 * time.Second,
 		requests: make(chan job), callers: map[int64]caller{}, contacts: map[int64][]string{}, rung: map[string]bool{},
 		watchEvery: 30 * time.Second, simLost: 5 * time.Minute, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 30 * time.Second, smsWait: 40 * time.Second}
+	g.errands.path = appointmentsPath(cfg)
+	if err := g.loadErrands(); err != nil {
+		logger.Error("the calls for a later time cannot be read or kept", "error", err)
+	}
+	g.resumed = slices.Clone(g.errands.list)
+	return g
 }
 
 // submit hands a job to an idle Run loop and reports whether it was taken.
@@ -293,6 +310,9 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer g.tasks.Wait()
 	defer close(g.stopped)
 	g.tasks.Go(func() { g.watchSIMs(ctx) })
+	for _, e := range g.resumed {
+		g.tasks.Go(func() { g.resume(e) })
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -312,6 +332,8 @@ func (g *Gateway) handle(ctx context.Context, j job) {
 		user = j.dial.user
 	case j.callback != nil:
 		user = j.callback.User
+	case j.errand != nil:
+		user = j.errand.user
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -331,6 +353,8 @@ func (g *Gateway) handle(ctx context.Context, j job) {
 		g.outgoing(ctx, *j.dial)
 	case j.callback != nil:
 		g.callBack(ctx, *j.callback)
+	case j.errand != nil:
+		g.run(ctx, j.errand)
 	}
 }
 
@@ -444,47 +468,64 @@ func (g *Gateway) place(ctx context.Context, peer Peer, route config.Route, numb
 		Label: g.labelFor(route)}
 	defer func() { g.sendRecord(ctx, g.activeUser(), record) }()
 
-	// Dial, and from then on end both calls however this ends, also when nobody can tell whether it was placed.
+	// Dial, and let the user hear the call ring until the far end answers or the call ends.
 	call := simbox.Call{ID: simbox.NewID(), ICCID: route.ICCID, Direction: simbox.Out, Number: number, State: simbox.Dialing}
 	end := sync.OnceFunc(func() { g.endCalls(ctx, call) })
 	defer end()
-	if err := g.box.Dial(ctx, call); err != nil {
-		g.log.Warn("dial failed", "sim_suffix", sim, "error", err)
+	sound, outcome := g.reach(ctx, call, func(ctx context.Context) (simbox.Call, bool) { return g.ringback(ctx, peer, call) })
+	if sound == nil {
+		record.Outcome = outcome
 		return
 	}
-	g.setCall(call.ID)
-	g.contacted(g.activeUser(), number)
-	g.log.Info("dialing; playing ringback on Telegram", "sim_suffix", sim)
-
-	// Let the user hear the call ring until the far end answers or the call ends.
-	dialed := time.Now()
-	call, reached := g.ringback(ctx, peer, call)
-	waited := int64(time.Since(dialed) / time.Second)
-	switch {
-	case !reached:
-		g.log.Info("dialing stopped before the far end answered", "sim_suffix", sim, "dial_seconds", waited)
-		return
-	case call.State == simbox.Ended && call.Failure == "":
-		g.log.Info("far end did not answer: busy, rejected or unreachable", "sim_suffix", sim, "dial_seconds", waited)
-		record.Outcome = telegram.Missed
-		return
-	case call.State == simbox.Ended:
-		g.log.Warn("outgoing call failed", "sim_suffix", sim, "dial_seconds", waited, "error", call.Failure)
-		return
-	}
-	g.log.Info("far end answered", "sim_suffix", sim, "dial_seconds", waited)
 
 	// Carry the conversation.
-	sound, err := g.box.Sound(call.ID)
-	if err != nil {
-		g.log.Warn("call audio failed", "sim_suffix", sim, "error", err)
-		return
-	}
-	g.log.Info("outgoing call connected", "sim_suffix", sim)
 	defer g.keypad(ctx, g.activeUser(), record.Label, number)()
 	reason, duration, stats := g.bridge(ctx, sound, new(voice.Leveler), peer, call.ID, end)
 	record.Duration, record.Outcome = duration, telegram.Answered
 	g.report(sim, reason, duration, stats)
+}
+
+// reach dials a call and returns its sound once the far end has answered, or nil and how it ended. wait is for what
+// happens meanwhile: it returns the call once it was answered or has ended, and false when nobody waits any longer. The
+// call has to be hung up in any case, also when nobody can tell whether it was placed.
+func (g *Gateway) reach(ctx context.Context, call simbox.Call, wait func(context.Context) (simbox.Call, bool)) (simbox.Sound, telegram.Outcome) {
+	// Dial.
+	sim := suffix(call.ICCID)
+	if err := g.box.Dial(ctx, call); err != nil {
+		g.log.Warn("dial failed", "sim_suffix", sim, "error", err)
+		return nil, telegram.Failed
+	}
+	g.setCall(call.ID)
+	g.contacted(g.activeUser(), call.Number)
+	g.log.Info("dialing", "sim_suffix", sim)
+
+	// Wait for the far end.
+	dialed := time.Now()
+	waiting, cancel := context.WithTimeout(ctx, g.dialTimeout)
+	defer cancel()
+	call, reached := wait(waiting)
+	waited := int64(time.Since(dialed) / time.Second)
+	switch {
+	case !reached:
+		g.log.Info("dialing stopped before the far end answered", "sim_suffix", sim, "dial_seconds", waited)
+		return nil, telegram.Failed
+	case call.State == simbox.Ended && call.Failure == "":
+		g.log.Info("far end did not answer: busy, rejected or unreachable", "sim_suffix", sim, "dial_seconds", waited)
+		return nil, telegram.Missed
+	case call.State == simbox.Ended:
+		g.log.Warn("outgoing call failed", "sim_suffix", sim, "dial_seconds", waited, "error", call.Failure)
+		return nil, telegram.Failed
+	}
+	g.log.Info("far end answered", "sim_suffix", sim, "dial_seconds", waited)
+
+	// Its sound is there by now.
+	sound, err := g.box.Sound(call.ID)
+	if err != nil {
+		g.log.Warn("call audio failed", "sim_suffix", sim, "error", err)
+		return nil, telegram.Failed
+	}
+	g.log.Info("outgoing call connected", "sim_suffix", sim)
+	return sound, telegram.Answered
 }
 
 // ring calls the user on Telegram while the SIM call rings. It returns the connected

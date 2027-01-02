@@ -666,12 +666,27 @@ func TestAssistant(t *testing.T) {
 			t.Errorf("%+v: %v", test, err)
 			continue
 		}
-		voice, spoken := cfg.Speaker()
+		voice, spoken := cfg.Speaker("")
 		if voice != test.voice || spoken != test.spoken || cfg.Assistant.Limit != test.limit || cfg.GeminiKey != "synthetic-key" {
 			t.Errorf("%+v gave %q, %q, %v", test, voice, spoken, cfg.Assistant.Limit)
 		}
 		if !cfg.Assisted(cfg.Routes[0]) {
 			t.Errorf("%+v: the AI cannot answer", test)
+		}
+	}
+
+	// A call in another language gets a voice of that language, and one in the same language the owner's voice.
+	for _, test := range []struct{ more, language, voice, spoken string }{
+		{"assistant:\n  voice: zh-cn-concierge-1\n", "zh-CN", "zh-cn-concierge-1", "zh-CN"},
+		{"assistant:\n  voice: zh-cn-concierge-1\n", "en", "Kore", "en-US"},
+		{"assistant:\n  voice: Puck\n  language: en-GB\n", "en", "Puck", "en-GB"},
+	} {
+		cfg, err := Parse(document("zh-CN", rules, test.more), []byte(secrets+key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if voice, spoken := cfg.Speaker(test.language); voice != test.voice || spoken != test.spoken {
+			t.Errorf("%+v gave %q, %q", test, voice, spoken)
 		}
 	}
 
@@ -761,6 +776,36 @@ func TestRoles(t *testing.T) {
 	} {
 		_, err := load(test.document, test.secrets, test.role)
 		if err == nil || strings.Contains(err.Error(), "secret-path") || strings.Contains(err.Error(), "synthetic") || strings.Contains(err.Error(), key) {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+}
+
+func TestAgents(t *testing.T) {
+	const secrets = "telegram:\n  bot_token: \"" + testToken + "\"\n"
+	document := func(agents string) []byte {
+		return []byte("version: 2\nroutes:\n  - iccid: \"89000000000000000001\"\n    recipients: [\"123\"]\n" + agents)
+	}
+	const listen = "agents:\n  listen: 127.0.0.1:8001\n"
+	token := strings.Repeat("0a", 32)
+	cfg, err := Parse(document(listen), []byte(secrets+"agents:\n  token: "+token+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agents != (Agents{Listen: "127.0.0.1:8001"}) || cfg.AgentsToken != token {
+		t.Errorf("agents %+v", cfg.Agents)
+	}
+
+	// Nobody is served by accident, or without a token that is hard to guess.
+	if cfg, err := Parse(document(""), []byte(secrets)); err != nil || cfg.Agents != (Agents{}) {
+		t.Errorf("without agents: %v", err)
+	}
+	for name, test := range map[string][2]string{
+		"no token":    {listen, ""},
+		"short token": {listen, "agents:\n  token: abc\n"},
+		"no port":     {"agents:\n  listen: 127.0.0.1\n", "agents:\n  token: " + token + "\n"},
+	} {
+		if _, err := Parse(document(test[0]), []byte(secrets+test[1])); err == nil || strings.Contains(err.Error(), "abc") {
 			t.Errorf("%s: error %v", name, err)
 		}
 	}

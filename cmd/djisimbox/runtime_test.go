@@ -151,3 +151,36 @@ func TestRefusedPhoneAccountLeavesTheServiceRunning(t *testing.T) {
 		t.Fatalf("told %d more times; logs:\n%s", len(stopped), logs.String())
 	}
 }
+
+func TestAgentsAreServedOnceTheAddressIsThere(t *testing.T) {
+	// Another program has the port at first, which must not stop SMS and calls.
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := taken.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs strings.Builder
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveAgents(ctx, address, http.NotFoundHandler(), 10*time.Millisecond, slog.New(slog.NewTextHandler(&logs, nil)))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	taken.Close()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		response, err := http.Get("http://" + address)
+		if err == nil {
+			response.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	<-done
+	if strings.Count(logs.String(), "level=ERROR") != 1 {
+		t.Errorf("logs:\n%s", logs.String())
+	}
+}

@@ -16,6 +16,8 @@ import (
 	"github.com/coder/websocket"
 )
 
+var rules = Brief{Text: "rules", Voice: "voice", Language: "zh-CN"}
+
 // server plays Gemini: it accepts the setup and then does as script says.
 func server(t *testing.T, script func(send func(string), receive func() map[string]any)) (Client, chan map[string]any) {
 	t.Helper()
@@ -44,7 +46,7 @@ func server(t *testing.T, script func(send func(string), receive func() map[stri
 		script(func(m string) { _ = conn.Write(r.Context(), websocket.MessageBinary, []byte(m)) }, receive)
 	}))
 	t.Cleanup(s.Close)
-	return Client{Key: "test-key", Voice: "voice", Language: "zh-CN", url: "ws" + strings.TrimPrefix(s.URL, "http")}, setups
+	return Client{Key: "test-key", url: "ws" + strings.TrimPrefix(s.URL, "http")}, setups
 }
 
 func collect(t *testing.T, talk *Talk) []any {
@@ -68,7 +70,7 @@ func TestSetup(t *testing.T) {
 		send(`{"setupComplete":{}}`)
 		receive()
 	})
-	talk, err := client.Start(context.Background(), "THE OWNER'S RULES")
+	talk, err := client.Start(context.Background(), Brief{Text: "THE OWNER'S RULES", Voice: "voice", Language: "zh-CN"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +117,7 @@ func TestEvents(t *testing.T) {
 		send(`{"toolCall":{"functionCalls":[{"id":"3","name":"end_call","args":{"summary":"推销"}}]}}`)
 		answers <- receive()
 	})
-	talk, err := client.Start(context.Background(), "rules")
+	talk, err := client.Start(context.Background(), rules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +165,7 @@ func TestGoodbyeWithoutTheSignal(t *testing.T) {
 		send(`{"serverContent":{"outputTranscription":{"text":"Goodbye."},"turnComplete":true}}`)
 		send(`{"serverContent":{"outputTranscription":{"text":"Goodbye."},"turnComplete":true}}`)
 	})
-	talk, err := client.Start(context.Background(), "rules")
+	talk, err := client.Start(context.Background(), rules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +188,7 @@ func TestWhatGoesToTheModel(t *testing.T) {
 		}
 		receive()
 	})
-	talk, err := client.Start(context.Background(), "rules")
+	talk, err := client.Start(context.Background(), rules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +212,7 @@ func TestWhatGoesToTheModel(t *testing.T) {
 func TestStartFails(t *testing.T) {
 	// A refused key closes the connection, and the error does not carry the key.
 	client, _ := server(t, func(func(string), func() map[string]any) {})
-	if _, err := client.Start(context.Background(), "rules"); err == nil || strings.Contains(err.Error(), "test-key") {
+	if _, err := client.Start(context.Background(), rules); err == nil || strings.Contains(err.Error(), "test-key") {
 		t.Errorf("error %v", err)
 	}
 
@@ -218,24 +220,64 @@ func TestStartFails(t *testing.T) {
 	client, _ = server(t, func(_ func(string), receive func() map[string]any) { receive() })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := client.Start(ctx, "rules"); err == nil {
+	if _, err := client.Start(ctx, rules); err == nil {
 		t.Error("started without an answer")
 	}
 }
 
 func TestPhrasesAreComplete(t *testing.T) {
 	for _, language := range []string{"zh-CN", "ZH-Hant", "en-US", "de-DE"} {
-		v := reflect.ValueOf(phrasesFor(language))
-		for i := range v.NumField() {
-			field := v.Field(i)
-			if field.Kind() == reflect.String && field.String() == "" {
-				t.Errorf("%s has no %s", language, v.Type().Field(i).Name)
+		for _, out := range []bool{false, true} {
+			v := reflect.ValueOf(phrasesFor(language, out))
+			for i := range v.NumField() {
+				// Who is called does not have to say what it is about, and nobody who calls is a menu.
+				name := v.Type().Field(i).Name
+				unused := !out && (name == "pressKeys" || name == "keys" || name == "pressed")
+				if field := v.Field(i); field.Kind() == reflect.String && field.String() == "" && !unused {
+					t.Errorf("%s, outgoing %v, has no %s", language, out, name)
+				}
+			}
+			for n, text := range phrasesFor(language, out).notices {
+				if text == "" {
+					t.Errorf("%s, outgoing %v, has no notice %d", language, out, n)
+				}
 			}
 		}
-		for n, text := range phrasesFor(language).notices {
-			if text == "" {
-				t.Errorf("%s has no notice %d", language, n)
-			}
+	}
+}
+
+func TestAnOutgoingCallHasATask(t *testing.T) {
+	answers := make(chan map[string]any, 2)
+	client, setups := server(t, func(send func(string), receive func() map[string]any) {
+		send(`{"setupComplete":{}}`)
+		send(`{"toolCall":{"functionCalls":[{"id":"1","name":"press_keys","args":{"keys":"1#"}}]}}`)
+		answers <- receive()
+		send(`{"toolCall":{"functionCalls":[{"id":"2","name":"transfer_to_owner","args":{"purpose":"要本人确认"}}]}}`)
+		answers <- receive()
+	})
+	talk, err := client.Start(context.Background(), Brief{Text: "THE TASK", Outgoing: true, Voice: "voice", Language: "zh-CN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer talk.Close()
+
+	// The model hears that it calls someone, and has keys to press.
+	setup := (<-setups)["setup"].(map[string]any)
+	system := setup["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.HasPrefix(system, "你替机主打一通电话") || !strings.HasSuffix(system, "\nTHE TASK") {
+		t.Errorf("instructions %q", system)
+	}
+	if functions := setup["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any); len(functions) != 3 {
+		t.Errorf("functions %v", functions)
+	}
+
+	// Who is called need not say who they are or what they want for a transfer.
+	if events, want := collect(t, talk), []any{Keys("1#"), Transfer{Purpose: "要本人确认"}}; !reflect.DeepEqual(events, want) {
+		t.Errorf("events %#v", events)
+	}
+	for _, text := range []string{chineseOutgoing.pressed, chineseOutgoing.connecting} {
+		if answer, _ := json.Marshal(<-answers); !strings.Contains(string(answer), text) {
+			t.Errorf("answered %s", answer)
 		}
 	}
 }

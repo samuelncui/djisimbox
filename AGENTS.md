@@ -26,6 +26,7 @@
 | 日常使用与排错 | [docs/operations.md](docs/operations.md) / [docs/operations.zh-CN.md](docs/operations.zh-CN.md) | 同上 |
 | 打电话 | [docs/voice.md](docs/voice.md) / [docs/voice.zh-CN.md](docs/voice.zh-CN.md) | 同上 |
 | 让 AI 接电话 | [docs/assistant.md](docs/assistant.md) / [docs/assistant.zh-CN.md](docs/assistant.zh-CN.md) | 同上 |
+| 让 AI agent 打电话 | [docs/agent.md](docs/agent.md) / [docs/agent.zh-CN.md](docs/agent.zh-CN.md) | 同上 |
 | 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | |
 | 构建、CI 与发布 | [.agents/releasing.md](.agents/releasing.md) | |

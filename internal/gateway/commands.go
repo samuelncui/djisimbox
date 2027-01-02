@@ -41,6 +41,10 @@ type words struct {
 	noMedia, phoneStopped string
 	// That the assistant cannot take a call, and why it passes one on when the caller did not say it.
 	assistFailed, assistLost, assistUnclear string
+	// What becomes of a call that an agent asks for, and why it came to nothing or broke off.
+	errandAsk, errandBegun, errandDeclined, errandExpired, errandWithdrawn, errandOver, errandLost, errandFailed string
+	// The same for a call at a later time.
+	errandAskLater, errandScheduled, errandCanceled, errandExpiredLater, errandMissed string
 	// What to say when a SIM stops receiving, with noModem, noNetwork, noLink or seeLog as the reason, and when it is
 	// back.
 	simLost, simBack, noNetwork string
@@ -103,6 +107,21 @@ var replies = map[string]words{
 		assistLost:    "AI 断线了，没有问完",
 		assistUnclear: "对方没有说清楚，AI 的时间已经用完",
 
+		errandAsk:       "AI 会在电话里办这个任务。你同意吗？如果 %d 分钟内没有回答，AI 就不打这个电话。",
+		errandBegun:     "AI 现在打电话。如果要停止，请发 /hangup。",
+		errandDeclined:  "你拒绝了。AI 不打这个电话。",
+		errandExpired:   "%d 分钟内没有回答。AI 不打这个电话。",
+		errandWithdrawn: "请求取消了。AI 不打这个电话。",
+		errandOver:      "这个请求已经结束。",
+		errandLost:      "AI 在通话中断线了。任务可能没有办完。",
+		errandFailed:    "AI 没有准备好，所以没有拨号。细节在设备的日志里。",
+
+		errandAskLater:     "现在离打电话还有 %s。到了时间，AI 会直接打，不再问你。你同意吗？如果到了时间还没有回答，AI 就不打。",
+		errandScheduled:    "已经定好。到了时间，AI 会打这个电话。",
+		errandCanceled:     "你取消了。AI 不打这个电话。",
+		errandExpiredLater: "到了时间还没有回答。AI 不打这个电话。",
+		errandMissed:       "AI 没有打这个定时电话，以后也不会再打。可能是线路被占用，卡不能用，程序没有运行，或者设置改过。",
+
 		calling:    "我先打给你。你接起后，我再拨号。",
 		menuCall:   "打电话",
 		menuSMS:    "发短信",
@@ -159,6 +178,21 @@ var replies = map[string]words{
 		assistFailed:  "The AI cannot answer this call. I call you now. The log of the device has the details.",
 		assistLost:    "the AI lost its connection before it was done",
 		assistUnclear: "the caller did not say clearly what it is about before the AI's time was over",
+
+		errandAsk:       "The AI will do this task on the phone. Do you approve? If you do not answer in %d minutes, the AI will not make this call.",
+		errandBegun:     "The AI makes the call now. To stop it, send /hangup.",
+		errandDeclined:  "You declined. The AI does not make this call.",
+		errandExpired:   "There was no answer in %d minutes. The AI does not make this call.",
+		errandWithdrawn: "The request was canceled. The AI does not make this call.",
+		errandOver:      "This request is over.",
+		errandLost:      "The AI lost its connection during the call. It is possible that the task is not done.",
+		errandFailed:    "The AI was not ready, so it did not dial. The log of the device has the details.",
+
+		errandAskLater:     "It is %s until the call. At that time, the AI will make it and will not ask you again. Do you approve? If you do not answer before then, the AI will not make it.",
+		errandScheduled:    "This is settled. The AI will make this call at that time.",
+		errandCanceled:     "You canceled it. The AI does not make this call.",
+		errandExpiredLater: "There was no answer before the time of the call. The AI does not make it.",
+		errandMissed:       "The AI did not make this scheduled call, and will not make it later. It is possible that the line was busy, that the SIM could not be used, that the program did not run or that the settings were changed.",
 
 		calling:    "I call you first. I dial the number after you answer.",
 		menuCall:   "Make a call",
@@ -301,6 +335,11 @@ func (g *Gateway) pressed(ctx context.Context, p telegram.Press, routes []config
 			return g.words().noCall
 		}
 		return ""
+	}
+
+	// A call for an agent is approved or declined.
+	if id, approved := telegram.ParseApproval(p.Data); id != "" {
+		return g.decide(p.From, id, approved)
 	}
 
 	// A SIM picked for a call or an SMS goes on with the number of the question, if it had one.
@@ -647,7 +686,7 @@ func (g *Gateway) smsReported(ctx context.Context, user int64, number string, se
 	g.log.Info("SMS delivery reported", "outcome", r.Outcome, "seconds", r.After.Seconds())
 	switch r.Outcome {
 	case simbox.Delivered:
-		g.replace(ctx, user, sent, fmt.Sprintf(g.words().smsDelivered, number, g.elapsed(r.After)))
+		g.replace(ctx, user, sent, fmt.Sprintf(g.words().smsDelivered, number, g.elapsed(r.After)), nil)
 	case simbox.Retrying:
 		g.send(ctx, user, fmt.Sprintf(g.words().smsRetrying, number))
 	case simbox.Undelivered:
@@ -655,18 +694,18 @@ func (g *Gateway) smsReported(ctx context.Context, user int64, number string, se
 	}
 }
 
-// replace changes the text of a message to the user, or sends a new one when it cannot.
-func (g *Gateway) replace(ctx context.Context, user, id int64, text string) {
+// replace changes the text of a message to the user and the buttons under it, or sends a new one when it cannot.
+func (g *Gateway) replace(ctx context.Context, user, id int64, text string, keyboard telegram.Keyboard) {
 	if id != 0 {
 		editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		err := g.chat.Edit(editCtx, strconv.FormatInt(user, 10), id, text)
+		err := g.chat.Edit(editCtx, strconv.FormatInt(user, 10), id, text, keyboard)
 		if err == nil {
 			return
 		}
 		g.log.Warn("message not changed", "error", err)
 	}
-	g.send(ctx, user, text)
+	g.sendWith(ctx, user, text, keyboard)
 }
 
 // elapsed words a duration in the largest unit that keeps it above one.
@@ -764,14 +803,14 @@ func normalize(number string) string {
 }
 
 // ringback plays a ringback tone on the Telegram call until the dialed call is
-// answered or ends, the user hangs up, or the dial timeout passes. It returns the
+// answered or ends, the user hangs up, or ctx ends. It returns the
 // call as it is then, and whether it was answered or ended.
 func (g *Gateway) ringback(ctx context.Context, peer Peer, call simbox.Call) (simbox.Call, bool) {
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: voice.SampleRate, Channels: 1, Bitrate: opusBitrate})
 	if err != nil {
 		return call, false
 	}
-	ctx, cancel := context.WithTimeout(ctx, g.dialTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	reached := make(chan simbox.Call, 1)
 	go func() {

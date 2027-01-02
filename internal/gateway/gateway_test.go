@@ -252,13 +252,13 @@ func (t *fakeTelegram) Prompt(_ context.Context, _ string, text string) (int64, 
 	return 50, nil
 }
 
-func (t *fakeTelegram) Edit(_ context.Context, _ string, id int64, text string) error {
+func (t *fakeTelegram) Edit(_ context.Context, _ string, id int64, text string, keyboard telegram.Keyboard) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.uneditable || id < 1 || id > int64(len(t.sent)) {
 		return errors.New("message can't be edited")
 	}
-	t.sent[id-1] = text
+	t.sent[id-1], t.keyboards[id-1] = text, keyboard
 	return nil
 }
 

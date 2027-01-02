@@ -30,6 +30,8 @@ const maxFileSize = 1 << 20
 var (
 	apiHashPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]{20,128}$`)
+	// What RFC 6750 allows in a header, and long enough not to be guessed.
+	agentsTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]{32,200}=*$`)
 	// Some operators use hexadecimal digits in their part of an ICCID, after the sixth character.
 	iccidPattern    = regexp.MustCompile(`^[0-9]{6}[0-9A-Fa-f]{12,16}$`)
 	numberPattern   = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
@@ -71,6 +73,8 @@ type Config struct {
 	Routes      []Route `yaml:"routes"`
 	// Assistant is how the AI speaks and how long it may take, on the SIMs that have rules for it.
 	Assistant Assistant `yaml:"assistant,omitempty"`
+	// Agents is for the AI agents that have calls made.
+	Agents Agents `yaml:"agents,omitempty"`
 	// BotToken is the bot that carries notifications, commands and buttons.
 	BotToken string `yaml:"-"`
 	// Account identifies the API application the phone-call account signs in through;
@@ -78,6 +82,8 @@ type Config struct {
 	Account telegram.Credentials `yaml:"-"`
 	// GeminiKey lets the AI answer calls; empty when it is not set up.
 	GeminiKey string `yaml:"-"`
+	// AgentsToken is what AI agents have to know.
+	AgentsToken string `yaml:"-"`
 	// LinkKey is the same at both ends of the link; zero without one.
 	LinkKey link.Key `yaml:"-"`
 
@@ -134,13 +140,21 @@ func (r Route) Label(language, ownNumber string) string {
 // CallsOff reports whether the SIM is kept out of phone calls.
 func (r Route) CallsOff() bool { return r.Calls != nil && !*r.Calls }
 
-// Assistant is how the AI that answers calls speaks.
+// Agents is how AI agents reach the program to have calls made, and what they may do without asking.
+type Agents struct {
+	// Listen is where the program serves them, such as 127.0.0.1:8001; empty for none.
+	Listen string `yaml:"listen,omitempty"`
+	// CallWithoutApproval lets them make calls that the owner has not approved.
+	CallWithoutApproval bool `yaml:"call_without_approval,omitempty"`
+}
+
+// Assistant is how the AI speaks on calls.
 type Assistant struct {
 	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag of the language it speaks natively.
 	// Speaker fills in what is left out.
 	Voice    string `yaml:"voice,omitempty"`
 	Language string `yaml:"language,omitempty"`
-	// Limit is how long the AI may talk before the call goes to the recipient anyway.
+	// Limit is how long the AI may talk on an incoming call before it goes to the recipient anyway.
 	Limit time.Duration `yaml:"limit,omitempty"`
 }
 
@@ -150,10 +164,19 @@ var assistants = map[string]Assistant{
 	LanguageEnglish: {Voice: "Kore", Language: "en-US"},
 }
 
-// Speaker is the AI's voice and its language, which follow the language of the notifications unless set.
-func (c *Config) Speaker() (voice, language string) {
+// Speaker is the AI's voice and the tag of its language, which follow the language of the notifications unless set.
+// For a call in another one of the supported languages, those of that language are taken; an empty language is none.
+func (c *Config) Speaker(language string) (voice, tag string) {
 	preset := assistants[c.Language]
-	return cmp.Or(c.Assistant.Voice, preset.Voice), cmp.Or(c.Assistant.Language, preset.Language)
+	voice, tag = cmp.Or(c.Assistant.Voice, preset.Voice), cmp.Or(c.Assistant.Language, preset.Language)
+	primary := func(tag string) string {
+		tag, _, _ = strings.Cut(strings.ToLower(tag), "-")
+		return tag
+	}
+	if other, supported := assistants[language]; supported && primary(language) != primary(tag) {
+		return other.Voice, other.Language
+	}
+	return voice, tag
 }
 
 // Assisted reports whether the AI answers the calls to a route's SIM.
@@ -170,6 +193,9 @@ type secrets struct {
 	Gemini struct {
 		APIKey string `yaml:"api_key"`
 	} `yaml:"gemini"`
+	Agents struct {
+		Token string `yaml:"token"`
+	} `yaml:"agents"`
 	LinkKey string `yaml:"link_key"`
 }
 
@@ -274,7 +300,10 @@ func (c *Config) attachSecrets(credentials []byte) error {
 	if parsed.Gemini.APIKey == "" && slices.ContainsFunc(c.Routes, func(r Route) bool { return r.AssistantFile != "" }) {
 		return errors.New("a route with assistant_file needs gemini.api_key in the credentials")
 	}
-	c.BotToken, c.Account, c.GeminiKey = parsed.Telegram.BotToken, account, parsed.Gemini.APIKey
+	if c.Agents.Listen != "" && !agentsTokenPattern.MatchString(parsed.Agents.Token) {
+		return errors.New("agents.listen needs agents.token in the credentials, at least 32 letters and digits; openssl rand -hex 32 makes one")
+	}
+	c.BotToken, c.Account, c.GeminiKey, c.AgentsToken = parsed.Telegram.BotToken, account, parsed.Gemini.APIKey, parsed.Agents.Token
 	return nil
 }
 
@@ -356,6 +385,10 @@ func (c *Config) validate() error {
 	}
 	if c.Assistant.Limit < 30*time.Second || c.Assistant.Limit > 10*time.Minute {
 		return errors.New("assistant limit must be between 30s and 10m")
+	}
+
+	if _, _, err := net.SplitHostPort(c.Agents.Listen); c.Agents.Listen != "" && err != nil {
+		return errors.New("agents.listen must be an address and a port such as 127.0.0.1:8001")
 	}
 
 	// Each role needs its end of the link.

@@ -54,6 +54,15 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 			fmt.Fprintf(&b, "      - %s\n", scalar(recipient))
 		}
 	}
+	if cfg.Agents != defaults.Agents {
+		b.WriteString("\nagents:\n")
+		if cfg.Agents.Listen != "" {
+			fmt.Fprintf(&b, "  listen: %s\n", scalar(cfg.Agents.Listen))
+		}
+		if cfg.Agents.CallWithoutApproval {
+			b.WriteString("  call_without_approval: true\n")
+		}
+	}
 	if cfg.Assistant != defaults.Assistant {
 		fmt.Fprintf(&b, "\nassistant:\n  limit: %s\n", cfg.Assistant.Limit)
 		if cfg.Assistant.Voice != "" {
@@ -89,18 +98,25 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 	type geminiSecrets struct {
 		APIKey string `yaml:"api_key"`
 	}
+	type agentsSecrets struct {
+		Token string `yaml:"token"`
+	}
 	secrets := struct {
 		Telegram telegramSecrets `yaml:"telegram"`
 		Gemini   *geminiSecrets  `yaml:"gemini,omitempty"`
+		Agents   *agentsSecrets  `yaml:"agents,omitempty"`
 	}{Telegram: telegramSecrets{cfg.BotToken, cfg.Account.APIID, cfg.Account.APIHash}}
 	if cfg.GeminiKey != "" {
 		secrets.Gemini = &geminiSecrets{cfg.GeminiKey}
+	}
+	if cfg.AgentsToken != "" {
+		secrets.Agents = &agentsSecrets{cfg.AgentsToken}
 	}
 	body, err := yaml.Marshal(secrets)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode credentials: %w", err)
 	}
-	credentials = append([]byte("# The bot token, the API application of the phone-call account when calls are set up, and the key of Gemini when an AI answers calls.\n"+
+	credentials = append([]byte("# The bot token, the API application of the phone-call account when calls are set up, the key of Gemini for the AI on calls, and the token of AI agents.\n"+
 		"# Keep this file private: mode 0600.\n"), body...)
 
 	// Refuse to write anything the service would reject at startup.

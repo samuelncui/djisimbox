@@ -3,6 +3,7 @@
 package atomicfile
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,31 @@ func Write(path string, data []byte, uid, gid int) error {
 	// Publish the complete file.
 	if err := os.Rename(staged, path); err != nil {
 		return fmt.Errorf("replace file: %w", err)
+	}
+	return syncDirectory(path)
+}
+
+// Remove deletes path for good: it does not come back after a power cut. A file that is not there is no error.
+func Remove(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return syncDirectory(path)
+}
+
+// syncDirectory makes a change of path's directory last.
+func syncDirectory(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("sync directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync directory: %w", err)
 	}
 	return nil
 }

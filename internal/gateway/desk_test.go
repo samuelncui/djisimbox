@@ -24,13 +24,13 @@ type fakeAssistant struct {
 	// connecting, when set, runs while the assistant connects.
 	connecting func()
 	mu         sync.Mutex
-	rules      []string
+	briefs     []assistant.Brief
 }
 
-func (a *fakeAssistant) Start(_ context.Context, rules string) (Talk, error) {
+func (a *fakeAssistant) Start(_ context.Context, brief assistant.Brief) (Talk, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.rules = append(a.rules, rules)
+	a.briefs = append(a.briefs, brief)
 	if a.connecting != nil {
 		a.connecting()
 	}
@@ -43,7 +43,7 @@ func (a *fakeAssistant) Start(_ context.Context, rules string) (Talk, error) {
 func (a *fakeAssistant) started() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.rules)
+	return len(a.briefs)
 }
 
 type fakeTalk struct {
@@ -136,8 +136,10 @@ func newDeskHarness(t *testing.T) *deskHarness {
 	cfg.Assistant.Limit = 5 * time.Second
 	h.gw.cfg = cfg
 	h.gw.ringTimeout = 5 * time.Second
-	h.gw.desk = deskTimes{owner: 5 * time.Second, message: 5 * time.Second, quiet: 5 * time.Second, lastWords: 5 * time.Second,
+	h.gw.desk = deskTimes{owner: 5 * time.Second, message: 5 * time.Second, quiet: 5 * time.Second, giveUp: 5 * time.Second, lastWords: 5 * time.Second,
 		stall: 5 * time.Second, hearOut: 200 * time.Millisecond}
+	h.gw.errand = h.gw.desk
+	h.gw.errand.opening = 5 * time.Second
 	return h
 }
 
@@ -195,9 +197,10 @@ func TestAssistantAnswersAndHangsUp(t *testing.T) {
 		!strings.HasSuffix(records[0], "\n\nSummary: Loan offer, turned down\n\nAI: Hello?\nCaller: We have a loan for you.\nAI: No, thank you. Goodbye.") {
 		t.Errorf("records %q", records)
 	}
-	if h.helper.rules[0] != "Be brief." || !strings.Contains(h.logs.String(), "audio_in=7") || !strings.Contains(h.logs.String(), "answers=1") ||
+	if want := (assistant.Brief{Text: "Be brief.", Voice: "Kore", Language: "en-US"}); h.helper.briefs[0] != want ||
+		!strings.Contains(h.logs.String(), "audio_in=7") || !strings.Contains(h.logs.String(), "answers=1") ||
 		strings.Contains(h.logs.String(), "answer_ms=0 ") || strings.Contains(h.logs.String(), "sim_loudest=0 ") {
-		t.Errorf("rules %q, logs %s", h.helper.rules, h.logs.String())
+		t.Errorf("briefs %+v, logs %s", h.helper.briefs, h.logs.String())
 	}
 	if !strings.Contains(h.logs.String(), `summary="Loan offer, turned down" said="[AI: Hello? caller: We have a loan for you. AI: No, thank you. Goodbye.]"`) {
 		t.Errorf("the log lacks the conversation:\n%s", h.logs.String())
@@ -242,9 +245,9 @@ func TestAssistantPassesTheCallOn(t *testing.T) {
 
 func TestAssistantTakesAMessage(t *testing.T) {
 	h := newDeskHarness(t)
+	h.gw.desk.owner = 200 * time.Millisecond
 	h.begin()
 	h.waitFor("greeting asked for", h.told(assistant.Answered))
-	h.gw.desk.owner = 200 * time.Millisecond
 	h.talk.speak("One moment please.", assistant.Transfer{Caller: "clinic", Purpose: "appointment"})
 	<-h.tg.rang
 
@@ -281,11 +284,13 @@ func TestTheProgramEndsWhatTheAssistantDoesNot(t *testing.T) {
 		told   []assistant.Notice
 		reason string
 	}{
-		"nobody speaks": {times: func(h *deskHarness) { h.gw.desk.quiet = 100 * time.Millisecond }, event: func(h *deskHarness) {
+		"nobody speaks": {times: func(h *deskHarness) { h.gw.desk.quiet, h.gw.desk.giveUp = 100*time.Millisecond, 100*time.Millisecond }, event: func(h *deskHarness) {
 			h.waitFor("the assistant told", h.told(assistant.Quiet))
 			h.talk.speak("Are you still there?")
 		}, told: []assistant.Notice{assistant.Answered, assistant.Quiet}, reason: "nobody spoke"},
-		"the model falls silent": {times: func(h *deskHarness) { h.gw.desk.quiet, h.gw.desk.owner = 60*time.Millisecond, 60*time.Millisecond },
+		"the model falls silent": {times: func(h *deskHarness) {
+			h.gw.desk.quiet, h.gw.desk.giveUp, h.gw.desk.owner = 60*time.Millisecond, 60*time.Millisecond, 60*time.Millisecond
+		},
 			told: []assistant.Notice{assistant.Answered, assistant.Quiet, assistant.OwnerMissed}, reason: "assistant lost"},
 		"the model hears no end": {times: func(h *deskHarness) { h.gw.desk.stall, h.gw.desk.owner = 60*time.Millisecond, 60*time.Millisecond },
 			event: func(h *deskHarness) { h.talk.events <- assistant.Talking(true) },
@@ -333,7 +338,7 @@ func TestTheProgramEndsWhatTheAssistantDoesNot(t *testing.T) {
 
 func TestACallerWhoSpeaksIsNotQuiet(t *testing.T) {
 	h := newDeskHarness(t)
-	h.gw.desk.quiet = 80 * time.Millisecond
+	h.gw.desk.quiet, h.gw.desk.giveUp = 80*time.Millisecond, 80*time.Millisecond
 	h.talk.events <- assistant.Talking(true)
 	h.begin()
 	h.waitFor("the caller is heard", func() bool { return h.talk.hearing() > 0 })

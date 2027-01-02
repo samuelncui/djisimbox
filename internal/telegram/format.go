@@ -21,6 +21,9 @@ const maxPartUnits = MaxTextUnits - 64
 // its time; Telegram itself shows when the message was sent.
 const lateAfter = 5 * time.Minute
 
+// timeFormat shows a time with its zone, which may not be that of the reader.
+const timeFormat = "2006-01-02 15:04 -07:00"
+
 // arrow separates the other party from the SIM in a notice's first line.
 const arrow = " → "
 
@@ -42,6 +45,8 @@ type wording struct {
 	// The AI that answers calls: the title of its transfer notice, the result in the call record, and the parts
 	// of the conversation.
 	transfer, assisted, caller, purpose, summary, callerSaid, assistantSaid string
+	// The same on a call that the AI placed, and the request for one.
+	placed, calleeSaid, request, fromSIM, callee, task, atMost, spoken, chinese, english, approve, decline, cancel string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -61,7 +66,9 @@ var wordings = map[string]wording{
 		newSMS: "发短信", smsNumberAsk: "直接回复这条消息，写下对方号码，或分享一个联系人；之后再写短信内容。",
 		simAsk: "用哪张卡？", recent: "最近联系的号码：",
 		transfer: "AI 转接", assisted: "AI 接听，时长 ",
-		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: "},
+		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: ",
+		placed: "AI 拨打，时长 ", calleeSaid: "对方: ", request: "AI 请求打电话", fromSIM: "用这张卡: ", callee: "打给: ", task: "任务: ",
+		atMost: "时长: 最多 %d 分钟", spoken: "语言: ", chinese: "中文", english: "英语", approve: "同意", decline: "拒绝", cancel: "取消"},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "The content of the MMS was not downloaded. The download needs the cellular data of this SIM, and the program does not use cellular data. If you need the content, ask the sender to send it in another way.",
@@ -78,7 +85,9 @@ var wordings = map[string]wording{
 		newSMS: "Send an SMS", smsNumberAsk: "Reply to this message with the recipient's number, or share a contact; the text comes next.",
 		simAsk: "From which SIM?", recent: "Recent numbers:",
 		transfer: "Call from the AI", assisted: "Answered by the AI, duration ",
-		caller: "Caller: ", purpose: "About: ", summary: "Summary: ", callerSaid: "Caller: ", assistantSaid: "AI: "},
+		caller: "Caller: ", purpose: "About: ", summary: "Summary: ", callerSaid: "Caller: ", assistantSaid: "AI: ",
+		placed: "Made by the AI, duration ", calleeSaid: "Other side: ", request: "The AI asks to make a call", fromSIM: "From: ", callee: "To: ", task: "Task: ",
+		atMost: "Duration: at most %d minutes", spoken: "Language: ", chinese: "Chinese", english: "English", approve: "Approve", decline: "Decline", cancel: "Cancel"},
 }
 
 func wordingFor(language string) wording {
@@ -180,7 +189,7 @@ const (
 	Missed
 	Declined
 	Failed
-	// Assisted means that the AI took the call and the recipient did not.
+	// Assisted means that the AI talked and the recipient did not.
 	Assisted
 )
 
@@ -195,14 +204,14 @@ type CallRecord struct {
 	Duration time.Duration
 	// Problem tells why Telegram did not connect, if there is something to tell.
 	Problem string
-	// Summary and Conversation are what the AI reports of a call it took.
+	// Summary and Conversation are what the AI reports of a call on which it talked.
 	Summary      string
 	Conversation []Line
 }
 
-// Line is what one side of a call that the AI took said without a break.
+// Line is what one side of a call with the AI said without a break.
 type Line struct {
-	// Assistant is set for the AI's words; the others are the caller's.
+	// Assistant is set for the AI's words; the others are the other party's.
 	Assistant bool
 	Text      string
 }
@@ -212,15 +221,15 @@ type Line struct {
 // conversation with the AI does it take several parts.
 func FormatCallRecord(r CallRecord) []string {
 	w := wordingFor(r.Language)
-	direction := w.incoming
+	direction, assisted := w.incoming, w.assisted
 	if r.Outgoing {
-		direction = w.outgoing
+		direction, assisted = w.outgoing, w.placed
 	}
 	number := headerValue(r.Number)
 	if number == "" {
 		number = w.unknownNumber
 	}
-	result := [...]string{w.answered + clock(r.Duration), w.missed, w.declined, w.failed, w.assisted + clock(r.Duration)}[r.Outcome]
+	result := [...]string{w.answered + clock(r.Duration), w.missed, w.declined, w.failed, assisted + clock(r.Duration)}[r.Outcome]
 	var b strings.Builder
 	b.WriteString(w.record + " · " + direction)
 	if label := headerValue(r.Label); label != "" {
@@ -234,16 +243,18 @@ func FormatCallRecord(r CallRecord) []string {
 	if summary := headerValue(r.Summary); summary != "" {
 		b.WriteString("\n\n" + w.summary + summary)
 	}
-	writeConversation(&b, w, r.Conversation)
+	writeConversation(&b, w, r.Conversation, r.Outgoing)
 	return split(b.String())
 }
 
 // TransferNotice is a call the AI passes on to the recipient.
 type TransferNotice struct {
 	Call
-	// Caller and Purpose are who called and why, as the caller told the AI.
+	// Caller and Purpose are who is on the line and why, as they told the AI.
 	Caller, Purpose string
 	Conversation    []Line
+	// Outgoing says that the AI placed the call.
+	Outgoing bool
 }
 
 // FormatTransfer renders what the recipient sees when the AI passes a call on, by which they decide whether to take it.
@@ -251,22 +262,30 @@ func FormatTransfer(n TransferNotice) []string {
 	w := wordingFor(n.Language)
 	var b strings.Builder
 	b.WriteString(formatHeader(w, w.transfer+" ", n.Label, n.Number) + "\n")
+	party := w.caller
+	if n.Outgoing {
+		party = w.calleeSaid
+	}
 	if caller := headerValue(n.Caller); caller != "" {
-		b.WriteString("\n" + w.caller + caller)
+		b.WriteString("\n" + party + caller)
 	}
 	b.WriteString("\n" + w.purpose + headerValue(n.Purpose))
-	writeConversation(&b, w, n.Conversation)
+	writeConversation(&b, w, n.Conversation, n.Outgoing)
 	return split(b.String())
 }
 
 // writeConversation appends what was said, under a blank line: ParseHeader does not read beyond one, so no
 // caller can talk the program into another number.
-func writeConversation(b *strings.Builder, w wording, lines []Line) {
+func writeConversation(b *strings.Builder, w wording, lines []Line, outgoing bool) {
 	if len(lines) > 0 {
 		b.WriteByte('\n')
 	}
+	other := w.callerSaid
+	if outgoing {
+		other = w.calleeSaid
+	}
 	for _, line := range lines {
-		speaker := w.callerSaid
+		speaker := other
 		if line.Assistant {
 			speaker = w.assistantSaid
 		}
@@ -352,7 +371,7 @@ func AddTime(language, notice string, at, now time.Time) string {
 
 	// A time taken here, as a call's is, may come from before the clock was set; how long ago it
 	// was still holds, and gives the right time by the present clock.
-	shown := now.Add(-now.Sub(at)).In(at.Location()).Format("2006-01-02 15:04 -07:00")
+	shown := now.Add(-now.Sub(at)).In(at.Location()).Format(timeFormat)
 
 	// Keep the rest of the notice as it is.
 	header, rest, more := strings.Cut(notice, "\n")
@@ -376,6 +395,9 @@ const (
 	// actionCallTo and actionSMSTo are followed by a number; ParseContact reads them.
 	actionCallTo = "call-to:"
 	actionSMSTo  = "sms-to:"
+	// actionApprove and actionDecline are followed by the ID of a call that the AI asks for; ParseApproval reads them.
+	actionApprove = "approve:"
+	actionDecline = "decline:"
 )
 
 // replyable is a number that calls and SMS can go to, once spaces and dashes are removed.
@@ -505,6 +527,61 @@ func parseChoice(data, call, sms string) (Ask, string) {
 		return AskSMSNumber, choice
 	}
 	return AskNothing, ""
+}
+
+// CallRequest is a call that the AI asks to make.
+type CallRequest struct {
+	Language string
+	// Label names the SIM, Number and Callee who is called, and Task is all that the AI will know about it.
+	Label, Number, Callee, Task string
+	// At is when to call, zero for at once; Minutes is how long the call may take, and Spoken the language that the AI
+	// begins in, if the agent chose one.
+	At      time.Time
+	Minutes int
+	Spoken  string
+}
+
+// FormatCallRequest renders what the owner approves or declines. The facts come last, next to the buttons, where nothing
+// in the task can pass for them. ParseHeader stops at the blank line under the title, so that a comment written in reply
+// is not sent to the number as an SMS.
+func FormatCallRequest(r CallRequest) string {
+	w := wordingFor(r.Language)
+	text := w.request + "\n\n" + w.task + strings.ToValidUTF8(r.Task, "�") + "\n\n" + w.callee + headerValue(r.Callee) +
+		"\n" + w.number + headerValue(r.Number) + "\n" + w.fromSIM + headerValue(r.Label)
+	if !r.At.IsZero() {
+		text += "\n" + w.time + r.At.Format(timeFormat)
+	}
+	text += "\n" + fmt.Sprintf(w.atMost, r.Minutes)
+	switch r.Spoken {
+	case "zh-CN":
+		text += "\n" + w.spoken + w.chinese
+	case "en":
+		text += "\n" + w.spoken + w.english
+	}
+	return text
+}
+
+// ApprovalButtons approve or decline the call request with an ID.
+func ApprovalButtons(language, id string) Keyboard {
+	w := wordingFor(language)
+	return Keyboard{{{Text: w.approve, Data: actionApprove + id}, {Text: w.decline, Data: actionDecline + id}}}
+}
+
+// CancelButton declines the call request with an ID after all.
+func CancelButton(language, id string) Keyboard {
+	return Keyboard{{{Text: wordingFor(language).cancel, Data: actionDecline + id}}}
+}
+
+// ParseApproval reads a button of ApprovalButtons or CancelButton; an empty ID means it is another button.
+func ParseApproval(data string) (id string, approved bool) {
+	if id, ok := strings.CutPrefix(data, actionApprove); ok {
+		return id, true
+	}
+	id, _ = strings.CutPrefix(data, actionDecline)
+	if id == data {
+		return "", false
+	}
+	return id, false
 }
 
 // Ask is what a prompt without a number asks for.

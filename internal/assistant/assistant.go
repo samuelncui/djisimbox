@@ -1,6 +1,7 @@
-// Package assistant lets a Gemini Live model talk on a phone call by rules its owner wrote. All the model can
-// do besides talking is give two signals, to transfer the call and to hang up; the caller of this package
-// carries them out. Nothing else is within its reach, so nothing else can be talked out of it.
+// Package assistant lets a Gemini Live model talk on a phone call: on an incoming one by rules its owner wrote, on an
+// outgoing one to do a task. All the model can do besides talking is give a few signals, to transfer the call, to hang
+// up and, on an outgoing call, to press keys; the caller of this package carries them out. Nothing else is within its
+// reach, so nothing else can be talked out of it.
 package assistant
 
 import (
@@ -39,17 +40,19 @@ const (
 type (
 	// Speech is what the model says, as 8 kHz sound. It comes faster than it is spoken.
 	Speech []int16
-	// Said is the next piece of the model's words, and Heard the caller's words, once they have ended.
+	// Said is the next piece of the model's words, and Heard the other party's words, once they have ended.
 	Said  string
 	Heard string
-	// Talking tells when the caller starts and stops speaking.
+	// Talking tells when the other party starts and stops speaking.
 	Talking bool
-	// Interrupted means that the caller spoke over the model: the rest of its speech is not to be played.
+	// Interrupted means that the other party spoke over the model: the rest of its speech is not to be played.
 	Interrupted struct{}
 	// TurnEnd means that the model has said all it wanted to.
 	TurnEnd struct{}
-	// Transfer asks for the owner, once it is known who the caller is and what it is about.
+	// Transfer asks for the owner, once it is known what it is about and, on an incoming call, who the caller is.
 	Transfer struct{ Caller, Purpose string }
+	// Keys asks to press keys of the phone.
+	Keys string
 	// Goodbye asks to hang up after the current turn. It has no summary when the model only said it.
 	Goodbye struct{ Summary string }
 )
@@ -60,29 +63,37 @@ type Usage struct{ TextIn, AudioIn, TextOut, AudioOut int }
 // Client starts conversations.
 type Client struct {
 	Key string
-	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag it speaks natively. Without a language
-	// the voices speak every language with an American accent, whatever the rules say.
-	Voice, Language string
 	// url is replaced by tests.
 	url string
 }
 
+// Brief is what the model has to know for a call.
+type Brief struct {
+	// Text is in plain words: the owner's rules for incoming calls or, with Outgoing, who is called and the task.
+	Text     string
+	Outgoing bool
+	// Voice is a prebuilt voice of Gemini, and Language the BCP 47 tag it speaks natively. Without a language
+	// the voices speak every language with an American accent, whatever the text says.
+	Voice, Language string
+}
+
 // Talk is one conversation. Its methods may be used from several goroutines.
 type Talk struct {
-	conn    *websocket.Conn
-	words   phrases
-	events  chan any
-	closed  context.Context
-	stop    context.CancelFunc
-	reading sync.WaitGroup
+	conn     *websocket.Conn
+	words    phrases
+	outgoing bool
+	events   chan any
+	closed   context.Context
+	stop     context.CancelFunc
+	reading  sync.WaitGroup
 
 	// usage and err are set before events closes.
 	usage Usage
 	err   error
 }
 
-// Start connects a model that follows rules. ctx bounds only the connecting; Close ends the conversation.
-func (c Client) Start(ctx context.Context, rules string) (*Talk, error) {
+// Start connects a model for a call. ctx bounds only the connecting; Close ends the conversation.
+func (c Client) Start(ctx context.Context, brief Brief) (*Talk, error) {
 	// Connect; the key goes in a header, so that no error can quote it with the address.
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
@@ -100,9 +111,9 @@ func (c Client) Start(ctx context.Context, rules string) (*Talk, error) {
 	conn.SetReadLimit(maxMessage)
 
 	// Set the conversation up; Gemini refuses a bad key or setting by closing the connection.
-	t := &Talk{conn: conn, words: phrasesFor(c.Language), events: make(chan any, 256)}
+	t := &Talk{conn: conn, words: phrasesFor(brief.Language, brief.Outgoing), outgoing: brief.Outgoing, events: make(chan any, 256)}
 	t.closed, t.stop = context.WithCancel(context.Background())
-	err = t.write(ctx, map[string]any{"setup": c.setup(t.words, rules)})
+	err = t.write(ctx, map[string]any{"setup": setup(t.words, brief)})
 	var first message
 	if err == nil {
 		first, err = t.read(ctx)
@@ -122,30 +133,37 @@ func (c Client) Start(ctx context.Context, rules string) (*Talk, error) {
 // object is a JSON object under construction.
 type object = map[string]any
 
-func (c Client) setup(words phrases, rules string) object {
+func setup(words phrases, brief Brief) object {
 	// A signal is answered before the model goes on speaking, so it must be answered at once.
 	signal := func(name, description string, required []string, properties object) object {
 		return object{"name": name, "description": description, "behavior": "BLOCKING",
 			"parameters": object{"type": "OBJECT", "properties": properties, "required": required}}
 	}
 	text := func(description string) object { return object{"type": "STRING", "description": description} }
+
+	// Whoever calls has to say what it is about; who is called knows less of it than the model.
+	signals := []object{signal(hangUpSignal, words.hangUp, []string{"summary"}, object{"summary": text(words.summary)})}
+	if brief.Outgoing {
+		signals = append(signals,
+			signal(transferSignal, words.transfer, []string{"purpose"}, object{"purpose": text(words.purpose)}),
+			signal(keysSignal, words.pressKeys, []string{"keys"}, object{"keys": text(words.keys)}))
+	} else {
+		signals = append(signals, signal(transferSignal, words.transfer, []string{"caller", "stated", "purpose"}, object{
+			"caller": text(words.caller),
+			"stated": object{"type": "STRING", "description": words.stated,
+				"enum": []string{words.statedYes, words.statedExempt, words.statedRefused, words.unstated}},
+			"purpose": text(words.purpose),
+		}))
+	}
 	return object{
 		"model": model,
 		"generationConfig": object{"responseModalities": []string{"AUDIO"},
-			"speechConfig": object{"languageCode": c.Language, "voiceConfig": object{"voice": c.Voice}}},
-		"systemInstruction":        object{"parts": []object{{"text": words.frame + rules}}},
+			"speechConfig": object{"languageCode": brief.Language, "voiceConfig": object{"voice": brief.Voice}}},
+		"systemInstruction":        object{"parts": []object{{"text": words.frame + brief.Text}}},
 		"inputAudioTranscription":  object{},
 		"outputAudioTranscription": object{},
 		"realtimeInputConfig":      object{"automaticActivityDetection": object{"silenceDurationMs": silenceMS, "prefixPaddingMs": 100}},
-		"tools": []object{{"functionDeclarations": []object{
-			signal(transferSignal, words.transfer, []string{"caller", "stated", "purpose"}, object{
-				"caller": text(words.caller),
-				"stated": object{"type": "STRING", "description": words.stated,
-					"enum": []string{words.statedYes, words.statedExempt, words.statedRefused, words.unstated}},
-				"purpose": text(words.purpose),
-			}),
-			signal(hangUpSignal, words.hangUp, []string{"summary"}, object{"summary": text(words.summary)}),
-		}}},
+		"tools":                    []object{{"functionDeclarations": signals}},
 	}
 }
 
@@ -153,6 +171,7 @@ func (c Client) setup(words phrases, rules string) object {
 const (
 	transferSignal = "transfer_to_owner"
 	hangUpSignal   = "end_call"
+	keysSignal     = "press_keys"
 )
 
 // message is what this package reads of a message from Gemini.
@@ -289,8 +308,8 @@ func saysGoodbye(text string) bool {
 	})
 }
 
-// signal answers a signal of the model, which goes on speaking only then, and passes it on. A transfer whose
-// purpose nobody has asked about yet is turned down here: the owner decides by it whether to take the call.
+// signal answers a signal of the model, which goes on speaking only then, and passes it on. A transfer of a caller
+// whose purpose nobody has asked about yet is turned down here: the owner decides by it whether to take the call.
 func (t *Talk) signal(id, name string, args map[string]any) error {
 	text := func(name string) string {
 		value, _ := args[name].(string)
@@ -301,7 +320,9 @@ func (t *Talk) signal(id, name string, args map[string]any) error {
 	switch {
 	case name == hangUpSignal:
 		answer, event = t.words.hangingUp, Goodbye{Summary: text("summary")}
-	case text("stated") == t.words.unstated || text("caller") == "":
+	case name == keysSignal:
+		answer, event = t.words.pressed, Keys(text("keys"))
+	case !t.outgoing && (text("stated") == t.words.unstated || text("caller") == ""):
 		answer = t.words.askFirst
 	default:
 		event = Transfer{Caller: text("caller"), Purpose: text("purpose")}
@@ -341,7 +362,7 @@ func (t *Talk) count(m message) {
 // Events carries what happens, in order. It closes when the conversation has ended; Result then tells why.
 func (t *Talk) Events() <-chan any { return t.events }
 
-// Hear passes on the next 8 kHz sound of the caller.
+// Hear passes on the next 8 kHz sound of the other party.
 func (t *Talk) Hear(pcm []int16) error {
 	data := make([]byte, 0, 2*len(pcm))
 	for _, s := range pcm {

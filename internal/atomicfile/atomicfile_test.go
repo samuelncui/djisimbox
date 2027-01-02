@@ -33,3 +33,18 @@ func TestWriteReplacesTheFile(t *testing.T) {
 		t.Errorf("directory holds %v, %v", entries, err)
 	}
 }
+
+func TestRemove(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := Write(path, []byte("x"), -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // The second time it is not there.
+		if err := Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the file is there: %v", err)
+	}
+}

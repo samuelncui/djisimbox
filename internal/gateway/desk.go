@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/samuelncui/djisimbox/internal/agent"
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/jitter"
 	"github.com/samuelncui/djisimbox/internal/simbox"
@@ -27,18 +28,25 @@ type deskTimes struct {
 	owner time.Duration
 	// message is how long the caller has to leave a message once the owner did not answer.
 	message time.Duration
-	// quiet is how long nobody speaks before the assistant asks after the caller, and again before the call ends.
-	quiet time.Duration
+	// quiet is how long nobody speaks before the assistant is told so, and giveUp how long after that the call ends.
+	quiet, giveUp time.Duration
 	// lastWords bounds what the assistant says before the call is transferred or ended.
 	lastWords time.Duration
 	// stall is how long the caller may speak without a word from the model before it counts as lost.
 	stall time.Duration
 	// hearOut is how long the text of the caller's last words may take after they hung up.
 	hearOut time.Duration
+	// opening is how long who was called may take to speak first.
+	opening time.Duration
 }
 
-var defaultDeskTimes = deskTimes{owner: 30 * time.Second, message: time.Minute, quiet: 10 * time.Second, lastWords: 10 * time.Second,
+var defaultDeskTimes = deskTimes{owner: 30 * time.Second, message: time.Minute, quiet: 10 * time.Second, giveUp: 10 * time.Second, lastWords: 10 * time.Second,
 	stall: 30 * time.Second, hearOut: 2 * time.Second}
+
+// defaultErrandTimes are those for a call that the assistant placed. Who is called lets it wait while they look something
+// up, in silence or with music, which the model may take for someone who speaks on and on.
+var defaultErrandTimes = deskTimes{owner: 30 * time.Second, message: 30 * time.Second, quiet: 15 * time.Second, giveUp: 90 * time.Second, lastWords: 10 * time.Second,
+	stall: 3 * time.Minute, hearOut: 2 * time.Second, opening: 3 * time.Second}
 
 // tailFrames of silence follow the last words, so that the sound card has played them before the call ends.
 const tailFrames = 20
@@ -58,7 +66,8 @@ func (g *Gateway) startAssistant(ctx context.Context, call simbox.Call, user int
 	}
 	var talk Talk
 	if err == nil {
-		talk, err = g.assistant.Start(ctx, string(rules))
+		voice, language := g.cfg.Speaker("")
+		talk, err = g.assistant.Start(ctx, assistant.Brief{Text: string(rules), Voice: voice, Language: language})
 	}
 	if err == nil {
 		return talk
@@ -97,12 +106,19 @@ func (g *Gateway) assisted(ctx context.Context, r ring, talk Talk, record *teleg
 		return
 	}
 
-	// The assistant talks until the call is over or the user takes it.
-	start := time.Now()
-	d := &desk{g: g, ring: r, sound: sound, talk: talk, limit: start.Add(g.cfg.Assistant.Limit), spoke: start, latest: start}
+	d := &desk{g: g, call: call, user: r.user, label: r.label, sound: sound, talk: talk, times: g.desk, opened: true}
+	g.converse(ctx, d, g.cfg.Assistant.Limit, end, record)
+}
+
+// converse lets the assistant talk on a connected call until that is over or the user takes it, for about limit, and
+// fills in the record. It ends both calls with end.
+func (g *Gateway) converse(ctx context.Context, d *desk, limit time.Duration, end func(), record *telegram.CallRecord) {
+	// The assistant talks.
+	start, sim := time.Now(), suffix(d.call.ICCID)
+	d.limit, d.spoke, d.latest = start.Add(limit), start, start
 	peer, reason := d.run(ctx)
-	talk.Close()
-	usage, err := talk.Result()
+	d.talk.Close()
+	usage, err := d.talk.Result()
 	heard := d.level.Levels()
 	if err != nil {
 		g.log.Warn("assistant failed during the call", "sim_suffix", sim, "error", err)
@@ -129,19 +145,33 @@ func (g *Gateway) assisted(ctx context.Context, r ring, talk Talk, record *teleg
 	}
 
 	// The user takes over; what was said so far is in the notice of the transfer.
-	g.contacted(r.user, call.Number)
-	defer g.keypad(ctx, r.user, r.label, call.Number)()
-	reason, duration, stats := g.bridge(ctx, sound, &d.level, peer, call.ID, end)
+	if d.errand != nil {
+		d.errand.talks(agent.WithOwner)
+	}
+	g.contacted(d.user, d.call.Number)
+	defer g.keypad(ctx, d.user, d.label, d.call.Number)()
+	reason, duration, stats := g.bridge(ctx, d.sound, &d.level, peer, d.call.ID, end)
 	g.report(sim, reason, duration, stats)
 	record.Outcome, record.Duration = telegram.Answered, duration
 }
 
-// desk is one call the assistant answers. Its fields belong to run, except deaf and level, which listen uses too.
+// desk is one call on which the assistant talks. Its fields belong to run, except deaf and level, which listen uses too.
 type desk struct {
-	g     *Gateway
-	ring  ring
-	sound simbox.Sound
-	talk  Talk
+	g *Gateway
+	// user is whose call it is, and label names the SIM to them.
+	call  simbox.Call
+	user  int64
+	label string
+	// errand is what the assistant calls for; nil on an incoming call.
+	errand *errand
+	sound  simbox.Sound
+	talk   Talk
+	times  deskTimes
+	// opened is set once the call has begun with a word of either side, and brokeOff once it ends because the assistant is
+	// lost.
+	opened, brokeOff bool
+	// keys are those to press, in order.
+	keys chan string
 
 	// speech is what the assistant said and the caller has not heard yet, and silence counts the frames played
 	// since there was any.
@@ -211,9 +241,11 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 	defer cancel()
 	listening := make(chan error, 1)
 	go func() { listening <- d.listen(ctx) }()
+	d.keys = make(chan string, 16)
+	go d.dial(ctx)
 	gone := make(chan struct{})
 	go func() {
-		if _, err := d.g.live.Wait(ctx, d.ring.call.ID, simbox.Ended); err == nil {
+		if _, err := d.g.live.Wait(ctx, d.call.ID, simbox.Ended); err == nil {
 			close(gone)
 		}
 	}()
@@ -228,7 +260,7 @@ func (d *desk) run(ctx context.Context) (Peer, string) {
 	over := func(err error) (Peer, string) {
 		d.endTurn()
 		switch {
-		case d.g.live.Call(d.ring.call.ID).State == simbox.Ended:
+		case d.g.live.Call(d.call.ID).State == simbox.Ended:
 			d.hearOut(events)
 			return nil, "SIM call ended"
 		case ctx.Err() != nil:
@@ -308,7 +340,7 @@ func (d *desk) hearOut(events <-chan any) {
 	}
 	d.deaf.Store(true)
 	_ = d.talk.Pause()
-	timer := time.NewTimer(d.g.desk.hearOut)
+	timer := time.NewTimer(d.times.hearOut)
 	defer timer.Stop()
 	for {
 		select {
@@ -334,6 +366,7 @@ func (d *desk) take(ctx context.Context, event any) {
 		if !d.asked.IsZero() {
 			d.answers, d.waited, d.asked = d.answers+1, d.waited+time.Since(d.asked), time.Time{}
 		}
+		d.opened = true
 		if d.tone == 0 {
 			d.speech = append(d.speech, e...)
 		}
@@ -343,6 +376,7 @@ func (d *desk) take(ctx context.Context, event any) {
 		d.unwritten = false
 		d.say(false, string(e))
 	case assistant.Talking:
+		d.opened = true
 		d.speaking, d.nudged, d.asked = bool(e), time.Time{}, time.Time{}
 		if d.speaking {
 			d.unwritten = true
@@ -359,10 +393,14 @@ func (d *desk) take(ctx context.Context, event any) {
 	case assistant.Goodbye:
 		d.summary = cmp.Or(e.Summary, d.summary)
 		if d.owner == nil && !d.ending {
-			d.ending, d.last, d.lastBy = true, d.turns, time.Now().Add(d.g.desk.lastWords)
+			d.ending, d.last, d.lastBy = true, d.turns, time.Now().Add(d.times.lastWords)
 		}
+	case assistant.Keys:
+		d.press(string(e))
 	case assistant.Transfer:
 		switch {
+		case d.timeUp:
+			_ = d.talk.Tell(assistant.TimeUp)
 		case d.missed:
 			_ = d.talk.Tell(assistant.OwnerMissed)
 		case d.owner == nil:
@@ -408,8 +446,41 @@ func brokeOff(text string) bool {
 	return strings.ContainsFunc(text, unicode.IsPunct) && (!unicode.IsPunct(last) || strings.ContainsRune(",，、", last))
 }
 
+// press has keys pressed, and notes them in the conversation.
+func (d *desk) press(keys string) {
+	keys = strings.ToUpper(normalize(keys))
+	if !tones.MatchString(keys) {
+		d.g.log.Warn("the assistant asked for keys that do not exist")
+		return
+	}
+	select {
+	case d.keys <- keys:
+		d.say(true, "["+keys+"]")
+	default:
+		d.g.log.Warn("the assistant asked for too many keys")
+	}
+}
+
+// dial sends the tones of the keys one after another until ctx ends. The model is told nothing of a failure: it hears
+// that the machine goes on waiting.
+func (d *desk) dial(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case keys := <-d.keys:
+			if err := d.g.box.Tones(ctx, d.call.ID, keys); err != nil && ctx.Err() == nil {
+				d.g.log.Warn("DTMF failed", "error", err)
+			}
+		}
+	}
+}
+
 // say adds words to the conversation, to the same line while the same side goes on.
 func (d *desk) say(byAssistant bool, text string) {
+	if d.errand != nil {
+		defer func() { d.errand.said(d.conversation) }()
+	}
 	if n := len(d.conversation); n > 0 && d.conversation[n-1].Assistant == byAssistant {
 		d.conversation[n-1].Text += " " + text
 		return
@@ -419,9 +490,12 @@ func (d *desk) say(byAssistant bool, text string) {
 
 // transcript is the conversation for the log, which stays in the memory of the box.
 func (d *desk) transcript() []string {
-	said := make([]string, 0, len(d.conversation))
+	said, other := make([]string, 0, len(d.conversation)), "caller: "
+	if d.errand != nil {
+		other = "callee: "
+	}
 	for _, line := range d.conversation {
-		speaker := "caller: "
+		speaker := other
 		if line.Assistant {
 			speaker = "AI: "
 		}
@@ -434,20 +508,23 @@ func (d *desk) transcript() []string {
 // nothing more to say than to hold on.
 func (d *desk) transfer(ctx context.Context, t assistant.Transfer) {
 	g := d.g
-	d.ending, d.last, d.lastBy = false, d.turns, time.Now().Add(g.desk.lastWords)
+	if d.errand != nil {
+		t.Caller = d.errand.task.Callee
+	}
+	d.ending, d.last, d.lastBy = false, d.turns, time.Now().Add(d.times.lastWords)
 	d.deaf.Store(true)
 	_ = d.talk.Pause()
-	g.log.Info("assistant passes the call on: ringing the recipient on Telegram", "sim_suffix", suffix(d.ring.call.ICCID))
+	g.log.Info("assistant passes the call on: ringing the recipient on Telegram", "sim_suffix", suffix(d.call.ICCID))
 
 	// Neither waits for the other.
 	parts := telegram.FormatTransfer(telegram.TransferNotice{Caller: t.Caller, Purpose: t.Purpose, Conversation: d.conversation,
-		Call: telegram.Call{Language: g.cfg.Language, Label: d.ring.label, Number: d.ring.call.Number}})
-	g.tasks.Go(func() { g.sendParts(ctx, d.ring.user, parts) })
+		Outgoing: d.errand != nil, Call: telegram.Call{Language: g.cfg.Language, Label: d.label, Number: d.call.Number}})
+	g.tasks.Go(func() { g.sendParts(ctx, d.user, parts) })
 	ringing, withdraw := context.WithCancel(ctx)
 	owner := make(chan answer, 1)
 	d.owner, d.withdraw = owner, withdraw
 	go func() {
-		peer, err := g.phone.Ring(ringing, d.ring.user, g.desk.owner)
+		peer, err := g.phone.Ring(ringing, d.user, d.times.owner)
 		owner <- answer{peer, err}
 	}()
 }
@@ -459,7 +536,7 @@ func (d *desk) ownerMissed(err error) {
 	d.owner, d.missed, d.tone = nil, true, 0
 	d.problem = d.g.callProblem(err)
 	now := time.Now()
-	d.limit, d.spoke, d.speaking, d.nudged = now.Add(d.g.desk.message), now, false, time.Time{}
+	d.limit, d.spoke, d.speaking, d.nudged = now.Add(d.times.message), now, false, time.Time{}
 	d.deaf.Store(false)
 	_ = d.talk.Tell(assistant.OwnerMissed)
 }
@@ -494,6 +571,9 @@ func (d *desk) check(ctx context.Context, now time.Time) string {
 		return "ended by the assistant"
 	case d.ending:
 		return ""
+	case d.lost && d.errand != nil:
+		d.brokeOff, d.problem = true, d.g.words().errandLost // The user does not expect to be rung about it.
+		return "assistant lost"
 	case d.lost && d.missed:
 		return "assistant lost"
 	case d.lost:
@@ -501,13 +581,19 @@ func (d *desk) check(ctx context.Context, now time.Time) string {
 		return ""
 	}
 
-	// Time is over: the user is to decide, or did not answer already.
+	// Who is called speaks first, as people do. A few do not.
+	if !d.opened && now.Sub(d.spoke) > d.times.opening {
+		d.opened = true
+		_ = d.talk.Tell(assistant.Answered)
+	}
+
+	// Time is over: the user is to decide, unless they did not answer already or the call is the assistant's own.
 	if now.After(d.limit) {
 		switch {
 		case d.timeUp:
 			return "time over"
-		case d.missed:
-			d.timeUp, d.limit = true, now.Add(d.g.desk.lastWords)
+		case d.missed || d.errand != nil:
+			d.timeUp, d.limit = true, now.Add(d.times.lastWords)
 			_ = d.talk.Tell(assistant.TimeUp)
 		default:
 			_ = d.talk.Tell(assistant.Connecting)
@@ -517,13 +603,17 @@ func (d *desk) check(ctx context.Context, now time.Time) string {
 	}
 
 	// A caller who speaks on and on is one whose end the model no longer reports.
-	if d.speaking && now.Sub(d.latest) > d.g.desk.stall {
+	if d.speaking && now.Sub(d.latest) > d.times.stall {
 		d.lost = true
 		return ""
 	}
 
 	// Nobody speaks.
-	if d.speaking || now.Sub(d.spoke) < d.g.desk.quiet {
+	wait := d.times.quiet
+	if !d.nudged.IsZero() {
+		wait = d.times.giveUp
+	}
+	if d.speaking || now.Sub(d.spoke) < wait {
 		if d.speaking {
 			d.spoke = now
 		}
@@ -533,7 +623,7 @@ func (d *desk) check(ctx context.Context, now time.Time) string {
 	case d.nudged.IsZero():
 		d.nudged, d.spoke = now, now
 		_ = d.talk.Tell(assistant.Quiet)
-	case d.latest.Before(d.nudged):
+	case d.latest.Before(d.nudged) && d.errand == nil: // On a call that it placed, it may have been asked to wait.
 		d.lost = true // The model did not even react to that.
 	default:
 		return "nobody spoke"

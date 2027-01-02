@@ -163,8 +163,8 @@ func (p *peer) Route() (string, time.Duration, bool) { return p.conn.Route() }
 type Gemini struct{ Client assistant.Client }
 
 // Start connects the model.
-func (g Gemini) Start(ctx context.Context, rules string) (Talk, error) {
-	talk, err := g.Client.Start(ctx, rules)
+func (g Gemini) Start(ctx context.Context, brief assistant.Brief) (Talk, error) {
+	talk, err := g.Client.Start(ctx, brief)
 	if err != nil {
 		return nil, err // Not a nil *assistant.Talk inside a Talk.
 	}

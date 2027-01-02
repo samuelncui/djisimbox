@@ -19,7 +19,8 @@ flowchart LR
 | `internal/simbox` | 主程序和 SIM 卡之间的接口 `Box`，见[卡、电话与消息](#卡电话与消息)；等一通电话变化用的 `Live`，和「交到对方收下为止」用的 `Outbox`。 |
 | `internal/local` | 用本机的模块实现 `Box`：哪张卡在哪个模块，声卡准备好没有，电话走到哪一步，什么时候开关声音，什么时候删原件。 |
 | `internal/voice` | 按 USB 设备路径把模块配对到 ADB transport 与主机声卡；启停模块内声音路由；用 `arecord`/`aplay` 读写 8 kHz 单声道 PCM。 |
-| `internal/assistant` | 用 Gemini Live（WebSocket）和来电的人对话：固定的开头说明加机主写的规则，8 kHz 声音进、24 kHz 声音降到 8 kHz 出；把模型的转接、挂断信号和「说了再见却没发信号」统一成事件。来意还没问的转接在这里就退回去。不决定电话怎么处理。 |
+| `internal/assistant` | 用 Gemini Live（WebSocket）在电话里对话：固定的开头说明，加机主写的规则（来电）或任务（拨出），8 kHz 声音进、24 kHz 声音降到 8 kHz 出；把模型的转接、挂断、按键信号和「说了再见却没发信号」统一成事件。来意还没问的转接在这里就退回去。不决定电话怎么处理。 |
+| `internal/agent` | 给 AI agent 打电话用的接口 `Calls`，以及把它变成 MCP 工具的 HTTP 处理和令牌检查。电话本身由 `internal/gateway/errands.go` 实现。 |
 | `internal/config` | 严格 YAML（拒绝未知字段、重复键和多余文档）、私有凭据（必需的机器人令牌、可选的打电话账号 API 凭据）、会话文件位置和 ICCID 到收件人（Telegram 用户编号，不支持群组和频道）的显式映射。ICCID 第七位起可以有字母 A–F，统一成大写，与 ModemManager 一致。SIM 在消息里用电话号码标记：配置了 `name` 用 `name`，否则用 SIM 报告的本机号码，SIM 报不出来时用路由里配置的 `number`，都没有才用 ICCID 尾号（`config.Route.Label`）；回复消息时按这个标记找回 SIM，所以几张卡重名时在名字后加上 ICCID 尾号；很多 SIM 不存本机号码，引导会为这类卡询问号码。 |
 | `internal/queue` | 来源身份、首次分配的收件人、有序分段、容量和重试，全部保存在内存；所有收件人都收到后就忘掉。 |
 | `internal/telegram` | 纯文本格式（中文/英文，由配置的 `language` 选择）、Unicode 安全分段，以及通知下的按钮和从通知读回号码；机器人（Bot API）发消息、带按钮、长轮询接收私聊消息和按钮点击，收不到更新时写日志；可选的打电话用户账号（MTProto，gotd/td）保持常驻连接承载通话，断开后自行重连；有界请求和脱敏错误分类；为引导提供机器人最近聊天列表和账号登录。 |
@@ -31,7 +32,7 @@ flowchart LR
 | `internal/app` | 协调接收、独立投递循环，以及机器人轮询、打电话账号连接和电话网关等任务，网络等待不阻塞接收。 |
 | `cmd/djisimbox` | 命令与角色、生命周期、tmpfs 检查、单实例锁及私有状态 socket。 |
 
-主要的直接 Go 依赖为 `github.com/godbus/dbus/v5`、`go.yaml.in/yaml/v3`、`github.com/gotd/td` 和 `github.com/coder/websocket`，完整列表见 `go.mod`/`go.sum`；程序没有短信数据库。唯一写盘的运行状态是打电话账号的会话文件（默认 `/var/lib/djisimbox/telegram-session.json`，由 systemd `StateDirectory` 提供），每次连上 Telegram 都会重写，用整体替换（`internal/atomicfile`），断电时不会写坏。
+主要的直接 Go 依赖为 `github.com/godbus/dbus/v5`、`go.yaml.in/yaml/v3`、`github.com/gotd/td`、`github.com/coder/websocket` 和 `github.com/modelcontextprotocol/go-sdk`，完整列表见 `go.mod`/`go.sum`；程序没有短信数据库。写盘的运行状态只有两样，都在 systemd `StateDirectory` 提供的目录里，用整体替换（`internal/atomicfile`），断电时不会写坏：打电话账号的会话文件（默认 `/var/lib/djisimbox/telegram-session.json`，每次连上 Telegram 都会重写），和旁边的 `calls.json`，里面是还没到时间的定时电话，没有时就没有这个文件。
 
 ## 卡、电话与消息
 
@@ -73,7 +74,7 @@ ModemManager 可能先报响铃、随后才补上号码，所以来电要等那 
 
 默认最多 10000 条活动通知及 16 MiB 逻辑内容预算。预算包含原文、元数据、渲染分段和固定开销，不是 Go 堆内存上限。队列满时短信留在 modem；实际可用容量还受 modem 存储限制。
 
-运行锁和 socket 位于 tmpfs `/run/djisimbox`；程序拒绝其他文件系统，不创建队列快照或重试文件。状态 socket 为 `0600`，只提供数量与预算。静态配置、凭据和 binary 是安装文件。
+运行锁和 socket 位于 tmpfs `/run/djisimbox`；程序拒绝其他文件系统，不创建队列快照或重试文件。状态 socket 为 `0600`，只提供数量与预算，供 `djisimbox status` 使用。静态配置、凭据和 binary 是安装文件。
 
 systemd 单元使用专用账户、只读系统目录、无 capabilities、禁用服务 swap 和 core dump。日志命名空间使用容量受限的 volatile journal，关闭转发，配套 drop-in 清除持久 `LogsDirectory`。这些约束覆盖本服务及其日志；主机系统与 modem 固件仍有各自的存储行为。
 
@@ -118,6 +119,11 @@ systemd 单元使用专用账户、只读系统目录、无 capabilities、禁�
 - 对方挂断后再等最多 2 秒，因为最后一句的文字在话说完之后才来，而人往往留完言就挂。有对话的通话记录可能是留言的唯一一份，所以在后台一直重发到 Telegram 收下为止；重启会丢。
 - 模型没有断线、却不再有任何反应时，当作断线处理，转给收件人。
 - 对话文字和 AI 的总结发给收件人，也写进日志（`assistant conversation`），用来查听错了什么；这是唯一写进日志的通信内容，短信和彩信的正文仍然不写。`assistant finished` 有时长、结束原因、用量和对方声音的音量，用来分辨「没人说话」和「没有声音」。
+- agent 请求的电话（`internal/gateway/errands.go`）由 AI 拨出，走和 AI 接听相同的 `desk`，时间另有一套：对方让 AI 等的时候可能很久没人说话，或者一直放音乐。拨号前先连上 Gemini，连不上就不打。对方接起后让对方先开口，3 秒没人说话才请 AI 先说。AI 断线、时间到，都是结束通话，不转给收件人：他没有在等这通电话。
+- 请求要由会被这张卡的来电呼叫的那个人同意，按钮带着请求的编号。任务全文都在请求里，看不见的字符先去掉，号码和卡写在任务后面、紧挨着按钮，所以收件人同意的就是 AI 得到的全部，任务里的文字也冒充不了号码。请求的标题下面是空行，回复它的文字因此不会被当作短信发给对方。
+- 定时的电话在提出时就请收件人决定，到时间不再问：到时间才问，就和自己记着去打没有区别。它们要经得起重启，因为模块插拔就会让服务重启，所以写进 `calls.json`（`appointments.go`）；立刻要打的请求只在内存里。拨号之前先从文件里删掉，所以宁可少打，不会重复打。到没到时间反复看系统时钟，不用定时器，因为没有时钟电池的板子开机后才校准时间。
+- 服务自己在 `agents.listen` 上提供 MCP（Streamable HTTP），没有另外的命令或协议；分开运行时属于主程序端，因为机器人、确认和 Gemini 都在那里。服务端不记住 agent 的会话，所以重启后 agent 照常可用。没有采用由 agent 启动一个命令、经 SSH 转交的做法：不用开端口，但是多一个进程和一套内部接口，SSH 断了工具就没有了。
+- 拨号过程、等待同意和通话都不让工具调用一直挂着：`place_call` 立刻返回编号，`get_call` 最多等 45 秒，因为有的 agent 一分钟就放弃（[Codex 的默认值](https://developers.openai.com/codex/mcp)）。
 - 每 30 秒检查一次配置里的卡是否连上网络，连续 5 分钟收不到时告诉收件人，恢复后再说一次（`internal/gateway/watch.go`）。状态只在内存里，模块拔掉会让服务重启，所以从重启后重新计时。
 - 一分钟前的消息，以及服务启动时或断网超过一分钟后等待中的按钮点击，都不执行，避免停机期间发的命令事后突然生效。消息的先后按 Telegram 应答里的时间算，因为没有时钟电池的板子开机时本机时间偏慢；点击不带时间，只能整批跳过。
 - 通话中发纯数字消息即按键音，`/hangup` 挂断。`/sms` 分两条消息：先号码，再回复提问写内容。不支持一行写完，因为号码里可以有空格，无法可靠区分号码和内容。发短信等 ModemManager 给出结果；它每个分段最多等 5 分钟，久未出结果时先告诉用户别重发；只有明确被拒绝才说没发出，其余错误一律说不确定，避免用户重发。发送时一律请求送达回执（`internal/modem/reports.go`）：送达后修改原来那条「已发送」，暂时送不到或没送到则另发一条。回执按模块和网络给的编号对应短信，只存在内存里，所以重启前发出的短信不再有结果；运营商不返回回执时，就停在「已发送」。在命令后加 `@卡名`（取最长的匹配，可含空格）或 ICCID 末尾至少四位可以指定卡。

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/samuelncui/djisimbox/internal/agent"
 	"github.com/samuelncui/djisimbox/internal/app"
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
@@ -56,28 +57,48 @@ func runAll(ctx context.Context, cfg *config.Config, logger *slog.Logger) error 
 
 // runServer is everything but the modems, which another machine brings over its connections.
 func runServer(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	// Take connections from the start: the machine with the modems may be there already.
 	server := remote.NewServer(cfg.LinkKey, logger)
-	listener, err := net.Listen("tcp", cfg.Link.Listen)
-	if err != nil {
-		return fmt.Errorf("listen for the modems: %w", err)
-	}
-	web := &http.Server{Handler: server, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
-	defer web.Close()
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	go func() {
-		if err := web.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-			cancel(fmt.Errorf("listen for the modems: %w", err))
+	return runWith(ctx, cfg, server, server.LinkStatus, logger, func(ctx context.Context) error {
+		if err := serve(ctx, cfg.Link.Listen, server); err != nil {
+			return fmt.Errorf("listen for the modems: %w", err)
 		}
-	}()
+		return nil
+	})
+}
 
-	// A failure of the listener ends the service, which takes it for a stop that was asked for.
-	err = runWith(ctx, cfg, server, server.LinkStatus, logger)
-	if cause := context.Cause(ctx); err == nil && !errors.Is(cause, context.Canceled) {
-		return cause
+// serve answers requests at an address until ctx ends. It fails when it cannot listen there.
+func serve(ctx context.Context, address string, handler http.Handler) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
 	}
-	return err
+	// The time to read a request also limits how long an agent can wait for the answer.
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: time.Minute,
+		MaxHeaderBytes: 16384}
+	defer context.AfterFunc(ctx, func() { _ = server.Close() })()
+	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// serveAgents is serve for AI agents. SMS and calls do not depend on them, so it tries again when it cannot listen, such
+// as before the address of the machine is there.
+func serveAgents(ctx context.Context, address string, handler http.Handler, retry time.Duration, logger *slog.Logger) {
+	for failed := false; ; failed = true {
+		err := serve(ctx, address, handler)
+		if err == nil {
+			return
+		}
+		if !failed {
+			logger.Error("AI agents cannot connect; trying again until they can", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+	}
 }
 
 // runModem serves the modems of this machine to the server.
@@ -117,8 +138,9 @@ func soundCards() local.SoundCards {
 }
 
 // runWith is everything but the modems. reach tells how well those on another machine can be reached; it is nil when
-// they are here.
-func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func() link.Status, logger *slog.Logger) error {
+// they are here. jobs run alongside.
+func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func() link.Status, logger *slog.Logger,
+	jobs ...func(context.Context) error) error {
 	// One service at a time, with what waits for delivery in memory only.
 	unlock, err := lockRuntime(cfg.RuntimeDir)
 	if err != nil {
@@ -137,8 +159,6 @@ func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func
 		return err
 	}
 	chat := gateway.Chat(bot)
-	jobs := []func(context.Context) error{}
-
 	// Phone calls need the user account; without it the bot still serves SMS commands.
 	var phone gateway.Phone
 	var account *telegram.Account
@@ -147,11 +167,10 @@ func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func
 		phone = gateway.TelegramAccount{Account: account}
 	}
 
-	// An AI can answer calls to the SIMs that have rules for it.
+	// An AI can answer calls to the SIMs that have rules for it, and make calls for agents.
 	var helper gateway.Assistant
 	if cfg.GeminiKey != "" {
-		speaker, language := cfg.Speaker()
-		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey, Voice: speaker, Language: language}}
+		helper = gateway.Gemini{Client: assistant.Client{Key: cfg.GeminiKey}}
 	}
 	calls := gateway.New(cfg, box, phone, chat, helper, logger)
 	jobs = append(jobs, func(ctx context.Context) error {
@@ -171,6 +190,16 @@ func runWith(ctx context.Context, cfg *config.Config, box simbox.Box, reach func
 			}()
 		})
 		jobs = append(jobs, phoneJob(account.Run, calls.PhoneStopped, logger))
+	}
+
+	// Agents have calls made at an address of their own.
+	if cfg.Agents.Listen != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/mcp", agent.Handler(calls.Agents(), cfg.AgentsToken, version))
+		jobs = append(jobs, func(ctx context.Context) error {
+			serveAgents(ctx, cfg.Agents.Listen, mux, 30*time.Second, logger)
+			return nil
+		})
 	}
 
 	return withStatus(ctx, cfg.RuntimeDir, func() serviceStatus {
