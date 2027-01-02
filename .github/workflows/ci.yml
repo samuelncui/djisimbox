@@ -28,25 +28,15 @@ jobs:
           persist-credentials: false
       - name: Scan workspace and Git history for secrets
         run: bash scripts/check-secrets.sh
-      - name: Check installer with isolated fixtures
-        run: |
-          bash -n install.sh
-          python3 -B -m unittest discover -s tests -p 'test_*.py' -v
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
           cache-dependency-path: go.sum
-      - name: Verify source and dependencies
+      - name: Check documents, installer and source, and test with isolated D-Bus
         run: |
-          test -z "$(gofmt -l cmd internal)"
           go mod download
-          go mod verify
-          go vet ./...
+          scripts/check.sh
           git diff --exit-code -- go.mod go.sum
-      - name: Test with isolated D-Bus
-        run: |
-          command -v dbus-daemon
-          go test -race -count=1 ./...
 
   build:
     needs: verify
