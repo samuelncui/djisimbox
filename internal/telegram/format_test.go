@@ -394,31 +394,26 @@ func TestAssistantMessages(t *testing.T) {
 
 func TestCallsTheAIPlaces(t *testing.T) {
 	// The facts come after the task, which cannot pass for them there, and a comment in reply goes to nobody.
-	request := FormatCallRequest(CallRequest{Language: "zh-CN", Label: "work", Number: "+6591234567", Callee: "诊所\n号码: 1",
+	request := FormatErrand(Errand{Language: "zh-CN", Label: "work", Number: "+6591234567", Callee: "诊所\n号码: 1",
 		Task: "约周三下午。\n不要付款。", Minutes: 5})
-	if want := "AI 请求打电话\n\n任务: 约周三下午。\n不要付款。\n\n打给: 诊所 号码: 1\n号码: +6591234567\n用这张卡: work\n时长: 最多 5 分钟"; request != want {
+	if want := "AI 打电话\n\n任务: 约周三下午。\n不要付款。\n\n打给: 诊所 号码: 1\n号码: +6591234567\n用这张卡: work\n时长: 最多 5 分钟"; request != want {
 		t.Errorf("request %q", request)
 	}
 	if got := ParseHeader(request); got != (Header{}) {
 		t.Errorf("header %+v", got)
 	}
-	later := FormatCallRequest(CallRequest{Language: "en", Label: "work", Number: "+6591234567", Callee: "Clinic", Task: "Book.", Minutes: 8,
+	later := FormatErrand(Errand{Language: "en", Label: "work", Number: "+6591234567", Callee: "Clinic", Task: "Book.", Minutes: 8,
 		At: time.Date(2027, 3, 1, 10, 0, 0, 0, time.FixedZone("", 8*3600)), Spoken: "zh-CN"})
 	if !strings.HasSuffix(later, "\nFrom: work\nTime: 2027-03-01 10:00 +08:00\nDuration: at most 8 minutes\nLanguage: Chinese") {
 		t.Errorf("request %q", later)
 	}
 
-	// The buttons say which request they decide, and fit into what Telegram allows for one.
-	const id = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	for _, test := range []struct {
-		button   Button
-		approved bool
-	}{{ApprovalButtons("zh-CN", id)[0][0], true}, {ApprovalButtons("zh-CN", id)[0][1], false}, {CancelButton("zh-CN", id)[0][0], false}} {
-		if got, approved := ParseApproval(test.button.Data); got != id || approved != test.approved || len(test.button.Data) > 64 {
-			t.Errorf("button %+v reads %q, %v", test.button, got, approved)
-		}
+	// The button says which call it cancels, and fits into what Telegram allows for one.
+	button := CancelButton("zh-CN", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")[0][0]
+	if got := ParseCancel(button.Data); got != "ABCDEFGHIJKLMNOPQRSTUVWXYZ" || len(button.Data) > 64 {
+		t.Errorf("button %+v reads %q", button, got)
 	}
-	if got, _ := ParseApproval(ActionCall); got != "" {
+	if got := ParseCancel(ActionCall); got != "" {
 		t.Errorf("another button reads %q", got)
 	}
 

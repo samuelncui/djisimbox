@@ -140,12 +140,10 @@ func (r Route) Label(language, ownNumber string) string {
 // CallsOff reports whether the SIM is kept out of phone calls.
 func (r Route) CallsOff() bool { return r.Calls != nil && !*r.Calls }
 
-// Agents is how AI agents reach the program to have calls made, and what they may do without asking.
+// Agents is how AI agents reach the program to have calls made.
 type Agents struct {
 	// Listen is where the program serves them, such as 127.0.0.1:8001; empty for none.
 	Listen string `yaml:"listen,omitempty"`
-	// CallWithoutApproval lets them make calls that the owner has not approved.
-	CallWithoutApproval bool `yaml:"call_without_approval,omitempty"`
 }
 
 // Assistant is how the AI speaks on calls.

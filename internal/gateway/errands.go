@@ -21,10 +21,8 @@ import (
 )
 
 const (
-	// maxOpen is how many calls for agents can wait for approval or go on, maxLater how many can be settled for a later
-	// time, and maxAsked how many can be asked for within askedWithin, so that an agent that runs wild does not flood the
-	// user.
-	maxOpen     = 5
+	// maxLater is how many calls for agents can wait for their time, and maxAsked how many can be asked for within
+	// askedWithin, so that an agent that runs wild does not flood anybody.
 	maxLater    = 20
 	maxAsked    = 10
 	askedWithin = 10 * time.Minute
@@ -34,7 +32,7 @@ const (
 	// is taken or the SIM cannot be used.
 	maxAhead = 30 * 24 * time.Hour
 	tooLate  = 10 * time.Minute
-	// maxCallee and maxTask bound what an agent writes, in characters, so that the user sees all of it in one message.
+	// maxCallee and maxTask bound what an agent writes, in characters, so that the user can see all of it in one message.
 	maxCallee = 80
 	maxTask   = 1500
 	// defaultMinutes and maxMinutes are how long a call for an agent may take. Gemini ends a connection after about 10,
@@ -50,10 +48,10 @@ var (
 	blankLines   = regexp.MustCompile(`\n\s*\n`)
 )
 
-// errand is a call that the assistant makes for an agent, from the request on.
+// errand is a call that the assistant makes for an agent. The agent has settled it with its own user.
 type errand struct {
 	id string
-	// user decides about the call and is told of it: the one who would be rung for a call to the SIM.
+	// user is told of the call and can stop it: the one who would be rung for a call to the SIM.
 	user  int64
 	route config.Route
 	label string
@@ -65,27 +63,27 @@ type errand struct {
 
 	mu   sync.Mutex
 	call agent.Call
-	// message is the one with the request, in the user's chat.
+	// message is the one that tells the user of the call; 0 while they have not got it.
 	message int64
-	// approved is set once the call is settled, unasked when the user did not have to approve it, and settled is when a
-	// call for a later time was. answered is when the callee took the call.
-	approved, unasked bool
-	settled, answered time.Time
-	// decided closes once the call does not wait for approval any more, and over once it has ended.
-	decided, over chan struct{}
+	// canceled is set once the user does not want a call that has not been dialed, and dialed once it is too late for that.
+	canceled, dialed bool
+	// answered is when the callee took the call.
+	answered time.Time
+	// over closes once the call has ended.
+	over chan struct{}
 	// ready tells of a call for a later time whether there was an assistant to make it.
 	ready chan bool
 }
 
 func newErrand(id string, user int64, route config.Route, label string, task agent.Task) *errand {
 	e := &errand{id: id, user: user, route: route, label: label, task: task, asked: time.Now(),
-		call:    agent.Call{ID: id, Number: task.Number, Callee: task.Callee, State: agent.Waiting, At: task.At},
-		decided: make(chan struct{}), over: make(chan struct{}), ready: make(chan bool, 1)}
+		call: agent.Call{ID: id, Number: task.Number, Callee: task.Callee, State: agent.Scheduled, At: task.At},
+		over: make(chan struct{}), ready: make(chan bool, 1)}
 	e.withdrawn, e.withdraw = context.WithCancel(context.Background())
 	return e
 }
 
-// scheduled reports whether the call has a time of its own, rather than being made once it is approved.
+// scheduled reports whether the call has a time of its own, rather than being made at once.
 func (e *errand) scheduled() bool { return !e.task.At.IsZero() }
 
 func (e *errand) read() agent.Call {
@@ -119,41 +117,18 @@ func (e *errand) talks(state agent.State) {
 	}
 }
 
-// approve lets a call wait for its time, unasked when the user does not have to approve it. It returns false when that was
-// decided before.
-func (e *errand) approve(unasked bool) bool {
+// begin makes a call that has not begun go to the phone, if start can take it there. in is false when it has begun or is
+// over.
+func (e *errand) begin(start func() bool) (in, begun bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.call.State != agent.Waiting {
-		return false
-	}
-	e.call.State, e.approved, e.unasked, e.settled = agent.Scheduled, true, unasked, time.Now()
-	close(e.decided)
-	return true
-}
-
-// justSettled reports whether the call was approved a moment ago.
-func (e *errand) justSettled(moment time.Duration) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.call.State == agent.Scheduled && !e.unasked && time.Since(e.settled) < moment
-}
-
-// begin makes a call go from a state to the phone, if start can take it there. in is false when it has left the state
-// before.
-func (e *errand) begin(from agent.State, start func() bool) (in, begun bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.call.State != from {
+	if e.call.State != agent.Scheduled {
 		return false, false
 	}
 	if !start() {
 		return true, false
 	}
-	e.call.State, e.approved = agent.Calling, true
-	if from == agent.Waiting {
-		close(e.decided)
-	}
+	e.call.State = agent.Calling
 	return true, true
 }
 
@@ -168,16 +143,35 @@ func (e *errand) postpone() {
 func (e *errand) refuse(outcome agent.Outcome, problem string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	switch e.call.State {
-	case agent.Waiting:
-		close(e.decided)
-	case agent.Scheduled:
-	default:
+	if e.call.State != agent.Scheduled {
 		return false
 	}
 	e.call.State, e.call.Outcome, e.call.Problem = agent.Ended, outcome, problem
 	close(e.over)
 	return true
+}
+
+// cancel stops the call for the user, as long as nobody has been called. Somebody may be about to do that.
+func (e *errand) cancel() bool {
+	if e.refuse(agent.Canceled, "") {
+		return true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.call.State != agent.Calling || e.dialed {
+		return false
+	}
+	e.canceled = true
+	e.withdraw()
+	return true
+}
+
+// dial reports whether the call is still wanted, after which it cannot be canceled any more.
+func (e *errand) dial() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dialed = e.withdrawn.Err() == nil
+	return e.dialed
 }
 
 // errands are the calls for agents, the latest last.
@@ -204,7 +198,7 @@ func (e *errands) add(next *errand) error {
 	// See how many there are.
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	open, later, asked := 0, 0, 0
+	later, open, asked := 0, 0, 0
 	for _, errand := range e.list {
 		switch errand.read().State {
 		case agent.Ended:
@@ -218,12 +212,10 @@ func (e *errands) add(next *errand) error {
 		}
 	}
 	switch {
-	case open >= maxOpen:
-		return fmt.Errorf("%d calls are not over yet; wait for the end of one with get_call, or end it with end_call", open)
 	case later >= maxLater:
-		return fmt.Errorf("%d calls for a later time are settled already; end one with end_call first", later)
+		return fmt.Errorf("%d calls wait for their time already; end one with end_call first", later)
 	case asked >= maxAsked:
-		return fmt.Errorf("the owner was asked %d times within %d minutes; ask again later", asked, askedWithin/time.Minute)
+		return fmt.Errorf("%d calls were asked for within %d minutes; ask again later", asked, askedWithin/time.Minute)
 	}
 
 	// Forget the oldest that is over.
@@ -233,6 +225,15 @@ func (e *errands) add(next *errand) error {
 		e.list = slices.Delete(e.list, i, i+1)
 	}
 	return nil
+}
+
+// drop forgets an errand that came to nothing at once.
+func (e *errands) drop(errand *errand) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if i := slices.Index(e.list, errand); i >= 0 {
+		e.list = slices.Delete(e.list, i, i+1)
+	}
 }
 
 // Agents offers phone calls to AI agents.
@@ -289,7 +290,7 @@ func (g *Gateway) callable(route config.Route) error {
 
 // Place implements agent.Calls.
 func (a agentCalls) Place(ctx context.Context, task agent.Task) (agent.Call, error) {
-	// Refuse what cannot be done before anybody is asked. A SIM that cannot be used now may be there at a later time.
+	// Refuse what cannot be done before anybody is told. A SIM that cannot be used now may be there at a later time.
 	g := a.g
 	if err := g.errandsOff(); err != nil {
 		return agent.Call{}, err
@@ -318,66 +319,36 @@ func (a agentCalls) Place(ctx context.Context, task agent.Task) (agent.Call, err
 	if err := g.errands.add(e); err != nil {
 		return agent.Call{}, err
 	}
-	g.log.Info("an agent asks for a call", "sim_suffix", suffix(route.ICCID), "approval", !g.cfg.Agents.CallWithoutApproval, "scheduled", e.scheduled())
+	g.log.Info("an agent has a call made", "sim_suffix", suffix(route.ICCID), "scheduled", e.scheduled())
 
-	// Without approval, the call begins at once or waits for its time.
-	switch {
-	case !g.cfg.Agents.CallWithoutApproval:
-	case e.scheduled():
-		e.approve(true)
-	default:
-		if _, begun := e.begin(agent.Waiting, func() bool { return g.submit(job{errand: e}) }); !begun {
-			e.refuse(agent.Withdrawn, "")
-			return agent.Call{}, errors.New("the owner is on another call; try again later")
+	// A call at once begins now or not at all: the agent is there to ask again.
+	if !e.scheduled() {
+		if _, begun := e.begin(func() bool { return g.submit(job{errand: e}) }); !begun {
+			g.errands.drop(e)
+			return agent.Call{}, errors.New("another call is going on; try again once it is over")
 		}
-		text, _ := g.notice(e)
-		g.later(ctx, user, text)
+		g.tasks.Go(func() { g.announce(e) })
 		return e.read(), nil
 	}
 
-	// A call at a later time must not be forgotten when the program starts again.
+	// One at a later time must not be forgotten when the program starts again.
 	if g.keep(e) != nil {
-		e.refuse(agent.Withdrawn, "")
+		g.errands.drop(e)
 		return agent.Call{}, errors.New("calls for a later time cannot be kept on this device; its log has the details")
 	}
-
-	// Ask the user now, whenever the call is to be made, or tell them how to stop it.
-	shown := e.read().State
-	if !g.ask(ctx, e) && e.refuse(agent.Withdrawn, "") {
-		_ = g.keep(e)
-		return agent.Call{}, errors.New("the owner could not be asked, because the message to them did not get through; try again later")
-	}
-	g.tasks.Go(func() { g.attend(e, shown) })
+	g.tasks.Go(func() { g.attend(e) })
 	return e.read(), nil
 }
 
-// ask sends the user the request, or what they are told instead. It returns false when that did not get through.
-func (g *Gateway) ask(ctx context.Context, e *errand) bool {
+// announce sends the user the message about a call, by which they can stop it. It reports whether they have got it.
+func (g *Gateway) announce(e *errand) bool {
 	text, keyboard := g.notice(e)
-	message := g.sendWith(ctx, e.user, text, keyboard)
+	message := g.sendWith(context.Background(), e.user, text, keyboard)
 	e.mu.Lock()
 	e.message = message
 	e.mu.Unlock()
 	_ = g.keep(e)
 	return message != 0
-}
-
-// resume goes on with a call for a later time after the program was started again.
-func (g *Gateway) resume(e *errand) {
-	shown := e.read().State
-	e.mu.Lock()
-	asked := e.message != 0
-	e.mu.Unlock()
-	switch {
-	case shown == agent.Ended:
-		g.missed(e)
-		g.show(e)
-		return
-	case !asked && !g.ask(context.Background(), e):
-		// Without the message nobody can approve the call. It is tried again the next time, or expires.
-		g.log.Warn("the request for a call at a later time did not reach the user")
-	}
-	g.attend(e, shown)
 }
 
 // missed tells the user that a call for a later time is not made. They count on it, so they get more than a change of an
@@ -388,40 +359,27 @@ func (g *Gateway) missed(e *errand) {
 	g.tasks.Go(func() { g.deliver(e.user, parts) })
 }
 
-// notice is the text of the message with the request, and its buttons, as they are now.
+// notice is the text of the message about a call, and its button, as they are now.
 func (g *Gateway) notice(e *errand) (string, telegram.Keyboard) {
-	e.mu.Lock()
-	call, approved := e.call, e.approved
-	e.mu.Unlock()
-	w := g.words()
-	request := telegram.FormatCallRequest(telegram.CallRequest{Language: g.cfg.Language, Label: e.label, Number: e.task.Number,
+	call, w := e.read(), g.words()
+	text := telegram.FormatErrand(telegram.Errand{Language: g.cfg.Language, Label: e.label, Number: e.task.Number,
 		Callee: e.task.Callee, Task: e.task.Task, At: e.task.At, Minutes: e.task.MaxMinutes, Spoken: e.task.Language})
-	verdict := w.errandBegun
+	now := w.errandBegun
 	var keyboard telegram.Keyboard
 	switch {
-	case call.State == agent.Waiting && e.scheduled():
-		verdict, keyboard = fmt.Sprintf(w.errandAskLater, g.elapsed(time.Until(e.task.At))), telegram.ApprovalButtons(g.cfg.Language, e.id)
-	case call.State == agent.Waiting:
-		verdict, keyboard = fmt.Sprintf(w.errandAsk, int(g.approval/time.Minute)), telegram.ApprovalButtons(g.cfg.Language, e.id)
 	case call.State == agent.Scheduled:
-		verdict, keyboard = w.errandScheduled, telegram.CancelButton(g.cfg.Language, e.id)
-	case call.Outcome == agent.Declined && approved:
-		verdict = w.errandCanceled
-	case call.Outcome == agent.Declined:
-		verdict = w.errandDeclined
-	case call.Outcome == agent.Expired && e.scheduled():
-		verdict = w.errandExpiredLater
-	case call.Outcome == agent.Expired:
-		verdict = fmt.Sprintf(w.errandExpired, int(g.approval/time.Minute))
+		now, keyboard = fmt.Sprintf(w.errandScheduled, g.elapsed(time.Until(e.task.At))), telegram.CancelButton(g.cfg.Language, e.id)
+	case call.Outcome == agent.Canceled:
+		now = w.errandCanceled
 	case call.Outcome == agent.Withdrawn:
-		verdict = w.errandWithdrawn
+		now = w.errandWithdrawn
 	case call.Outcome == agent.Missed:
-		verdict = w.errandMissed
+		now = w.errandMissed
 	}
-	return request + "\n\n" + verdict, keyboard
+	return text + "\n\n" + now, keyboard
 }
 
-// show brings the message with the request up to date.
+// show brings the message about a call up to date.
 func (g *Gateway) show(e *errand) {
 	e.mu.Lock()
 	message := e.message
@@ -430,39 +388,40 @@ func (g *Gateway) show(e *errand) {
 	g.replace(context.Background(), e.user, message, text, keyboard)
 }
 
-// attend sees a request through until the call begins or is refused. shown is the state that the user's message tells.
-func (g *Gateway) attend(e *errand, shown agent.State) {
-	// The user decides with a button, which decide hears of, as long as the call can still be made.
-	ctx, cancel := context.WithCancel(e.withdrawn)
-	defer cancel()
-	if shown == agent.Waiting {
-		end := e.asked.Add(g.approval)
-		if e.scheduled() {
-			end = e.task.At
-		}
-		select {
-		case <-e.decided:
-		case <-g.alarm(ctx, end):
-			e.refuse(agent.Expired, "")
-		case <-e.withdrawn.Done():
-			e.refuse(agent.Withdrawn, "")
-		case <-g.stopped:
-			return
-		}
-		_ = g.keep(e)
+// attend sees a call for a later time through until it begins or is refused, also after the program was started again.
+func (g *Gateway) attend(e *errand) {
+	// One that the configuration does not allow any more is over already.
+	if e.read().State == agent.Ended {
+		g.missed(e)
 		g.show(e)
-	}
-	if e.read().State != agent.Scheduled {
 		return
 	}
 
-	// Wait for the time of the call.
-	select {
-	case <-g.alarm(ctx, e.task.At):
-	case <-e.over:
-	case <-e.withdrawn.Done():
-	case <-g.stopped:
-		return
+	// Tell the user now, again and again until they can be reached, and wait for the time of the call.
+	e.mu.Lock()
+	told := e.message != 0
+	e.mu.Unlock()
+	ctx, cancel := context.WithCancel(e.withdrawn)
+	defer cancel()
+	due := g.alarm(ctx, e.task.At)
+	for waiting := true; waiting; {
+		var again <-chan time.Time
+		if !told {
+			if told = g.announce(e); !told {
+				again = time.After(g.resend)
+			}
+		}
+		select {
+		case <-again:
+		case <-due:
+			waiting = false
+		case <-e.over:
+			waiting = false
+		case <-e.withdrawn.Done():
+			waiting = false
+		case <-g.stopped:
+			return
+		}
 	}
 
 	// Another call may go on, or the modem may just start; that is over soon, or the call is not made.
@@ -495,7 +454,7 @@ func (g *Gateway) launch(e *errand) bool {
 	case g.callable(e.route) != nil:
 		return e.read().State != agent.Scheduled
 	}
-	in, begun := e.begin(agent.Scheduled, func() bool { return g.submit(job{errand: e}) })
+	in, begun := e.begin(func() bool { return g.submit(job{errand: e}) })
 	if !begun {
 		return !in
 	}
@@ -535,38 +494,13 @@ func (g *Gateway) alarm(ctx context.Context, at time.Time) <-chan struct{} {
 	return rings
 }
 
-// decide takes the user's decision on a call for an agent, and returns the text to show briefly.
-func (g *Gateway) decide(user int64, id string, approved bool) string {
-	// A request of before a restart, or one that was decided, leaves nothing to decide.
+// cancel stops a call for a later time for the user, and returns the text to show briefly.
+func (g *Gateway) cancel(user int64, id string) string {
 	e := g.errands.find(id)
-	if e == nil || e.user != user {
+	if e == nil || e.user != user || !e.cancel() {
 		return g.words().errandOver
 	}
-	defer func() { _ = g.keep(e) }()
-	if !approved && e.justSettled(g.doubleTap) {
-		return g.words().errandScheduled // The second half of a double tap, on the button that took the place of the first.
-	}
-	if !approved {
-		if !e.refuse(agent.Declined, "") {
-			return g.words().errandOver
-		}
-		return ""
-	}
-	if e.scheduled() {
-		if !e.approve(false) {
-			return g.words().errandOver
-		}
-		return ""
-	}
-
-	// The call begins at once, or the user approves it again once their other call is over.
-	in, begun := e.begin(agent.Waiting, func() bool { return g.submit(job{errand: e}) })
-	switch {
-	case !in:
-		return g.words().errandOver
-	case !begun:
-		return g.words().busy
-	}
+	_ = g.keep(e)
 	return ""
 }
 
@@ -602,7 +536,7 @@ func (a agentCalls) End(ctx context.Context, id string) (agent.Call, error) {
 	return a.Call(ctx, id, 10*time.Second)
 }
 
-// visible removes the characters that do not show: the user approves what they see, so nothing else may reach the AI.
+// visible removes the characters that do not show: the user can read what the AI is told, so nothing else may reach it.
 func visible(text string) string {
 	return strings.Map(func(char rune) rune {
 		switch {
@@ -678,8 +612,9 @@ func (g *Gateway) errandRoute(sim string) (config.Route, error) {
 	return fits[0], nil
 }
 
-// run makes a call for an agent: it dials, and lets the assistant talk.
-func (g *Gateway) run(ctx context.Context, e *errand) {
+// run makes a call for an agent: it dials, and lets the assistant talk. ctx ends when somebody stops the call, and service
+// when the program stops.
+func (g *Gateway) run(ctx, service context.Context, e *errand) {
 	// The agent can end the call too. Whatever happens, both sides hear how it went.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -689,8 +624,9 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	postponed := false
 	defer func() {
 		if !postponed {
-			g.tasks.Go(func() { g.deliver(e.user, telegram.FormatCallRecord(record)) }) // The agent may have another call to make.
-			e.finish(ctx, record, problem)
+			if e.finish(ctx, record, problem) != agent.Canceled {
+				g.tasks.Go(func() { g.deliver(e.user, telegram.FormatCallRecord(record)) }) // The agent may have another call to make.
+			}
 		}
 		e.tell(!postponed)
 	}()
@@ -705,10 +641,10 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	talk, err := g.assistant.Start(ctx, assistant.Brief{Text: e.task.Callee + "\n\n" + e.task.Task, Outgoing: true, Voice: voice, Language: language})
 	switch {
 	case err == nil:
-	case ctx.Err() != nil: // Somebody stopped the call meanwhile.
+	case ctx.Err() != nil && (service.Err() == nil || !e.scheduled()): // Somebody stopped the call meanwhile.
 		return
 	case e.scheduled():
-		// It may work in a moment, and launch knows when it is too late.
+		// It may work in a moment or when the program runs again, and launch knows when it is too late.
 		g.log.Warn("assistant not started; the call for a later time has to wait", "error", err)
 		postponed = true
 		e.postpone()
@@ -721,7 +657,10 @@ func (g *Gateway) run(ctx context.Context, e *errand) {
 	}
 	defer talk.Close()
 
-	// A call that stayed in the file would be made again after a restart.
+	// Nobody can cancel the call from now on, and one that stayed in the file would be made again after a restart.
+	if !e.dial() {
+		return
+	}
 	if g.keep(e) != nil {
 		record.Problem, problem = g.words().errandFailed, "the device could not note that the call is being made, so nobody was called"
 		return
@@ -767,8 +706,8 @@ func (e *errand) tell(ready bool) {
 	}
 }
 
-// finish tells the agent how its call went, by the record that the user gets.
-func (e *errand) finish(ctx context.Context, record telegram.CallRecord, problem string) {
+// finish tells the agent how its call went, by the record that the user gets, and returns the outcome.
+func (e *errand) finish(ctx context.Context, record telegram.CallRecord, problem string) agent.Outcome {
 	// Somebody who stopped the call is the reason for its end, unless the user ended a conversation of their own.
 	outcome := agent.Failed
 	stopped := ctx.Err() != nil
@@ -794,9 +733,13 @@ func (e *errand) finish(ctx context.Context, record telegram.CallRecord, problem
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.canceled {
+		outcome, problem = agent.Canceled, ""
+	}
 	e.call.State, e.call.Outcome, e.call.Problem = agent.Ended, outcome, problem
 	if !e.answered.IsZero() {
 		e.call.Seconds = int(time.Since(e.answered).Round(time.Second) / time.Second)
 	}
 	close(e.over)
+	return outcome
 }

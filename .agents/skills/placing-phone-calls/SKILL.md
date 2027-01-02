@@ -5,17 +5,31 @@ description: Has real phone calls made from the owner's SIM cards through the dj
 
 # Placing phone calls
 
-Another AI does the talking. It knows only who is called and the task that you write, and it cannot ask you anything during the call. The owner of the SIM approves every call in their Telegram, unless they turned that off. Your part is a task that works on the phone, and an honest report.
+Another AI does the talking. It knows only who is called and the task that you write, and it cannot ask you anything during the call. Nobody checks the call after you: once you place it, a real phone rings. Your part is to settle the call with your user, to write a task that works on the phone, and to report honestly.
 
 The tools belong to the MCP server of djisimbox, usually named `phone`: `phone:list_sims`, `phone:place_call`, `phone:get_call`, `phone:end_call`.
 
-## 1. Settle what the call needs
+## 1. Settle the call with your user
 
-- **The number.** Take it from the user, or from a source that the callee controls, such as their own website. Write it with its country code. Never guess one.
+Find out what the call needs, and look up what you can yourself:
+
+- **The number.** From the user, or from a source that the callee controls, such as their own website. Write it with its country code. Never guess one.
 - **What counts as done**, and how far the AI may go: which times, prices or alternatives are fine, and what to ask for when none of them is possible.
+- **What may be told** to the other side.
 - **When.** At once, unless the user names a time.
 
-Look up what you can. Ask the user, in one message, only for what would change the call and only they know. Do not ask whether you should call: they already said so, and the approval in Telegram is the confirmation.
+Then confirm the whole call with the user in the chat, and wait for their yes. Say in a few lines whom you call at which number and when, what for, what the AI may tell and agree to, and what it will not do. Put your open questions into the same message, with what you would do by default, so that one answer is enough. Confirm a call for later now, when it is planned, not at its time.
+
+Do this also when the request sounds complete: the user learns here what will be said in their name. Skip it only when they have told you to call without asking. If they change something that matters, show that part once more; a yes to one call is none to the next.
+
+<example>
+The user: 帮我打给牙医约周三下午洗牙，9123 4567
+You: 我准备现在打给您的牙医（+65 9123 4567），请确认：
+- 替您约 1 月 6 日周三下午洗牙，几点都行，约到就定下。
+- 周三下午没有空，就问最近哪天下午有空，不替您定。
+- 只说您的姓和是老病人；要证件号就说您到时候带去。
+有不合适的告诉我，可以的话我就打。
+</example>
 
 ## 2. Write the task
 
@@ -48,24 +62,24 @@ Too little: 提醒带身份证。
 Enough: 替小林打给他妈妈，提醒她今天出门带身份证，请她确认听到了。她问别的事，就说小林晚点会自己打给她。
 </example>
 
-## 3. Ask for the call
+## 3. Place the call
 
 - **SIM.** Use the one that the user named. Otherwise look at `phone:list_sims`: take the one that can make calls; with several, the one from the country of the number, and ask when that does not settle it.
-- **A later call.** Call `phone:place_call` now with `at`, and never wait for the time yourself: the owner approves it now, and it is made without you. Work out the date from today's date where the user is, and write it with their UTC offset. Write the task for the day of the call (「今天」, not 「明天」).
-- **Check the answer.** `number` and `callee` in it are what will be called. If they are not what the user meant, use `phone:end_call` at once and ask again correctly.
-- **Then tell the user** whom you asked to call, at which number and when, and that the request waits in the Telegram of the SIM's owner. They have 10 minutes for a call at once, and until its time for a later one.
+- **A later call.** Once it is confirmed, call `phone:place_call` with `at`, and never wait for the time yourself: the call is made without you. Work out the date from today's date where the user is, and write it with their UTC offset. Write the task for the day of the call (「今天」, not 「明天」).
+- **Check the answer.** `number` and `callee` in it are what will be called. If they are not what the user meant, use `phone:end_call` at once and place it again correctly.
+- **When another call is going on**, wait for it to end and place the same call again. It is confirmed already.
+- **Then tell the user** that the call is being made, or for when it is settled. The owner of the SIM sees it in Telegram, where they can cancel a later call.
 
 ## 4. See it through
 
-For a call at once, use `phone:get_call` with `wait` again and again until `state` is `ended`, also while it waits for approval. For a later call, stop here: the owner gets the result in Telegram, and you can look when the user asks.
+For a call at once, use `phone:get_call` with `wait` again and again until `state` is `ended`. For a later call, stop here: the owner of the SIM gets the result in Telegram, and you can look when the user asks.
 
 | `outcome` | What to do |
 | --- | --- |
 | `answered` | It says only that they talked. Read `summary` and `conversation`, and say whether the task was done. |
 | `no_answer` | Say so, and offer a better time. Call again by yourself only if the user wanted that. |
-| `declined` | Stop. Do not ask for the same call again, unless the user says so. |
-| `expired` | Say that nobody approved it, and ask whether to send the request again. |
-| `failed`, `missed`, `hung_up`, `withdrawn` | The call did not come about. Say why, as `problem` tells. |
+| `canceled`, or `problem` says that the owner stopped the call | The owner of the SIM did not want it. Do not place it again, unless the user says so. |
+| anything else | The call did not come about. Say why, as `problem` tells. |
 
 In the report, begin with the result, then give what was settled: times, names, prices, numbers. Report what `conversation` shows, not what the task asked for, and tell it apart from what you conclude. The AI mishears names and digits now and then: when the summary and the conversation differ, or the callee never confirmed a detail, say that it is uncertain.
 

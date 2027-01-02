@@ -26,7 +26,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/samuelncui/djisimbo
 
 - 安装器会关闭受支持模块的蜂窝网口，让 Telegram 走 Wi-Fi。SIM 套餐和漫游仍可能产生费用，请向运营商确认。
 - 不设置可选的打电话功能时，来电只发文字提醒，能否收到提醒需要实际拨入测试。设置好[打电话（实验）](docs/voice.zh-CN.md)后，打到这张 SIM 的电话会在 Telegram 上响，也能用这张卡打出去；这需要另一个专门用来打电话的 Telegram 账号。
-- 打电话可以再加一个 [AI 助理（实验）](docs/assistant.zh-CN.md)：来电由它按你写的规则先接，有必要再转给你。它用 Google 的 Gemini，通话的声音会发给 Google，并按用量收费。你的 AI agent 也可以[请它打电话办事](docs/agent.zh-CN.md)，每通都先由你同意，也可以改成不用同意。
+- 打电话可以再加一个 [AI 助理（实验）](docs/assistant.zh-CN.md)：来电由它按你写的规则先接，有必要再转给你。它用 Google 的 Gemini，通话的声音会发给 Google，并按用量收费。你的 AI agent 也可以[请它打电话办事](docs/agent.zh-CN.md)，每通都会先和你确认。
 - 模块和主程序可以[分在两台机器上（实验）](docs/split.zh-CN.md)，比如插着卡的板子放在一个地方，主程序放在能访问 Telegram 的地方。
 - 彩信只转发通知：发件人、大小和有效期。下载彩信内容需要这张卡的蜂窝数据，而蜂窝数据保持关闭。
 - 打电话时，盒子以普通 Telegram 账号的身份、通过非官方客户端登录，Telegram 可能限制这类账号。请用专门的账号，不要用你自己的，并妥善保管它的会话文件。

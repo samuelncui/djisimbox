@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/samuelncui/djisimbox/internal/agent"
 	"github.com/samuelncui/djisimbox/internal/assistant"
 	"github.com/samuelncui/djisimbox/internal/config"
 	"github.com/samuelncui/djisimbox/internal/jitter"
@@ -167,12 +166,9 @@ type Gateway struct {
 	resend time.Duration
 	// desk is for the calls that the assistant answers, and errand for those it makes.
 	desk, errand deskTimes
-	// approval is how long the user may take to approve a call that an agent wants made at once, tooLate how long after
-	// its time a later one is still made, and tick how often the clock is looked at for that.
-	approval, tooLate, tick time.Duration
-	// doubleTap is how soon after an approval a tap on the same spot is taken for a part of it.
-	doubleTap time.Duration
-	errands   errands
+	// tooLate is how long after its time a call for an agent is still made, and tick how often the clock is looked at.
+	tooLate, tick time.Duration
+	errands       errands
 	// resumed are the errands of an earlier run of the program, which Run attends to.
 	resumed []*errand
 }
@@ -180,7 +176,7 @@ type Gateway struct {
 // New builds a gateway; phone is nil when phone calls are not set up, which leaves
 // the commands that need no call, and helper is nil without an AI for calls.
 func New(cfg *config.Config, box simbox.Box, phone Phone, chat Chat, helper Assistant, logger *slog.Logger) *Gateway {
-	g := &Gateway{cfg: cfg, box: box, phone: phone, chat: chat, assistant: helper, log: logger, desk: defaultDeskTimes, errand: defaultErrandTimes, approval: agent.ApprovalTime, tooLate: tooLate, tick: time.Second, doubleTap: 2 * time.Second, stopped: make(chan struct{}), resend: 15 * time.Second,
+	g := &Gateway{cfg: cfg, box: box, phone: phone, chat: chat, assistant: helper, log: logger, desk: defaultDeskTimes, errand: defaultErrandTimes, tooLate: tooLate, tick: time.Second, stopped: make(chan struct{}), resend: 15 * time.Second,
 		requests: make(chan job), callers: map[int64]caller{}, contacts: map[int64][]string{}, rung: map[string]bool{},
 		watchEvery: 30 * time.Second, simLost: 5 * time.Minute, ringTimeout: 60 * time.Second, dialTimeout: 90 * time.Second,
 		poll: 250 * time.Millisecond, answerWait: 30 * time.Second, smsWait: 40 * time.Second}
@@ -311,7 +307,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer close(g.stopped)
 	g.tasks.Go(func() { g.watchSIMs(ctx) })
 	for _, e := range g.resumed {
-		g.tasks.Go(func() { g.resume(e) })
+		g.tasks.Go(func() { g.attend(e) })
 	}
 	for {
 		select {
@@ -335,6 +331,7 @@ func (g *Gateway) handle(ctx context.Context, j job) {
 	case j.errand != nil:
 		user = j.errand.user
 	}
+	service := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g.mu.Lock()
@@ -354,7 +351,7 @@ func (g *Gateway) handle(ctx context.Context, j job) {
 	case j.callback != nil:
 		g.callBack(ctx, *j.callback)
 	case j.errand != nil:
-		g.run(ctx, j.errand)
+		g.run(ctx, service, j.errand)
 	}
 }
 

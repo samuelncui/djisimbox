@@ -29,7 +29,6 @@ routes:
 # Optional settings, shown with their defaults:
 # agents:                # the AI agents that have calls made; see docs/agent.md
 #   listen: 127.0.0.1:8001  # no default: without it, agents are not served; needs agents.token in the credentials
-#   call_without_approval: false
 # assistant:             # how the AI speaks on calls, and for how long at most when it answers one
 #   voice: Kore          # zh-cn-techagent-1 when the notifications are in Chinese
 #   language: en-US      # zh-CN likewise

@@ -27,7 +27,7 @@
 | 打电话 | [docs/voice.md](docs/voice.md) / [docs/voice.zh-CN.md](docs/voice.zh-CN.md) | 同上 |
 | 让 AI 接电话 | [docs/assistant.md](docs/assistant.md) / [docs/assistant.zh-CN.md](docs/assistant.zh-CN.md) | 同上 |
 | 模块和主程序分在两台机器 | [docs/split.md](docs/split.md) / [docs/split.zh-CN.md](docs/split.zh-CN.md) | 同上 |
-| 教 AI agent 请求电话的 skill | [.agents/skills/placing-phone-calls/SKILL.md](.agents/skills/placing-phone-calls/SKILL.md) | 随运行包安装；工具本身的说明写在 `internal/agent` |
+| 教 AI agent 打电话的 skill | [.agents/skills/placing-phone-calls/SKILL.md](.agents/skills/placing-phone-calls/SKILL.md) | 随运行包安装；工具本身的说明写在 `internal/agent` |
 | 让 AI agent 打电话 | [docs/agent.md](docs/agent.md) / [docs/agent.zh-CN.md](docs/agent.zh-CN.md) | 同上 |
 | 4G 模块（QDC507）脚本、解锁、VoLTE 与通话选型 | [modem/README.md](modem/README.md) | 只写通用结论和它的依据 |
 | Go 架构与开发验证 | [.agents/architecture.md](.agents/architecture.md) | |

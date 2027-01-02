@@ -535,7 +535,7 @@ func TestSendMarkup(t *testing.T) {
 		`"reply_markup":{"inline_keyboard":[[{"text":"Call back","callback_data":"call"}]]}`,
 		`"reply_markup":{"force_reply":true}`,
 		`editMessageText {"chat_id":"700000001","message_id":7,"text":"delivered"}`,
-		`"text":"settled","reply_markup":{"inline_keyboard":[[{"text":"Cancel","callback_data":"decline:1"}]]}`,
+		`"text":"settled","reply_markup":{"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel:1"}]]}`,
 		`editMessageReplyMarkup {"chat_id":"700000001","message_id":7,"reply_markup":{"inline_keyboard":[]}}`,
 		`answerCallbackQuery {"callback_query_id":"press-1","text":"Calling you"}`,
 		`setMyCommands {"commands":[{"command":"call","description":"Call a number"}]}`,

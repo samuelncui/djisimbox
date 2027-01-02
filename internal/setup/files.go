@@ -60,13 +60,7 @@ func render(cfg *config.Config, numbers map[string]string, t *texts) (document, 
 		fmt.Fprintf(&b, "link:\n  listen: %s\n", scalar(cfg.Link.Listen))
 	}
 	if cfg.Agents != defaults.Agents {
-		b.WriteString("\nagents:\n")
-		if cfg.Agents.Listen != "" {
-			fmt.Fprintf(&b, "  listen: %s\n", scalar(cfg.Agents.Listen))
-		}
-		if cfg.Agents.CallWithoutApproval {
-			b.WriteString("  call_without_approval: true\n")
-		}
+		fmt.Fprintf(&b, "\nagents:\n  listen: %s\n", scalar(cfg.Agents.Listen))
 	}
 	if cfg.Assistant != defaults.Assistant {
 		fmt.Fprintf(&b, "\nassistant:\n  limit: %s\n", cfg.Assistant.Limit)

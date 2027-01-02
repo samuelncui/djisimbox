@@ -15,18 +15,15 @@ import (
 )
 
 // appointment is a call for a later time as the file has it. The program starts again whenever a modem is plugged in or
-// out, and must still make the calls that the user has approved.
+// out, and must still make the calls that were settled.
 type appointment struct {
 	ID    string `json:"id"`
 	User  int64  `json:"user"`
 	ICCID string `json:"iccid"`
 	Label string `json:"label"`
-	// Message is 0 while the user has not got the request.
-	Message int64 `json:"message,omitempty"`
-	// Approved is set once the user has approved the call themselves, and Unasked when they did not have to.
-	Approved bool       `json:"approved,omitempty"`
-	Unasked  bool       `json:"unasked,omitempty"`
-	Task     agent.Task `json:"task"`
+	// Message is 0 while the user has not been told.
+	Message int64      `json:"message,omitempty"`
+	Task    agent.Task `json:"task"`
 }
 
 // appointmentsPath is next to the login of the phone-call account, the other file that the service keeps.
@@ -54,9 +51,8 @@ func (g *Gateway) saveErrands() error {
 	var waiting []appointment
 	for _, e := range g.errands.list {
 		e.mu.Lock()
-		if e.scheduled() && (e.call.State == agent.Waiting || e.call.State == agent.Scheduled) {
-			waiting = append(waiting, appointment{ID: e.id, User: e.user, ICCID: e.route.ICCID, Label: e.label, Message: e.message,
-				Approved: e.approved && !e.unasked, Unasked: e.unasked, Task: e.task})
+		if e.scheduled() && e.call.State == agent.Scheduled {
+			waiting = append(waiting, appointment{ID: e.id, User: e.user, ICCID: e.route.ICCID, Label: e.label, Message: e.message, Task: e.task})
 		}
 		e.mu.Unlock()
 	}
@@ -91,17 +87,10 @@ func (g *Gateway) loadErrands() error {
 		e := newErrand(a.ID, a.User, route, a.Label, a.Task)
 		e.message, e.asked = a.Message, time.Time{} // It does not count as a new request.
 		g.errands.list = append(g.errands.list, e)
-		switch {
-		case !known || route.CallsOff() || route.Recipients[0] != strconv.FormatInt(a.User, 10):
-			// Somebody else decides about the SIM now, or nobody calls from it.
+		if !known || route.CallsOff() || route.Recipients[0] != strconv.FormatInt(a.User, 10) {
+			// The SIM is somebody else's now, or nobody calls from it.
 			e.route.ICCID = a.ICCID
 			e.refuse(agent.Missed, "the owner changed the configuration of the SIM")
-		case a.Approved:
-			e.approve(false)
-		case a.Unasked && g.cfg.Agents.CallWithoutApproval:
-			e.approve(true)
-		case a.Unasked:
-			e.message = 0 // The user has to be asked after all.
 		}
 	}
 	return g.saveErrands()

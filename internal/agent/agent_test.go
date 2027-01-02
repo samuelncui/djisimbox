@@ -29,7 +29,7 @@ func (f *fakeCalls) Place(_ context.Context, task Task) (Call, error) {
 	if task.Number == "995" {
 		return Call{}, errors.New("emergency numbers are refused")
 	}
-	return Call{ID: "A/1", State: Waiting}, nil
+	return Call{ID: "A/1", State: Calling}, nil
 }
 
 func (f *fakeCalls) Call(_ context.Context, id string, wait time.Duration) (Call, error) {
@@ -107,7 +107,7 @@ func TestAnAgentMakesACall(t *testing.T) {
 	if err := json.Unmarshal(data, &arguments); err != nil {
 		t.Fatal(err)
 	}
-	if text, failed := use(t, session, "place_call", arguments); failed || !calls.task.At.Equal(task.At) || !sameButTime(calls.task, task) || !strings.Contains(text, `"state":"waiting_for_approval"`) {
+	if text, failed := use(t, session, "place_call", arguments); failed || !calls.task.At.Equal(task.At) || !sameButTime(calls.task, task) || !strings.Contains(text, `"state":"calling"`) {
 		t.Errorf("call %s for %+v", text, calls.task)
 	}
 	if text, _ := use(t, session, "get_call", map[string]any{"id": "A/1"}); !strings.Contains(text, "喂") {

@@ -45,8 +45,8 @@ type wording struct {
 	// The AI that answers calls: the title of its transfer notice, the result in the call record, and the parts
 	// of the conversation.
 	transfer, assisted, caller, purpose, summary, callerSaid, assistantSaid string
-	// The same on a call that the AI placed, and the request for one.
-	placed, calleeSaid, request, fromSIM, callee, task, atMost, spoken, chinese, english, approve, decline, cancel string
+	// The same on a call that the AI placed, and the message about one.
+	placed, calleeSaid, request, fromSIM, callee, task, atMost, spoken, chinese, english, cancel string
 }
 
 // wordings is keyed by the configuration language; Chinese is the default.
@@ -67,8 +67,8 @@ var wordings = map[string]wording{
 		simAsk: "用哪张卡？", recent: "最近联系的号码：",
 		transfer: "AI 转接", assisted: "AI 接听，时长 ",
 		caller: "对方: ", purpose: "事情: ", summary: "总结: ", callerSaid: "来电: ", assistantSaid: "AI: ",
-		placed: "AI 拨打，时长 ", calleeSaid: "对方: ", request: "AI 请求打电话", fromSIM: "用这张卡: ", callee: "打给: ", task: "任务: ",
-		atMost: "时长: 最多 %d 分钟", spoken: "语言: ", chinese: "中文", english: "英语", approve: "同意", decline: "拒绝", cancel: "取消"},
+		placed: "AI 拨打，时长 ", calleeSaid: "对方: ", request: "AI 打电话", fromSIM: "用这张卡: ", callee: "打给: ", task: "任务: ",
+		atMost: "时长: 最多 %d 分钟", spoken: "语言: ", chinese: "中文", english: "英语", cancel: "取消"},
 	"en": {call: "Incoming call", mms: "MMS", from: "From: ", time: "Time: ",
 		unknownNumber: "Unknown number", subject: "Subject: ", unreadable: "(cannot be displayed)", size: "Size: ", expiry: "Expires: ",
 		notDownloaded: "The content of the MMS was not downloaded. The download needs the cellular data of this SIM, and the program does not use cellular data. If you need the content, ask the sender to send it in another way.",
@@ -86,8 +86,8 @@ var wordings = map[string]wording{
 		simAsk: "From which SIM?", recent: "Recent numbers:",
 		transfer: "Call from the AI", assisted: "Answered by the AI, duration ",
 		caller: "Caller: ", purpose: "About: ", summary: "Summary: ", callerSaid: "Caller: ", assistantSaid: "AI: ",
-		placed: "Made by the AI, duration ", calleeSaid: "Other side: ", request: "The AI asks to make a call", fromSIM: "From: ", callee: "To: ", task: "Task: ",
-		atMost: "Duration: at most %d minutes", spoken: "Language: ", chinese: "Chinese", english: "English", approve: "Approve", decline: "Decline", cancel: "Cancel"},
+		placed: "Made by the AI, duration ", calleeSaid: "Other side: ", request: "Call by the AI", fromSIM: "From: ", callee: "To: ", task: "Task: ",
+		atMost: "Duration: at most %d minutes", spoken: "Language: ", chinese: "Chinese", english: "English", cancel: "Cancel"},
 }
 
 func wordingFor(language string) wording {
@@ -395,9 +395,8 @@ const (
 	// actionCallTo and actionSMSTo are followed by a number; ParseContact reads them.
 	actionCallTo = "call-to:"
 	actionSMSTo  = "sms-to:"
-	// actionApprove and actionDecline are followed by the ID of a call that the AI asks for; ParseApproval reads them.
-	actionApprove = "approve:"
-	actionDecline = "decline:"
+	// actionCancel is followed by the ID of a call that the AI is to make; ParseCancel reads it.
+	actionCancel = "cancel:"
 )
 
 // replyable is a number that calls and SMS can go to, once spaces and dashes are removed.
@@ -529,8 +528,8 @@ func parseChoice(data, call, sms string) (Ask, string) {
 	return AskNothing, ""
 }
 
-// CallRequest is a call that the AI asks to make.
-type CallRequest struct {
+// Errand is a call that the AI makes for an agent.
+type Errand struct {
 	Language string
 	// Label names the SIM, Number and Callee who is called, and Task is all that the AI will know about it.
 	Label, Number, Callee, Task string
@@ -541,10 +540,10 @@ type CallRequest struct {
 	Spoken  string
 }
 
-// FormatCallRequest renders what the owner approves or declines. The facts come last, next to the buttons, where nothing
-// in the task can pass for them. ParseHeader stops at the blank line under the title, so that a comment written in reply
-// is not sent to the number as an SMS.
-func FormatCallRequest(r CallRequest) string {
+// FormatErrand renders what the owner of the SIM is told of such a call. The facts come last, where nothing in the task can
+// pass for them. ParseHeader stops at the blank line under the title, so that a comment written in reply is not sent to the
+// number as an SMS.
+func FormatErrand(r Errand) string {
 	w := wordingFor(r.Language)
 	text := w.request + "\n\n" + w.task + strings.ToValidUTF8(r.Task, "�") + "\n\n" + w.callee + headerValue(r.Callee) +
 		"\n" + w.number + headerValue(r.Number) + "\n" + w.fromSIM + headerValue(r.Label)
@@ -561,27 +560,18 @@ func FormatCallRequest(r CallRequest) string {
 	return text
 }
 
-// ApprovalButtons approve or decline the call request with an ID.
-func ApprovalButtons(language, id string) Keyboard {
-	w := wordingFor(language)
-	return Keyboard{{{Text: w.approve, Data: actionApprove + id}, {Text: w.decline, Data: actionDecline + id}}}
-}
-
-// CancelButton declines the call request with an ID after all.
+// CancelButton cancels the call with an ID.
 func CancelButton(language, id string) Keyboard {
-	return Keyboard{{{Text: wordingFor(language).cancel, Data: actionDecline + id}}}
+	return Keyboard{{{Text: wordingFor(language).cancel, Data: actionCancel + id}}}
 }
 
-// ParseApproval reads a button of ApprovalButtons or CancelButton; an empty ID means it is another button.
-func ParseApproval(data string) (id string, approved bool) {
-	if id, ok := strings.CutPrefix(data, actionApprove); ok {
-		return id, true
+// ParseCancel reads the button of CancelButton; empty means it is another button.
+func ParseCancel(data string) string {
+	id, found := strings.CutPrefix(data, actionCancel)
+	if !found {
+		return ""
 	}
-	id, _ = strings.CutPrefix(data, actionDecline)
-	if id == data {
-		return "", false
-	}
-	return id, false
+	return id
 }
 
 // Ask is what a prompt without a number asks for.
